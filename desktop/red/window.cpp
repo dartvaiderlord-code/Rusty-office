@@ -83,7 +83,7 @@ void setup(QApplication &app) {
     app.setApplicationDisplayName("Red");
     app.setOrganizationName("Rusty Office");
     app.setDesktopFileName("rusty-office-red");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationVersion("0.2.0");
     app.setWindowIcon(QIcon(":/red/red.svg"));
     app.setStyle("Fusion");
     app.setPalette(app.style()->standardPalette());
@@ -146,12 +146,16 @@ Window::Window() {
     box->setContentsMargins(0, 0, 0, 0);
     box->setSpacing(0);
     setCentralWidget(root);
-    buildHeader(box);
-    buildTools(box);
+    panels = new QWidget(root);
+    auto top = new QVBoxLayout(panels);
+    top->setContentsMargins(0, 0, 0, 0);
+    top->setSpacing(0);
+    box->addWidget(panels);
+    buildHeader(top);
+    buildTools(top);
+    buildSearch(box);
     buildBody(box);
-    statusBar()->hide();
-    connect(statusBar(), &QStatusBar::messageChanged, this,
-            [this](const QString &text) { statusBar()->setVisible(!text.isEmpty()); });
+    initDisplay();
     connect(reader, &Reader::pageChanged, this, [this](int n) {
         QSignalBlocker guard(number);
         number->setValue(n + 1);
@@ -161,18 +165,23 @@ Window::Window() {
         width->setChecked(mode == Reader::Width);
         whole->setChecked(mode == Reader::Whole);
     });
-    feedbackTimer.setSingleShot(true);
-    connect(&feedbackTimer, &QTimer::timeout, this,
-            [this] { status->setText(status->property("info").toString()); });
-    connect(reader, &Reader::feedback, this, [this](const QString &text) {
-        status->setText(text);
-        feedbackTimer.start(2500);
-    });
+    connect(reader, &Reader::feedback, this, [this](const QString &text) { message(text); });
+    connect(reader, &Reader::copied, this, [this] { message("Текст скопирован", true); });
     connect(reader, &Reader::searchStatus, matches, &QLabel::setText);
     shortcut(QKeySequence::Open, [this] { select(); });
     shortcut(QKeySequence::Save, [this] { saveAs(); });
     shortcut(QKeySequence::Find, [this] { searchPanel(true); });
     shortcut(QKeySequence("Ctrl+G"), [this] {
+        if (central->currentWidget() != book)
+            return;
+        if (!tools->isVisible()) {
+            bool ok = false;
+            const int page = QInputDialog::getInt(this, "Перейти на страницу", "Номер страницы",
+                                                  number->value(), 1, number->maximum(), 1, &ok);
+            if (ok)
+                reader->goTo(page - 1);
+            return;
+        }
         number->setFocus();
         number->selectAll();
     });
@@ -189,13 +198,16 @@ Window::Window() {
     shortcut(Qt::Key_Escape, [this] {
         if (searchBox->isVisible())
             searchPanel(false);
+        else if (layoutMode == Layout::Reading)
+            toggleReading();
+        else if (layoutMode == Layout::Compact && panels->isVisible())
+            floatPanels(false);
+        else if (reader->hasSelection())
+            reader->clearSelection();
         else if (isFullScreen())
             fullscreenMode(false);
     });
     shortcut(QKeySequence::Close, [this] { close(); });
-    auto copy = new QShortcut(QKeySequence::Copy, reader);
-    copy->setContext(Qt::WidgetShortcut);
-    connect(copy, &QShortcut::activated, reader, &Reader::copyPage);
 }
 void Window::shortcut(const QKeySequence &key, std::function<void()> fn) {
     connect(new QShortcut(key, this), &QShortcut::activated, this, fn);
@@ -240,7 +252,8 @@ void Window::buildTools(QVBoxLayout *box) {
         line, "panel-left", "Миниатюры",
         [this] {
             reader->navigation->setVisible(sidebar->isChecked());
-            QSettings().setValue("sidebar", sidebar->isChecked());
+            QSettings().setValue(layoutMode == Layout::Compact ? "compactSidebar" : "sidebar",
+                                 sidebar->isChecked());
             reader->setFocus();
         },
         true);
@@ -269,10 +282,14 @@ void Window::buildTools(QVBoxLayout *box) {
     width = button(line, "move-horizontal", "По ширине", [this] { reader->setMode(Reader::Width); }, true);
     whole = button(line, "scan", "Страница целиком", [this] { reader->setMode(Reader::Whole); }, true);
     line->addStretch();
-    button(line, "copy", "Копировать текст страницы (Ctrl+C)", [this] { reader->copyPage(); });
+    button(line, "copy", "Копировать выделение (Ctrl+C или правая кнопка мыши) либо текст страницы",
+           [this] { reader->copy(); });
     button(line, "search", "Поиск по тексту (Ctrl+F)", [this] { searchPanel(!searchBox->isVisible()); });
+    readingButton = button(line, "book-open", "Режим чтения", [this] { toggleReading(); });
     fullscreen = button(line, "expand", "Полный экран (F11)", [this] { fullscreenMode(!isFullScreen()); });
     tools->hide();
+}
+void Window::buildSearch(QVBoxLayout *box) {
     auto fields = bar(box, "searchBox");
     searchBox = fields->parentWidget();
     search->setPlaceholderText("Найти в документе");
@@ -346,7 +363,10 @@ void Window::fullscreenMode(bool enabled) {
 void Window::searchPanel(bool visible) {
     if (central->currentWidget() != book)
         return;
+    if (visible && layoutMode == Layout::Compact)
+        floatPanels(false);
     searchBox->setVisible(visible);
+    positionPanels();
     if (visible) {
         search->setFocus();
         search->selectAll();
@@ -390,7 +410,7 @@ void Window::saveAs() {
         QFileInfo(dest).isSymLink() || !writePrivate(dest, result.pdf))
         QMessageBox::warning(this, "Red", "Не удалось записать PDF. Выберите другой путь и расширение .pdf.");
     else {
-        statusBar()->showMessage("PDF сохранён", 3000);
+        message("PDF сохранён");
     }
 }
 
@@ -399,11 +419,79 @@ void Window::settings() {
         return;
     QDialog dlg(this);
     dlg.setWindowTitle("Настройки Red");
-    dlg.setMinimumWidth(495);
-    dlg.resize(535, 510);
-    auto box = new QVBoxLayout(&dlg);
-    box->setContentsMargins(23, 21, 23, 20);
-    box->setSpacing(10);
+    dlg.resize(570, 475);
+    auto main = new QVBoxLayout(&dlg);
+    main->setContentsMargins(20, 18, 20, 16);
+    main->setSpacing(15);
+    auto tabs = new QTabWidget;
+    main->addWidget(tabs);
+    auto tab = [tabs](QString name) {
+        auto pane = new QWidget;
+        auto layout = new QVBoxLayout(pane);
+        layout->setContentsMargins(20, 17, 20, 17);
+        layout->setSpacing(10);
+        tabs->addTab(pane, name);
+        return layout;
+    };
+    auto display = tab("Просмотр");
+    display->addWidget(label("Масштаб при открытии", "section"));
+    auto scaleRow = new QHBoxLayout;
+    auto zoomType = new QComboBox;
+    zoomType->setObjectName("zoomType");
+    zoomType->addItems({"Заданный масштаб", "По ширине", "Страница целиком"});
+    zoomType->setCurrentIndex(view.zoom > 0 ? 0 : -view.zoom + 1);
+    auto percent = new QSpinBox;
+    percent->setObjectName("initialZoom");
+    percent->setRange(15, 400);
+    percent->setSuffix(" %");
+    percent->setSingleStep(5);
+    percent->setValue(view.zoom > 0 ? view.zoom : 100);
+    percent->setFixedWidth(108);
+    percent->setEnabled(!zoomType->currentIndex());
+    connect(zoomType, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg,
+            [percent](int index) { percent->setEnabled(!index); });
+    scaleRow->addWidget(zoomType, 1);
+    scaleRow->addWidget(percent);
+    display->addLayout(scaleRow);
+    display->addSpacing(7);
+    display->addWidget(label("Режим по умолчанию", "section"));
+    auto modes = new QButtonGroup(&dlg);
+    auto modeRow = new QHBoxLayout;
+    const QStringList names = {"Стандартный", "Компактный", "Чтение"};
+    const QStringList images = {"panel-top", "panel-top-dashed", "book-open"};
+    for (int i = 0; i < names.size(); ++i) {
+        auto choice = new QPushButton(icon(images[i]), " " + names[i]);
+        choice->setCheckable(true);
+        choice->setObjectName("mode" + QString::number(i));
+        choice->setProperty("layoutChoice", true);
+        choice->setChecked(int(view.layout) == i);
+        modes->addButton(choice, i);
+        modeRow->addWidget(choice, 1);
+    }
+    display->addLayout(modeRow);
+    auto details = hintLabel("");
+    const QStringList hints = {
+        "Панели управления всегда видны. Миниатюры можно скрыть кнопкой слева.",
+        "Наведите указатель на верхний край страницы или нажмите стрелку, чтобы закрепить панель.",
+        "Виден только документ. Для выхода нажмите назначенную клавишу или Esc. Открыть настройки — Ctrl+,"};
+    details->setMinimumHeight(37);
+    details->setText(hints[int(view.layout)]);
+    connect(modes, &QButtonGroup::idClicked, &dlg, [=](int id) { details->setText(hints[id]); });
+    display->addWidget(details);
+    display->addSpacing(6);
+    display->addWidget(label("Клавиша режима чтения", "section"));
+    auto keys = new QHBoxLayout;
+    auto key = new QKeySequenceEdit(view.key);
+    key->setObjectName("readingKey");
+    auto reset = new QPushButton("Вернуть F8");
+    connect(reset, &QPushButton::clicked, &dlg, [key] { key->setKeySequence(Qt::Key_F8); });
+    keys->addWidget(key, 1);
+    keys->addWidget(reset);
+    display->addLayout(keys);
+    display->addWidget(hintLabel(
+        "Нажмите в поле и введите одну клавишу или сочетание. Повторное нажатие вернёт предыдущий режим."));
+    display->addStretch();
+    auto box = tab("Открытие и PDF");
     box->addWidget(label("Где открывать документ", "section"));
     auto picker = new QComboBox;
     picker->addItems({"В Red", "В системной программе для PDF", "В выбранной программе…"});
@@ -445,7 +533,9 @@ void Window::settings() {
         clear->setText(" Кеш очищен");
     });
     box->addSpacing(4);
-    box->addWidget(label("Совместимость", "section"));
+    box->addStretch();
+    box = tab("Совместимость");
+    box->addWidget(label("Импорт и вёрстка", "section"));
     auto word = new QCheckBox("Использовать LibreOffice для DOCX и DOC");
     word->setChecked(options.compatibleWord);
     auto trust = new QCheckBox("Разрешать импорт DOC и XLS без запроса");
@@ -456,10 +546,19 @@ void Window::settings() {
                              "XLSX ядро всегда использует LibreOffice."));
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Save)->setObjectName("primary");
-    box->addWidget(buttons);
+    box->addStretch();
+    main->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, [&] {
+        if (!ViewPrefs::valid(key->keySequence())) {
+            tabs->setCurrentIndex(0);
+            QMessageBox::warning(&dlg, "Red",
+                                 "Выберите одну свободную клавишу или сочетание. Например, F8 или Ctrl+R.");
+            key->setFocus();
+            return;
+        }
         if (picker->currentIndex() == 2 && !validProgram(path->text())) {
+            tabs->setCurrentIndex(1);
             QMessageBox::warning(&dlg, "Red", "Выберите исполняемый файл другой программы для PDF.");
             return;
         }
@@ -472,13 +571,26 @@ void Window::settings() {
     options = {Destination(picker->currentIndex()), path->text(), !memory->isChecked(), word->isChecked(),
                trust->isChecked()};
     options.save();
+    const auto oldView = view;
+    view = {zoomType->currentIndex() ? 1 - zoomType->currentIndex() : percent->value(),
+            Layout(modes->checkedId()), key->keySequence()};
+    view.save();
+    updateKey();
+    if (central->currentWidget() == book) {
+        if (view.layout != oldView.layout) {
+            previousMode = layoutMode == Layout::Compact ? Layout::Compact : Layout::Standard;
+            applyLayout(view.layout);
+        }
+        if (view.zoom != oldView.zoom)
+            reader->setZoom(view.zoom);
+    }
     if (remove)
         clearCache();
     if (central->currentWidget() == book && rerender &&
         (input.endsWith(".docx", Qt::CaseInsensitive) || input.endsWith(".doc", Qt::CaseInsensitive)))
         open(input, false, true);
     else {
-        statusBar()->showMessage("Настройки сохранены", 2000);
+        message("Настройки сохранены");
     }
 }
 
@@ -509,11 +621,11 @@ void Window::open(QString name, bool startup, bool refresh) {
     int id = ++serial;
     startupExternal = startup && requested.destination != Destination::Internal;
     preferences->setEnabled(false);
-    feedbackTimer.stop();
-    statusBar()->clearMessage();
+    toast->hide();
     reader->showPdf({});
     result = {};
     central->setCurrentWidget(landing);
+    applyLayout(Layout::Standard);
     search->clear();
     searchBox->hide();
     notice->hide();
@@ -608,11 +720,10 @@ void Window::showPdf(PdfPtr data) {
     save->setEnabled(true);
     external->setEnabled(true);
     int count = data->sizes.size();
-    sidebar->setChecked(QSettings().value("sidebar", true).toBool());
-    reader->navigation->setVisible(sidebar->isChecked());
-    tools->show();
-    footer->show();
     central->setCurrentWidget(book);
+    previousMode = view.layout == Layout::Compact ? Layout::Compact : Layout::Standard;
+    applyLayout(view.layout);
+    reader->setZoom(view.zoom);
     show();
     number->setRange(1, count);
     pages->setText("из " + QString::number(count));
@@ -621,9 +732,10 @@ void Window::showPdf(PdfPtr data) {
         QString("%1    ·    %2    ·    %3 мс")
             .arg(route, result.cached ? (options.useCache ? "Из кеша" : "Из памяти") : "PDF готов")
             .arg(result.milliseconds));
-    status->setProperty("info", status->text());
     reader->showPdf(std::move(data));
     reader->setFocus();
+    if (layoutMode == Layout::Reading)
+        message("Режим чтения    ·    Выход — " + view.key.toString(QKeySequence::NativeText) + " или Esc");
     emit ready();
 }
 } // namespace Red

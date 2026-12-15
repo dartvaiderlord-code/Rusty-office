@@ -94,6 +94,19 @@ Reader::Reader(QWidget *parent)
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
     setBackgroundRole(QPalette::Base);
     viewport()->setCursor(Qt::OpenHandCursor);
+    viewport()->setMouseTracking(true);
+    autoScroll.setInterval(30);
+    connect(&autoScroll, &QTimer::timeout, this, [this] {
+        if (!selecting)
+            return;
+        auto move = [](QScrollBar *bar, int x, int extent) {
+            const int d = x < 0 ? x : qMax(0, x - extent + 1);
+            bar->setValue(bar->value() + qBound(-45, d, 45));
+        };
+        move(horizontalScrollBar(), pointer.x(), viewport()->width());
+        move(verticalScrollBar(), pointer.y(), viewport()->height());
+        extendSelection(pointer);
+    });
     navigation->setModel(numbers);
     navigation->setItemDelegate(new Thumbnails(this));
     navigation->setUniformItemSizes(true);
@@ -111,14 +124,24 @@ Reader::Reader(QWidget *parent)
     connect(navigation->verticalScrollBar(), &QScrollBar::valueChanged, this, [this] { schedule(); });
     repaintLater.setSingleShot(true);
     connect(&repaintLater, &QTimer::timeout, this, &Reader::renderNext);
-    setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(this, &QWidget::customContextMenuRequested, this, [this](QPoint p) {
-        QMenu menu(this);
-        menu.addAction("Копировать текст страницы", this, &Reader::copyPage);
-        menu.addAction("По ширине", [this] { setMode(Width); });
-        menu.addAction("Страница целиком", [this] { setMode(Whole); });
-        menu.exec(viewport()->mapToGlobal(p));
-    });
+}
+
+void Reader::contextMenuEvent(QContextMenuEvent *event) {
+    // Qt may send a context-menu event in addition to the right press.
+    if (event->reason() == QContextMenuEvent::Mouse && hasSelection()) {
+        event->accept();
+        return;
+    }
+    QMenu menu(this);
+    menu.addAction("Копировать выделенное\tCtrl+C", this, &Reader::copy)->setEnabled(hasSelection());
+    menu.addAction("Выделить всё\tCtrl+A", this, &Reader::selectAll);
+    menu.addAction("Копировать текст страницы", this, &Reader::copyPage);
+    menu.addAction("По ширине", [this] { setMode(Width); });
+    menu.addAction("Страница целиком", [this] { setMode(Whole); });
+    menu.addSeparator();
+    menu.addAction("Переключить режим чтения", this, &Reader::toggleReading);
+    menu.addAction("Настройки…", this, &Reader::preferences);
+    menu.exec(event->globalPos());
 }
 Reader::~Reader() {
     if (searching)
@@ -134,6 +157,9 @@ void Reader::showPdf(PdfPtr data) {
     pdf = std::move(data);
     current = 0;
     images.clear();
+    clearSelection();
+    layers.clear();
+    moving = false;
     unavailable.clear();
     boxes.clear();
     numbers->reset(pdf ? pdf->sizes.size() : 0);
@@ -189,7 +215,7 @@ void Reader::arrange(bool preserve) {
     v->setPageStep(height);
     v->setSingleStep(48);
     auto box = boxes[current];
-    h->setValue(qRound(box.left() + box.width() * dx - width / 2.));
+    h->setValue(preserve ? qRound(box.left() + box.width() * dx - width / 2.) : 0);
     v->setValue(preserve ? qRound(box.top() + box.height() * dy - height / 2.) : 0);
     emit zoomChanged(percent(), mode);
     viewport()->update();
@@ -201,8 +227,17 @@ void Reader::zoomBy(int steps) {
     scale = qBound(0.20, scale * qPow(1.15, steps), 16. / 3.);
     arrange();
 }
-void Reader::actualSize() {
-    scale = 4. / 3.;
+void Reader::actualSize() { setZoom(100); }
+void Reader::setZoom(int value) {
+    if (value == 0) {
+        setMode(Width);
+        return;
+    }
+    if (value == -1) {
+        setMode(Whole);
+        return;
+    }
+    scale = qBound(15, value, 400) / 75.;
     setMode(Manual);
 }
 void Reader::setMode(Mode m) {
@@ -245,6 +280,14 @@ void Reader::wheelEvent(QWheelEvent *event) {
         QAbstractScrollArea::wheelEvent(event);
 }
 void Reader::keyPressEvent(QKeyEvent *event) {
+    if (event->matches(QKeySequence::SelectAll)) {
+        selectAll();
+        return;
+    }
+    if (event->matches(QKeySequence::Copy)) {
+        copy();
+        return;
+    }
     switch (event->key()) {
     case Qt::Key_Home:
         goTo(0);
@@ -265,27 +308,6 @@ void Reader::keyPressEvent(QKeyEvent *event) {
         QAbstractScrollArea::keyPressEvent(event);
     }
 }
-void Reader::mousePressEvent(QMouseEvent *e) {
-    if (e->button() != Qt::LeftButton)
-        return;
-    setFocus();
-    origin = e->pos();
-    scroll = {horizontalScrollBar()->value(), verticalScrollBar()->value()};
-    moving = true;
-    viewport()->setCursor(Qt::ClosedHandCursor);
-}
-void Reader::mouseMoveEvent(QMouseEvent *e) {
-    if (!moving)
-        return;
-    auto to = scroll + origin - e->pos();
-    horizontalScrollBar()->setValue(to.x());
-    verticalScrollBar()->setValue(to.y());
-}
-void Reader::mouseReleaseEvent(QMouseEvent *) {
-    moving = false;
-    viewport()->setCursor(Qt::OpenHandCursor);
-}
-
 int Reader::renderWidth(int page, bool thumb) const {
     return thumb ? 160 : qMax(1, qRound(boxes[page].width() * viewport()->devicePixelRatioF()));
 }
@@ -319,6 +341,7 @@ void Reader::paintEvent(QPaintEvent *) {
         auto bound = boxes.at(i);
         p.fillRect(bound.adjusted(-1, -1, 1, 2), QColor("#ced4dc"));
         drawPage(&p, i, bound);
+        paintSelection(p, i);
         if (match >= 0 && matches[match].page == i) {
             auto hit = matches[match].points;
             QRectF rect(bound.x() + hit.x() * scale, bound.y() + hit.y() * scale, hit.width() * scale,
@@ -348,6 +371,13 @@ void Reader::renderNext() {
             target = i;
             break;
         }
+    if (target < 0) {
+        for (int i = first; i <= last; ++i)
+            if (!layers.contains(i)) {
+                loadText(i);
+                return;
+            }
+    }
     if (target < 0 && navigation->isVisible()) {
         int start = qMax(0, navigation->indexAt(QPoint(10, 1)).row());
         int end = qMin(boxes.size(), start + navigation->height() / 174 + 2);
@@ -455,13 +485,7 @@ void Reader::copyPage() {
         watcher->deleteLater();
         if (pdf != doc)
             return;
-        auto text = watcher->result();
-        if (text.isEmpty())
-            emit feedback("Нет текста для копирования");
-        else {
-            QApplication::clipboard()->setText(text);
-            emit feedback("Текст страницы скопирован");
-        }
+        putText(watcher->result());
     });
     watcher->setFuture(QtConcurrent::run(&renderThread, [doc, index] {
         std::unique_ptr<Poppler::Page> page(doc->document->page(index));

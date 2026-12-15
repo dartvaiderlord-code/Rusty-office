@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include "textlayer.h"
 #include <memory>
 #include <atomic>
 
@@ -25,6 +26,11 @@ public:
     void setMode(Mode newMode);
     void zoomBy(int steps);
     void actualSize();
+    void setZoom(int value);
+    void copy();
+    void selectAll();
+    bool hasSelection() const;
+    void clearSelection();
     int currentPage() const { return current; }
     int pageCount() const { return boxes.size(); }
     int percent() const { return qRound(scale * 75); }
@@ -38,6 +44,9 @@ signals:
     void zoomChanged(int percent, int mode);
     void searchStatus(QString status);
     void feedback(QString text);
+    void copied();
+    void toggleReading();
+    void preferences();
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -45,11 +54,14 @@ protected:
     void wheelEvent(QWheelEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
+    void contextMenuEvent(QContextMenuEvent *) override;
+    void mouseDoubleClickEvent(QMouseEvent *) override;
     void mouseReleaseEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void scrollContentsBy(int, int) override;
 
 private:
+    friend class RedTest;
     class Thumbnails;
     class Numbers;
     Numbers *numbers;
@@ -57,10 +69,20 @@ private:
     QThreadPool renderThread;
     QVector<QRect> boxes;
     int current = 0;
-    Mode mode = Width;
+    Mode mode = Manual;
     double scale = 4. / 3.;
     bool moving = false, layingOut = false, rendering = false;
     QPoint origin, scroll;
+    QCache<int, TextLayer> layers{16 * 1024};
+    TextPosition anchor, focus;
+    bool selecting = false;
+    QTimer autoScroll;
+    QPoint pointer;
+    TextPosition position(QPoint point, bool requireHit = false) const;
+    void extendSelection(QPoint point);
+    void putText(const QString &text);
+    void paintSelection(QPainter &p, int page);
+    void loadText(int page);
     // In KiB, including thumbnails. Pending work is chosen from the current
     // viewport after each completion so fast scrolling never builds a queue.
     QCache<quint64, QImage> images{72 * 1024};

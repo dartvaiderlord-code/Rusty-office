@@ -18,7 +18,7 @@ cp -R "$core/notices" docs/red.md desktop/common/LICENSE-Lucide.txt "$stage/red/
 tar -czf "$dir/SOURCES/red.tar.gz" -C "$stage" red
 rpmbuild -bb --define "_topdir $dir" --define "_tmppath $dir/tmp" \
     --define "_buildhost alt-p10" packaging/red.spec
-rpmfile="$dir/RPMS/x86_64/rusty-office-red-0.1.0-alt1.x86_64.rpm"
+rpmfile="$dir/RPMS/x86_64/rusty-office-red-0.2.0-alt1.x86_64.rpm"
 rpm -K "$rpmfile"
 rpm -qpR "$rpmfile"
 cd "$stage"

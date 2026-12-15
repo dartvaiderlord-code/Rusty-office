@@ -1,6 +1,6 @@
 # Built natively on ALT p10 from the files staged by red-rpm.sh.
 Name: rusty-office-red
-Version: 0.1.0
+Version: 0.2.0
 Release: alt1
 Summary: Red viewer for Word and Excel documents
 License: NOASSERTION

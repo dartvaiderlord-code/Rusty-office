@@ -38,3 +38,24 @@ QScrollBar::add-line, QScrollBar::sub-line {width:0;height:0;}
 QScrollBar::add-page, QScrollBar::sub-page {background:transparent;}
 QProgressBar {background:#e5e9f1; border:none; border-radius:2px;}
 QProgressBar::chunk {background:#c42940; border-radius:2px;}
+QTabWidget::pane {background:white; border:1px solid #dfe3e9; border-radius:8px;}
+QTabBar::tab {color:#647282; border:0; padding:9px 15px; border-bottom:2px solid transparent;}
+QTabBar::tab:selected {font-weight:bold; color:#b52036; border-bottom:2px solid #c42940;}
+QTabBar::tab:hover {background:#fce6e6;}
+QPushButton[layoutChoice="true"] {padding:10px 6px;}
+QPushButton[layoutChoice="true"]:checked {color:#a32236;background:#fff0f2;border-color:#ce4254;}
+QSpinBox:disabled {background:#f4f6fa;color:#8892a0;}
+QToolButton#pull {background:white; color:#ad1f34; border:1px solid #d4d8e1; border-top:0; padding:1px; border-radius:0; border-bottom-left-radius:9px; border-bottom-right-radius:9px;}
+QToolButton#pull:hover {background:#ffe9eb; border-color:#cd6070;}
+QLabel#toast {color:white; background:#303948; padding:9px 16px; border-radius:8px;}
+QMenu {background:white;border:1px solid #d6dbe2;padding:5px;}
+QMenu::item {padding:7px 17px;border-radius:4px;}
+QMenu::item:selected {background:#fce6e6;color:#ae1830;}
+QMenu::item:disabled {color:#9ba5b2;}
+QMenu::separator {height:1px; background:#e4e6ec; margin:4px;}
+QSpinBox#initialZoom::up-button, QSpinBox#initialZoom::down-button {width:23px; border:0; background:#edf0f5;}
+QSpinBox#initialZoom::up-button {subcontrol-origin:padding;subcontrol-position:top right;border-top-right-radius:4px;}
+QSpinBox#initialZoom::down-button {subcontrol-origin:padding;subcontrol-position:bottom right;border-bottom-right-radius:4px;}
+QSpinBox#initialZoom::up-arrow {image:url(:/red/icons/chevron-up.svg);width:14px;height:12px;}
+QSpinBox#initialZoom::down-arrow {image:url(:/red/icons/chevron-down.svg);width:14px;height:12px;}
+QLabel#toast[success="true"] {background:#146347; color:white; font-weight:bold;}

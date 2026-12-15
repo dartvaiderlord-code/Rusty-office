@@ -1,4 +1,7 @@
 <RCC><qresource prefix="/red">
+  <file>icons/book-open.svg</file>
+  <file>icons/panel-top.svg</file>
+  <file>icons/panel-top-dashed.svg</file>
   <file>icons/check.svg</file>
   <file>icons/chevron-down.svg</file>
   <file>icons/chevron-up.svg</file>
