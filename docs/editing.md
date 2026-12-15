@@ -1,6 +1,6 @@
-# Страницы, выделения и вставка в альфе 5
+# Страницы, выделения и вставка в альфе 6
 
-Операции доступны через Rust, JSON и C ABI v1. Приложение хранит результат копирования, выбирает режим вставки и при необходимости работает с системным буфером. Между сессиями можно передавать JSON без доступа ядра к рабочему столу. Автоматического чтения HTML или RTF из буфера другой программы нет.
+Операции доступны через Rust, JSON и C ABI v1. Приложение хранит результат копирования, выбирает режим вставки и при необходимости работает с системным буфером. Между сессиями можно передавать JSON без доступа ядра к рабочему столу. Само ядро не читает HTML или RTF из буфера другой программы. [Blue](blue.md) преобразует HTML в текст с базовым оформлением. [Green](green.md) публикует в системном буфере таблицу с табуляциями и отдельные данные для переноса ячеек со стилями.
 
 ## Как повторить примеры релиза
 
@@ -8,14 +8,14 @@
 
 ```sh
 ex=examples
-mkdir demo5
-rusty-office new-word demo5/pages.docx "$ex/pages.json"
-echo '{"op":"sections"}' | rusty-office query demo5/pages.docx -
-echo '{"format":"pdf"}' | rusty-office export demo5/pages.docx - > demo5/pages.pdf
-rusty-office new-excel demo5/orders.xlsx Заказы
-rusty-office edit demo5/orders.xlsx demo5/orders.xlsx "$ex/excel.json"
-rusty-office edit demo5/orders.xlsx demo5/orders.xlsx "$ex/print.json"
-echo '{"op":"layout","sheet":"Заказы"}' | rusty-office query demo5/orders.xlsx -
+mkdir demo6
+rusty-office new-word demo6/pages.docx "$ex/pages.json"
+echo '{"op":"sections"}' | rusty-office query demo6/pages.docx -
+echo '{"format":"pdf"}' | rusty-office export demo6/pages.docx - > demo6/pages.pdf
+rusty-office new-excel demo6/orders.xlsx Заказы
+rusty-office edit demo6/orders.xlsx demo6/orders.xlsx "$ex/excel.json"
+rusty-office edit demo6/orders.xlsx demo6/orders.xlsx "$ex/print.json"
+echo '{"op":"layout","sheet":"Заказы"}' | rusty-office query demo6/orders.xlsx -
 ```
 
 [Двухстраничный образец](../examples/pages.json) содержит разные начертания, таблицу и нумерацию страниц. [Параметры печати книги](../examples/print.json) рассчитаны на [таблицу заказов](../examples/excel.json). Для экспорта XLSX в PDF нужны [LibreOffice и Poppler](rendering.md).

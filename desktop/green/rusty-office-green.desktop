@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Office Green
+GenericName=Spreadsheet
+GenericName[ru]=Табличный редактор
+Comment=Edit XLSX spreadsheets and calculate formulas
+Comment[ru]=Редактирование таблиц и расчёт формул XLSX
+Icon=rusty-office-green
+Exec=rusty-office-green %f
+Terminal=false
+StartupNotify=true
+Categories=Office;Spreadsheet;
+MimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;

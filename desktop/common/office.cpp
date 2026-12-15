@@ -1,0 +1,488 @@
+#include "office.h"
+#include <QSvgRenderer>
+
+QIcon glyph(const QString &name, const QString &color) {
+    static QHash<QString, QIcon> cache;
+    auto key = name + color;
+    if (!cache.contains(key)) {
+        QFile svg(":/icons/" + name + ".svg");
+        if (!svg.open(QIODevice::ReadOnly)) {
+            qWarning() << "Нет значка" << name;
+            return {};
+        }
+        QSvgRenderer renderer(svg.readAll().replace("currentColor", color.toUtf8()));
+        QIcon icon;
+        for (int size : {16, 18, 24, 28, 32, 48, 64}) {
+            QPixmap pix(size, size);
+            pix.fill(Qt::transparent);
+            QPainter painter(&pix);
+            renderer.render(&painter);
+            painter.end();
+            icon.addPixmap(pix);
+        }
+        cache.insert(key, icon);
+    }
+    return cache.value(key);
+}
+
+QHBoxLayout *row(QWidget *p, int gap) {
+    auto line = new QHBoxLayout(p);
+    line->setSpacing(gap);
+    line->setContentsMargins(0, 0, 0, 0);
+    return line;
+}
+QVBoxLayout *column(QWidget *p, int gap) {
+    auto box = new QVBoxLayout(p);
+    box->setSpacing(gap);
+    box->setContentsMargins(0, 0, 0, 0);
+    return box;
+}
+
+void writeBytes(const QString &path, const QByteArray &data) {
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
+        throw file.errorString();
+}
+
+void configureApp(QApplication &app, const QString &edition) {
+    app.setOrganizationName("Rusty Office");
+    app.setApplicationName("Rusty Office " + edition);
+    app.setApplicationVersion("0.1.0-alpha.6");
+    app.setDesktopFileName("rusty-office-" + edition.toLower());
+    app.setWindowIcon(QIcon(":/app.svg"));
+    app.setStyle("Fusion");
+    app.setPalette(app.style()->standardPalette());
+    auto translator = new QTranslator(&app);
+    if (translator->load("qtbase_ru", QLibraryInfo::location(QLibraryInfo::TranslationsPath)))
+        app.installTranslator(translator);
+}
+
+OfficeWindow::OfficeWindow(QString name) : edition(name) {
+    bool blue = edition == "Blue";
+    accent = blue ? "#2054ad" : "#107354";
+    tint = blue ? "#e1edff" : "#dcf4ea";
+    extension = blue ? "docx" : "xlsx";
+    QFile style(":/style.qss");
+    style.open(QIODevice::ReadOnly);
+    qApp->setStyleSheet(QString::fromUtf8(style.readAll()).replace("@accent", accent).replace("@tint", tint));
+    setAcceptDrops(true);
+    resize(1240, 820);
+    auto root = new QWidget;
+    root->setObjectName("root");
+    setCentralWidget(root);
+    auto layout = column(root, 0);
+    auto band = new QWidget;
+    band->setObjectName("band");
+    layout->addWidget(band);
+    auto top = row(band, 5);
+    top->setContentsMargins(14, 7, 14, 7);
+    auto mark = new QLabel;
+    mark->setPixmap(windowIcon().pixmap(32));
+    top->addWidget(mark);
+    auto brand = new QLabel(qApp->applicationName());
+    brand->setObjectName("brand");
+    top->addWidget(brand);
+    top->addSpacing(14);
+    auto quick = [&](QString icon, QString text, Action fn) {
+        return button(top, icon, text, fn, false, false, "#ffffff");
+    };
+    quick("save", "Сохранить (Ctrl+S)", [this] { save(); });
+    undoButton = quick("undo-2", "Отменить (Ctrl+Z)", [this] { history(false); });
+    redoButton = quick("redo-2", "Повторить (Ctrl+Y)", [this] { history(true); });
+    caption->setObjectName("caption");
+    caption->setAlignment(Qt::AlignCenter);
+    caption->setTextFormat(Qt::PlainText);
+    caption->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    top->addWidget(caption, 1);
+    search->setObjectName("search");
+    search->setFixedWidth(235);
+    search->setPlaceholderText("Поиск команд    Alt+Q");
+    search->addAction(glyph("search", "#4a607d"), QLineEdit::LeadingPosition);
+    search->setClearButtonEnabled(true);
+    top->addWidget(search);
+    shortcut(QKeySequence("Alt+Q"), [this] {
+        search->setFocus();
+        search->selectAll();
+    });
+    auto strip = new QWidget;
+    strip->setObjectName("tabstrip");
+    layout->addWidget(strip);
+    auto nav = row(strip);
+    nav->setContentsMargins(7, 0, 10, 0);
+    auto file = new QToolButton;
+    file->setText("Файл");
+    file->setObjectName("file");
+    file->setMenu(files);
+    file->setPopupMode(QToolButton::InstantPopup);
+    nav->addWidget(file);
+    tabs->setDrawBase(false);
+    tabs->setExpanding(false);
+    nav->addWidget(tabs);
+    nav->addStretch();
+    auto fold = button(
+        nav, "chevron-up", "Свернуть ленту", [this] { ribbon->setVisible(ribbon->isHidden()); }, false, true);
+    connect(fold, &QToolButton::toggled, this,
+            [fold](bool on) { fold->setIcon(glyph(on ? "chevron-down" : "chevron-up")); });
+    shortcut(QKeySequence("Ctrl+F1"), [fold] { fold->click(); });
+    connect(tabs, &QTabBar::tabBarClicked, this, [fold](int) {
+        if (fold->isChecked())
+            fold->click();
+    });
+    connect(tabs, &QTabBar::currentChanged, ribbon, &QStackedWidget::setCurrentIndex);
+    ribbon->setObjectName("tools");
+    ribbon->setFixedHeight(109);
+    layout->addWidget(ribbon);
+    body = column(nullptr, 0);
+    layout->addLayout(body, 1);
+    fileAction("file-plus-2", "Создать", QKeySequence::New, [this] { openFile({}); });
+    fileAction("folder-open", "Открыть…", QKeySequence::Open, [this] { chooseFile(); });
+    recent->setTitle("Недавние");
+    recent->setIcon(glyph("file-clock"));
+    files->addMenu(recent);
+    connect(recent, &QMenu::aboutToShow, this, [this] {
+        recent->clear();
+        for (auto item : QSettings().value("recent").toStringList())
+            recent->addAction(item, [this, item] { openFile(item); });
+        if (recent->isEmpty())
+            recent->addAction("Список пуст")->setEnabled(false);
+    });
+    files->addSeparator();
+    fileAction("save", "Сохранить", QKeySequence::Save, [this] { save(); });
+    fileAction("save-all", "Сохранить как…", QKeySequence("Ctrl+Shift+S"), [this] { save(true); });
+    shortcut(QKeySequence::Undo, [this] { undoButton->click(); });
+    shortcut(QKeySequence("Ctrl+Y"), [this] { redoButton->click(); });
+    shortcut(QKeySequence("Ctrl+Shift+Z"), [this] { redoButton->click(); });
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->addWidget(detail, 1);
+    state->setTextFormat(Qt::PlainText);
+    statusBar()->addPermanentWidget(state);
+    auto zoomBox = new QWidget;
+    auto controls = row(zoomBox);
+    zoom->setRange(60, 200);
+    zoom->setSingleStep(10);
+    zoom->setValue(100);
+    zoom->setFixedWidth(125);
+    button(controls, "minus", "Уменьшить", [this] { setZoom(percent() - 10); });
+    controls->addWidget(zoom);
+    button(controls, "plus", "Увеличить", [this] { setZoom(percent() + 10); });
+    zoomValue->setFixedWidth(65);
+    zoomValue->setText("100 %");
+    controls->addWidget(zoomValue);
+    statusBar()->addPermanentWidget(zoomBox);
+    connect(zoom, &QSlider::valueChanged, this, [this](int value) {
+        zoomValue->setText(QString::number(value) + " %");
+        scale(value);
+    });
+}
+
+void OfficeWindow::start(QString file) {
+    files->addSeparator();
+    fileAction("info", "О программе", {}, [this] {
+        QMessageBox::about(this, qApp->applicationName(),
+                           qApp->applicationName() + "\n" + qApp->applicationVersion() +
+                               "\n\nЛокальный редактор " + extension.toUpper() +
+                               " для Альт.\nЯдро Rusty-office alpha.6 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               "копии важных документов. Поддержка формата неполная.");
+    });
+    fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
+    auto complete = new QCompleter(commands.keys(), this);
+    complete->setFilterMode(Qt::MatchContains);
+    complete->setCaseSensitivity(Qt::CaseInsensitive);
+    search->setCompleter(complete);
+    connect(complete, QOverload<const QString &>::of(&QCompleter::activated), this, [this](QString text) {
+        QTimer::singleShot(0, this, [this, text] {
+            search->clear();
+            if (auto b = commands.value(text))
+                b->click();
+        });
+    });
+    auto size = screen()->availableGeometry().size();
+    resize(qMin(width(), size.width() - 20), qMin(height(), size.height() - 55));
+    show();
+    if (!openFile({})) {
+        close();
+        return;
+    }
+    if (!file.isEmpty())
+        openFile(file);
+}
+
+void OfficeWindow::shortcut(const QKeySequence &key, Action fn) {
+    auto s = new QShortcut(key, this);
+    connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
+}
+
+QAction *OfficeWindow::fileAction(QString icon, QString text, QKeySequence key, Action fn) {
+    auto a = files->addAction(glyph(icon, accent), text, this, [this, fn] { attempt(fn); });
+    a->setShortcut(key);
+    addAction(a);
+    return a;
+}
+
+QHBoxLayout *OfficeWindow::tab(QString title) {
+    auto page = new QWidget;
+    page->setObjectName("page");
+    auto tools = row(page, 0);
+    tools->setContentsMargins(3, 4, 3, 3);
+    tools->setAlignment(Qt::AlignLeft);
+    auto area = new QScrollArea;
+    area->setFrameShape(QFrame::NoFrame);
+    area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidgetResizable(true);
+    area->setWidget(page);
+    ribbon->addWidget(area);
+    tabs->addTab(title);
+    return tools;
+}
+
+QVBoxLayout *OfficeWindow::group(QHBoxLayout *page, QString title) {
+    auto panel = new QFrame;
+    panel->setObjectName("group");
+    auto box = column(panel, 0);
+    box->setContentsMargins(9, 0, 9, 0);
+    auto actions = column(nullptr, 2);
+    actions->setAlignment(Qt::AlignCenter);
+    box->addLayout(actions, 1);
+    auto label = new QLabel(title);
+    label->setAlignment(Qt::AlignCenter);
+    label->setObjectName("groupTitle");
+    box->addWidget(label);
+    page->addWidget(panel);
+    return actions;
+}
+
+QToolButton *OfficeWindow::button(QBoxLayout *box, QString icon, QString name, Action fn, bool large,
+                                  bool toggle, QString color) {
+    auto btn = new QToolButton;
+    btn->setIcon(glyph(icon, color.isEmpty() ? (large ? accent : "#34445a") : color));
+    btn->setText(name);
+    btn->setToolTip(name);
+    btn->setAccessibleName(name);
+    btn->setCheckable(toggle);
+    btn->setFocusPolicy(Qt::NoFocus);
+    if (large) {
+        btn->setObjectName("big");
+        btn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        btn->setIconSize(QSize(28, 28));
+    } else {
+        btn->setIconSize(QSize(18, 18));
+        btn->setFixedSize(29, 29);
+    }
+    connect(btn, &QToolButton::clicked, this, [this, fn] { attempt(fn); });
+    box->addWidget(btn);
+    commands.insert(name, btn);
+    return btn;
+}
+
+QMenu *OfficeWindow::clipboardGroup(QHBoxLayout *page, Action paste, Action cut, Action copy) {
+    auto g = group(page, "Буфер обмена");
+    auto line = row();
+    g->addLayout(line);
+    auto pasteButton = button(line, "clipboard-paste", "Вставить", paste, true);
+    auto choices = new QMenu(pasteButton);
+    pasteButton->setMenu(choices);
+    pasteButton->setPopupMode(QToolButton::MenuButtonPopup);
+    auto pair = column();
+    line->addLayout(pair);
+    button(pair, "scissors", "Вырезать (Ctrl+X)", cut);
+    button(pair, "copy", "Копировать (Ctrl+C)", copy);
+    return choices;
+}
+
+void OfficeWindow::viewGroup(QHBoxLayout *page) {
+    auto g = group(page, "Масштаб");
+    auto r = row();
+    g->addLayout(r);
+    button(r, "zoom-out", "Мельче", [this] { setZoom(percent() - 10); }, true);
+    button(r, "maximize-2", "100 %", [this] { setZoom(100); }, true);
+    button(r, "zoom-in", "Крупнее", [this] { setZoom(percent() + 10); }, true);
+}
+
+void OfficeWindow::dirty(bool yes) {
+    modified = yes;
+    updateTitle();
+}
+void OfficeWindow::updateTitle() {
+    auto title = (path.isEmpty() ? (edition == "Blue" ? QString("Документ 1") : QString("Книга 1"))
+                                 : QFileInfo(path).fileName());
+    if (modified)
+        title += "  •";
+    caption->setText(title);
+    setWindowTitle(title + " — " + qApp->applicationName());
+}
+void OfficeWindow::remember() {
+    if (path.isEmpty())
+        return;
+    QSettings settings;
+    auto items = settings.value("recent").toStringList();
+    items.removeAll(path);
+    items.prepend(path);
+    settings.setValue("recent", QStringList(items.mid(0, 10)));
+}
+void OfficeWindow::message(const QString &text) { statusBar()->showMessage(text, 4500); }
+bool OfficeWindow::attempt(const Action &fn) {
+    if (worker.busy())
+        return false;
+    QString error;
+    try {
+        fn();
+        return true;
+    } catch (const QString &e) {
+        error = e;
+    } catch (const std::exception &e) {
+        error = QString::fromUtf8(e.what());
+    }
+    QMessageBox box(QMessageBox::Warning, qApp->applicationName(), {}, QMessageBox::Ok, this);
+    box.setTextFormat(Qt::PlainText);
+    box.setText(error);
+    box.exec();
+    return false;
+}
+bool OfficeWindow::mayDiscard() {
+    if (worker.busy() || !commitPending())
+        return false;
+    if (!modified)
+        return true;
+    auto choice = QMessageBox::question(
+        this, "Несохранённые изменения", "Сохранить изменения перед закрытием?",
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    return choice == QMessageBox::Discard || (choice == QMessageBox::Save && save());
+}
+void OfficeWindow::closeEvent(QCloseEvent *event) {
+    if (mayDiscard())
+        event->accept();
+    else
+        event->ignore();
+}
+void OfficeWindow::dragEnterEvent(QDragEnterEvent *event) {
+    auto urls = event->mimeData()->urls();
+    if (urls.size() == 1 && urls.first().isLocalFile() &&
+        urls.first().toLocalFile().endsWith("." + extension, Qt::CaseInsensitive))
+        event->acceptProposedAction();
+}
+void OfficeWindow::dropEvent(QDropEvent *event) {
+    auto urls = event->mimeData()->urls();
+    if (urls.size() == 1 && urls.first().isLocalFile() && openFile(urls.first().toLocalFile()))
+        event->acceptProposedAction();
+}
+void OfficeWindow::chooseFile() {
+    auto name = QFileDialog::getOpenFileName(
+        this, "Открыть", {}, extension.toUpper() + " (*." + extension + " *." + extension.toUpper() + ")");
+    if (!name.isEmpty())
+        openFile(name);
+}
+bool OfficeWindow::openFile(QString name) {
+    if (!mayDiscard())
+        return false;
+    return attempt([&] {
+        if (!name.isEmpty())
+            name = QFileInfo(name).absoluteFilePath();
+        loadDocument(name);
+        statusBar()->clearMessage();
+        path = name;
+        dirty(false);
+        remember();
+    });
+}
+
+QString OfficeWindow::destination(const QString &suffix, QString suggested) {
+    QFileDialog dlg(this, "Сохранить как", {}, suffix.toUpper() + " (*." + suffix + ")");
+    dlg.setDefaultSuffix(suffix);
+    dlg.setAcceptMode(QFileDialog::AcceptSave);
+    if (suggested.isEmpty())
+        suggested = path.isEmpty() ? caption->text().remove("  •") : QFileInfo(path).completeBaseName();
+    dlg.selectFile(suggested + "." + suffix);
+    if (dlg.exec() != QDialog::Accepted)
+        return {};
+    auto name = dlg.selectedFiles().first();
+    if (!name.endsWith("." + suffix, Qt::CaseInsensitive))
+        throw QString("Ожидается расширение .") + suffix;
+    return name;
+}
+bool OfficeWindow::save(bool as) {
+    if (worker.busy() || !commitPending())
+        return false;
+    bool done = false;
+    attempt([&] {
+        auto name = path;
+        if (as || path.isEmpty() || needsCopy())
+            name = destination(extension,
+                               needsCopy() ? QFileInfo(path).completeBaseName() + " — копия" : QString());
+        if (!name.isEmpty())
+            done = saveFile(name);
+    });
+    return done;
+}
+bool OfficeWindow::saveFile(QString name) {
+    return attempt([&] {
+        if (needsCopy() && QFileInfo(name) == QFileInfo(path))
+            throw QString("Выберите другое имя, чтобы сохранить оригинал.");
+        storeDocument(name);
+        path = name;
+        dirty(false);
+        remember();
+        message("Сохранено");
+    });
+}
+
+QSizeF paperSize(const Obj &setup) {
+    static const QMap<QString, QSizeF> sizes{{"a3", {297, 420}},
+                                             {"a4", {210, 297}},
+                                             {"a5", {148, 210}},
+                                             {"letter", {215.9, 279.4}},
+                                             {"legal", {215.9, 355.6}}};
+    auto size = sizes.value(setup["paper"].toString(), sizes.value("a4"));
+    return setup["orientation"] == "landscape" ? size.transposed() : size;
+}
+
+Obj pageDialog(QWidget *parent, Obj current, bool spreadsheet) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle("Параметры страницы");
+    auto form = new QFormLayout(&dialog);
+    auto paper = new QComboBox;
+    for (QString name : {"A4", "A3", "A5", "Letter", "Legal"})
+        paper->addItem(name, name.toLower());
+    paper->setCurrentIndex(qMax(0, paper->findData(current["paper"].toString())));
+    form->addRow("Бумага", paper);
+    auto orientation = new QComboBox;
+    orientation->addItem("Книжная", "portrait");
+    orientation->addItem("Альбомная", "landscape");
+    orientation->setCurrentIndex(current["orientation"] == "landscape");
+    form->addRow("Ориентация", orientation);
+    QMap<QString, QDoubleSpinBox *> boxes;
+    auto margin = [&](QString key, QString title) {
+        auto box = new QDoubleSpinBox;
+        box->setRange(0, 400);
+        box->setSuffix(" мм");
+        box->setValue(current["margins_mm"].toObject()[key].toDouble(20));
+        form->addRow(title, box);
+        boxes.insert(key, box);
+    };
+    margin("left", "Левое поле");
+    margin("right", "Правое поле");
+    margin("top", "Верхнее поле");
+    margin("bottom", "Нижнее поле");
+    QString key = spreadsheet ? "grid_lines" : "page_numbers";
+    auto option = new QCheckBox(spreadsheet ? "Печатать сетку" : "Нумерация страниц (стр. 1 / 2)");
+    option->setChecked(current[key].toBool());
+    form->addRow(option);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    form->addRow(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    while (dialog.exec() == QDialog::Accepted) {
+        Obj margins;
+        for (auto i = boxes.begin(); i != boxes.end(); ++i)
+            margins[i.key()] = i.value()->value();
+        Obj result{{"paper", paper->currentData().toString()},
+                   {"orientation", orientation->currentData().toString()},
+                   {"margins_mm", margins},
+                   {key, option->isChecked()}};
+        auto size = paperSize(result);
+        if (size.width() >= 1 + margins["left"].toDouble() + margins["right"].toDouble() &&
+            size.height() >= 1 + margins["top"].toDouble() + margins["bottom"].toDouble())
+            return result;
+        QMessageBox::warning(parent, "Поля", "Уменьшите поля, чтобы на странице осталось место для текста.");
+    }
+    return {};
+}

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Rusty Office Blue
+GenericName=Word Processor
+GenericName[ru]=Текстовый редактор
+Comment=Create and edit DOCX documents
+Comment[ru]=Создание и редактирование документов DOCX
+Icon=rusty-office-blue
+Exec=rusty-office-blue %f
+Terminal=false
+StartupNotify=true
+Categories=Office;WordProcessor;
+MimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document;
