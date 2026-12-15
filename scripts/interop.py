@@ -309,6 +309,24 @@ def clipboard(root):
     print("openpyxl clipboard, sparse formatting, print setup and manual breaks OK")
 
 
+def equations(root):
+    path = root / "math.docx"
+    sample = Path(__file__).resolve().parents[1] / "examples/equations.json"
+    cli("new-word", path, sample)
+    saved = docx.Document(path)
+    ns = {"m": "http://schemas.openxmlformats.org/officeDocument/2006/math"}
+    body = ET.fromstring(parts(path)["word/document.xml"])
+    assert len(body.findall(".//m:oMath", ns)) == 6
+    for name in ("f", "rad", "sSup", "sSub", "m", "nary"):
+        assert body.find(f".//m:{name}", ns) is not None, name
+    assert "имеет два" in saved.paragraphs[1].text
+    saved.save(path)
+    paragraphs = json.loads(cli("query", path, request={"op": "paragraphs", "start": 0, "count": 20}))["result"]
+    assert sum(len(p["equations"]) for p in paragraphs) == 6
+    assert paragraphs[1]["equations"][0]["before_run"] == 1
+    print("python-docx OfficeMath equations and text order OK")
+
+
 def backup(root):
     import shutil
     work = root / "work"
@@ -336,3 +354,4 @@ with tempfile.TemporaryDirectory() as tmp:
         excel(Path(tmp))
         backup(Path(tmp))
         clipboard(Path(tmp))
+        equations(Path(tmp))

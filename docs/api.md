@@ -27,7 +27,7 @@
 
 ## Word
 
-[Страницы, выделения и вставка](editing.md) описывает операции `copy_word`, `paste`, `format_range`, `clear_format`, `paragraph_format`, `page_setup`, `page_break`, `new_page`, `section_break`, `page_numbers`. В Rust для чтения выделения можно вызвать `word::clipboard::copy`, для правок — `Session::edit_paragraphs`.
+[Страницы, выделения, вставка и уравнения](editing.md) описывает операции `equation`, `equation_preview`, `copy_word`, `paste`, `format_range`, `clear_format`, `paragraph_format`, `page_setup`, `page_break`, `new_page`, `section_break`, `page_numbers`. В Rust для чтения выделения можно вызвать `word::clipboard::copy`, для правок — `Session::edit_paragraphs`.
 
 ```json
 {"op":"text"}

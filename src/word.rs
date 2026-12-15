@@ -1,5 +1,6 @@
 //! Word editing commands. Paragraph, table and run indices start at zero.
 pub mod clipboard;
+pub mod equations;
 mod format;
 pub mod pages;
 use crate::{Result, invalid, namespaces, package};
@@ -146,6 +147,11 @@ pub enum Edit {
         style: Option<String>,
         align: Option<Align>,
         line_spacing: Option<f64>,
+    },
+    Equation {
+        paragraph: usize,
+        latex: String,
+        replace: Option<usize>,
     },
     AppendRun {
         paragraph: usize,
@@ -346,6 +352,11 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
                     p.set_line_spacing_multiple(*n);
                 }
             }
+            Edit::Equation {
+                paragraph: index,
+                latex,
+                replace,
+            } => equations::write(&mut paragraph(doc, *index)?, latex, *replace)?,
             Edit::AppendRun {
                 paragraph: index,
                 text,
@@ -568,7 +579,7 @@ pub fn paragraphs(doc: &Document, start: usize, count: usize) -> Result<Value> {
             "strike":r.is_strike(),"family":r.font_name(),"points":r.size(),"color":r.color(),"highlight":r.highlight_color(),"script":r.vert_align(),"all_caps":r.all_caps_value(),"small_caps":r.small_caps_value()
         })).collect();
         items.push(
-            json!({"index":i,"text":p.text(),"style":p.style_id(),"runs":runs,"format":ParagraphFormat::read(&p),"page_break_before":p.is_page_break_before(),
+            json!({"index":i,"text":p.text(),"style":p.style_id(),"runs":runs,"equations":equations::read(&p),"format":ParagraphFormat::read(&p),"page_break_before":p.is_page_break_before(),
             "alignment":p.alignment().map(|a|format!("{a:?}").to_lowercase())}),
         );
     }

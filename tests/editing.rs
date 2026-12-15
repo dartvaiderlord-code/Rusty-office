@@ -349,3 +349,55 @@ fn selections_refuse_anchored_content_and_intervening_tables() -> Result<()> {
     assert_eq!(doc.bytes(), &*before);
     Ok(())
 }
+
+#[test]
+fn editable_equations_survive_save_replace_and_undo() -> Result<()> {
+    let mut doc = Session::new_word()?;
+    let formula = r"\frac{a}{2}+\sqrt{x^2+y^2}";
+    let preview = call(&mut doc, json!({"op":"equation_preview","latex":formula}))?;
+    assert!(preview["mathml"].as_str().unwrap().contains("<mfrac>"));
+    call(
+        &mut doc,
+        json!({"op":"word","edits":[
+            {"op":"paragraph","text":"Ответ: "},
+            {"op":"equation","paragraph":0,"latex":formula},
+            {"op":"append_run","paragraph":0,"text":" и "},
+            {"op":"equation","paragraph":0,"latex":r"\sum_{i=1}^{n}{x_i}"},
+            {"op":"append_run","paragraph":0,"text":"."}
+        ]}),
+    )?;
+    let mut doc = Session::from_bytes(doc.snapshot())?;
+    let items = read(&mut doc)?;
+    let eq = &items[0]["equations"];
+    assert_eq!(eq[0]["before_run"], 1);
+    assert_eq!(eq[1]["before_run"], 2);
+    assert_eq!(eq[0]["mathml"], preview["mathml"]);
+    assert!(doc.export(Export::Pdf)?.starts_with(b"%PDF-"));
+    call(
+        &mut doc,
+        json!({"op":"word","edits":[{"op":"equation","paragraph":0,"replace":0,"latex":r"\sqrt{9}=3"}]}),
+    )?;
+    let changed = read(&mut Session::from_bytes(doc.snapshot())?)?;
+    assert!(
+        changed[0]["equations"][0]["mathml"]
+            .as_str()
+            .unwrap()
+            .contains("<msqrt>")
+    );
+    assert_ne!(changed[0]["equations"][0], eq[0]);
+    assert_eq!(changed[0]["equations"][1], eq[1]);
+    call(&mut doc, json!({"op":"undo"}))?;
+    assert_eq!(read(&mut doc)?, items);
+    Ok(())
+}
+
+#[test]
+fn invalid_equation_does_not_change_document() -> Result<()> {
+    let mut doc = Session::new_word()?;
+    let original = doc.snapshot();
+    for latex in ["", r"\frac{x}{", r"\unknown{x}", &"a".repeat(8193)] {
+        assert!(call(&mut doc,json!({"op":"word","edits":[{"op":"paragraph","text":"discard"},{"op":"equation","paragraph":0,"latex":latex}]})).is_err());
+        assert_eq!(doc.bytes(), &*original);
+    }
+    Ok(())
+}

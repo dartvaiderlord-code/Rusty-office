@@ -15,3 +15,6 @@ QTextTableFormat tableStyle();
 
 Obj documentPage(QTextDocument *document);
 void setDocumentPage(QTextDocument *document, const Obj &setup);
+
+Obj fontInfo(QTextCharFormat fmt);
+QTextCharFormat character(Obj run);

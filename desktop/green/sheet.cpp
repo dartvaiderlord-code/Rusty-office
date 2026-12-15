@@ -1,4 +1,5 @@
 #include "sheet.h"
+#include "clipboard.h"
 
 QString columnName(int col) {
     QString name;
@@ -275,4 +276,78 @@ void Cells::invalidate() {
     cache.clear();
     readError = false;
     emit dataChanged(index(0, 0), index(Rows - 1, Columns - 1));
+}
+
+// One rectangular HTML table. Only direct formatting is mapped. A string
+// beginning with '=' in HTML never becomes an executable formula.
+Obj htmlCells(const QString &html, bool textOnly) {
+    if (!html.contains("<table", Qt::CaseInsensitive))
+        return {};
+    ClipboardDocument document;
+    if (!document.load(html))
+        return {};
+    auto frames = document.rootFrame()->childFrames();
+    if (frames.size() != 1)
+        return {};
+    auto table = qobject_cast<QTextTable *>(frames.first());
+    if (!table || !table->childFrames().isEmpty() || qint64(table->rows()) * table->columns() > 100000)
+        return {};
+    Array values, ids;
+    Obj palette;
+    QHash<QByteArray, int> styles;
+    for (int r = 0; r < table->rows(); ++r) {
+        Array row, formats;
+        for (int c = 0; c < table->columns(); ++c) {
+            auto cell = table->cellAt(r, c);
+            if (cell.rowSpan() != 1 || cell.columnSpan() != 1)
+                return {};
+            auto text = cell.firstCursorPosition();
+            auto first = text.block().begin();
+            auto font = first.atEnd() ? text.charFormat() : first.fragment().charFormat();
+            auto align = text.blockFormat().alignment();
+            text.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+            auto plain = text.selectedText()
+                             .replace(QChar::ParagraphSeparator, '\n')
+                             .replace(QChar::LineSeparator, '\n')
+                             .remove(QChar::ObjectReplacementCharacter);
+            auto value = parseValue(plain);
+            if (!plain.isEmpty() && (textOnly || value.isObject() || value.isString()))
+                value = plain;
+            row.append(value);
+            Obj style{{"bold", font.fontWeight() >= QFont::Bold},
+                      {"italic", font.fontItalic()},
+                      {"underline", font.fontUnderline()},
+                      {"strike", font.fontStrikeOut()}};
+            if (!font.fontFamily().isEmpty() && font.fontFamily().size() <= 100)
+                style["family"] = font.fontFamily();
+            double points = font.fontPointSize();
+            if (points <= 0)
+                points = font.intProperty(QTextFormat::FontPixelSize) * .75;
+            if (points >= 1 && points <= 409)
+                style["points"] = points;
+            if (font.foreground().style() == Qt::SolidPattern)
+                style["color"] = font.foreground().color().name().mid(1);
+            auto fill = cell.format().background();
+            if (fill.style() != Qt::SolidPattern)
+                fill = font.background();
+            if (fill.style() == Qt::SolidPattern)
+                style["fill"] = fill.color().name().mid(1);
+            if (align & Qt::AlignHCenter)
+                style["horizontal"] = "center";
+            if (align & Qt::AlignRight)
+                style["horizontal"] = "right";
+            auto key = QJsonDocument(style).toJson(QJsonDocument::Compact);
+            if (!styles.contains(key)) {
+                if (styles.size() >= 128)
+                    return {};
+                int id = styles.size();
+                styles.insert(key, id);
+                palette[QString::number(id)] = style;
+            }
+            formats.append(styles.value(key));
+        }
+        values.append(row);
+        ids.append(formats);
+    }
+    return {{"values", values}, {"formatting", Obj{{"ids", ids}, {"digest", "html"}, {"palette", palette}}}};
 }

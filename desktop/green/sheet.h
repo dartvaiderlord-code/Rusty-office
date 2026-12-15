@@ -39,3 +39,5 @@ public:
     Obj cell(int r, int c) const;
     void invalidate();
 };
+
+Obj htmlCells(const QString &html, bool textOnly);

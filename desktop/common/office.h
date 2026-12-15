@@ -49,6 +49,10 @@ protected:
     QVBoxLayout *group(QHBoxLayout *page, QString title);
     QToolButton *button(QBoxLayout *box, QString icon, QString name, Action fn, bool large = false,
                         bool toggle = false, QString color = {});
+    QComboBox *fontPicker(QBoxLayout *line, std::function<void(QString)> apply);
+    using Presets = QList<QPair<QString, Obj>>;
+    QToolButton *styleMenu(QBoxLayout *line, const Presets &items, std::function<Obj()> read,
+                           std::function<void(Obj)> apply);
     QMenu *clipboardGroup(QHBoxLayout *page, Action paste, Action cut, Action copy);
     void viewGroup(QHBoxLayout *page);
     void setZoom(int v) { zoom->setValue(v); }

@@ -32,6 +32,9 @@ pub enum Request {
     },
     Comments,
     Pages,
+    EquationPreview {
+        latex: String,
+    },
     Sections,
     CopyWord {
         range: word::clipboard::Selection,
@@ -133,6 +136,7 @@ impl Session {
                 info
             }
             Request::Text => json!(self.word()?.text()),
+            Request::EquationPreview { latex } => word::equations::preview(&latex)?,
             Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
             Request::Table { index } => word::table(self.word()?, index)?,
             Request::Comments => Value::Array(

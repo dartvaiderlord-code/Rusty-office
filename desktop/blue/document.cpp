@@ -1,4 +1,5 @@
 #include "document.h"
+#include "equation.h"
 #include "office.h"
 
 // Keep page settings in the document so they participate in native Qt undo.
@@ -130,14 +131,14 @@ QTextTableFormat tableStyle() {
     return style;
 }
 
-static QTextCharFormat character(Obj run) {
+QTextCharFormat character(Obj run) {
     QTextCharFormat f;
     if (run["family"].isString())
         f.setFontFamily(run["family"].toString());
     if (run["points"].isDouble())
         f.setFontPointSize(qBound(1., run["points"].toDouble(), 500.));
-    if (run["bold"].toBool())
-        f.setFontWeight(QFont::Bold);
+    if (run["bold"].isBool())
+        f.setFontWeight(run["bold"].toBool() ? QFont::Bold : QFont::Normal);
     f.setFontItalic(run["italic"].toBool());
     f.setFontUnderline(run["underline"].toBool());
     f.setFontStrikeOut(run["strike"].toBool());
@@ -212,19 +213,26 @@ void displayWord(QTextDocument *doc, const WordData &data) {
         QString text;
         for (auto run : runs)
             text += run.toObject()["text"].toString();
-        if (text != block["text"].toString())
+        auto math = block["equations"].toArray();
+        if (math.isEmpty() && text != block["text"].toString()) {
             c.insertText(block["text"].toString(), QTextCharFormat());
-        else
-            for (auto r : runs) {
-                auto run = r.toObject();
-                c.insertText(run["text"].toString(), character(run));
+        } else {
+            int m = 0;
+            for (int i = 0; i <= runs.size(); ++i) {
+                while (m < math.size() && math.at(m).toObject()["before_run"].toInt() == i)
+                    equations::insert(c, math.at(m++).toObject());
+                if (i < runs.size()) {
+                    auto run = runs.at(i).toObject();
+                    c.insertText(run["text"].toString(), character(run));
+                }
             }
+        }
     }
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
 }
 
-static Obj fontInfo(QTextCharFormat fmt) {
+Obj fontInfo(QTextCharFormat fmt) {
     Obj font{{"bold", fmt.fontWeight() >= QFont::Bold},
              {"italic", fmt.fontItalic()},
              {"strike", fmt.fontStrikeOut()},
@@ -282,6 +290,23 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
         for (auto f = block.begin(); !f.atEnd(); ++f) {
             auto frag = f.fragment();
             auto text = frag.text().replace(QChar::LineSeparator, '\n');
+            if (equations::isEquation(frag.charFormat()) &&
+                text.contains(QChar::ObjectReplacementCharacter)) {
+                if (first) {
+                    bool newPage = fmt.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore;
+                    edits.append(
+                        Obj{{"op", "paragraph"}, {"text", ""}, {"align", side}, {"new_page", newPage}});
+                    first = false;
+                }
+                auto latex = frag.charFormat().stringProperty(equations::Source);
+                for (auto ch : text) {
+                    if (ch == QChar::ObjectReplacementCharacter)
+                        edits.append(Obj{{"op", "equation"}, {"paragraph", index}, {"latex", latex}});
+                    else
+                        edits.append(Obj{{"op", "append_run"}, {"paragraph", index}, {"text", QString(ch)}});
+                }
+                continue;
+            }
             auto font = fontInfo(frag.charFormat());
             if (first && numbered) {
                 edits.append(

@@ -1,4 +1,4 @@
-# Страницы, выделения и вставка в альфе 6
+# Страницы, выделения, вставка и уравнения
 
 Операции доступны через Rust, JSON и C ABI v1. Приложение хранит результат копирования, выбирает режим вставки и при необходимости работает с системным буфером. Между сессиями можно передавать JSON без доступа ядра к рабочему столу. Само ядро не читает HTML или RTF из буфера другой программы. [Blue](blue.md) преобразует HTML в текст с базовым оформлением. [Green](green.md) публикует в системном буфере таблицу с табуляциями и отдельные данные для переноса ячеек со стилями.
 
@@ -8,14 +8,14 @@
 
 ```sh
 ex=examples
-mkdir demo6
-rusty-office new-word demo6/pages.docx "$ex/pages.json"
-echo '{"op":"sections"}' | rusty-office query demo6/pages.docx -
-echo '{"format":"pdf"}' | rusty-office export demo6/pages.docx - > demo6/pages.pdf
-rusty-office new-excel demo6/orders.xlsx Заказы
-rusty-office edit demo6/orders.xlsx demo6/orders.xlsx "$ex/excel.json"
-rusty-office edit demo6/orders.xlsx demo6/orders.xlsx "$ex/print.json"
-echo '{"op":"layout","sheet":"Заказы"}' | rusty-office query demo6/orders.xlsx -
+mkdir demo7
+rusty-office new-word demo7/pages.docx "$ex/pages.json"
+echo '{"op":"sections"}' | rusty-office query demo7/pages.docx -
+echo '{"format":"pdf"}' | rusty-office export demo7/pages.docx - > demo7/pages.pdf
+rusty-office new-excel demo7/orders.xlsx Заказы
+rusty-office edit demo7/orders.xlsx demo7/orders.xlsx "$ex/excel.json"
+rusty-office edit demo7/orders.xlsx demo7/orders.xlsx "$ex/print.json"
+echo '{"op":"layout","sheet":"Заказы"}' | rusty-office query demo7/orders.xlsx -
 ```
 
 [Двухстраничный образец](../examples/pages.json) содержит разные начертания, таблицу и нумерацию страниц. [Параметры печати книги](../examples/print.json) рассчитаны на [таблицу заказов](../examples/excel.json). Для экспорта XLSX в PDF нужны [LibreOffice и Poppler](rendering.md).
@@ -74,6 +74,21 @@ echo '{"op":"layout","sheet":"Заказы"}' | rusty-office query demo6/orders.
 Доступны `family`, `points`, `bold`, `italic`, `underline`, `strike`, `color` (RRGGBB), `highlight` (имя цвета Word, например `yellow` или `none`), `script` (`baseline`, `superscript`, `subscript`), `all_caps`, `small_caps`. Копируются явные свойства. Стили, наследуемые из темы или шаблона, могут отличаться в другой сессии.
 
 Выделение поддерживает до 4096 соседних обычных абзацев основного текста и до 16 МиБ их XML. Для вставки доступны до 4 МиБ текста и до 65 536 фрагментов. Абзацы с привязками комментариев, полями, закладками, ссылками, исправлениями, рисунками и границами разделов исключены из этой операции. Пересечение таблицы отклоняется. Перезапись выделения требует обычного DOCX с основной частью `word/document.xml` до 32 МиБ и префиксом `w`. Ошибку можно обработать в интерфейсе до сохранения.
+
+## Уравнения Word
+
+Операция `equation` дописывает в конец абзаца редактируемое уравнение OfficeMath. Чтобы продолжить текст после него, используйте `append_run`. Необязательное поле `replace` задаёт индекс существующего уравнения с нуля в этом абзаце. Для замены поддерживаются встроенные формулы и отдельные блоки, содержащие ровно одну формулу.
+
+```json
+{"op":"word","edits":[{"op":"paragraph","text":"Ответ "},{"op":"equation","paragraph":0,"latex":"\\frac{a}{b}+x^2"},{"op":"append_run","paragraph":0,"text":"."}]}
+```
+
+Запрос `{"op":"equation_preview","latex":"\\sqrt{x}"}` проверяет выражение и возвращает `mathml` и исходный `latex`, не меняя документ. В JSON обратную косую черту удваивают. Поле `equations` в ответе `paragraphs` содержит каноническую запись LaTeX, MathML, число текстовых фрагментов перед формулой `before_run`, признак отдельного блока `display` и индикатор ограничений преобразования `limited`. Не заменяйте оригинал содержимым предпросмотра, если импорт не был точным. Команды, которые преобразователь отклоняет или предлагает отбросить, приводят к ошибке без изменения документа.
+
+```sh
+rusty-office new-word equations.docx examples/equations.json
+echo '{"op":"paragraphs","start":0,"count":10}' | rusty-office query equations.docx -
+```
 
 ## Excel
 

@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.1.0-alpha.6");
+    app.setApplicationVersion("0.1.0-alpha.7");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -75,9 +75,9 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     band->setObjectName("band");
     layout->addWidget(band);
     auto top = row(band, 5);
-    top->setContentsMargins(14, 7, 14, 7);
+    top->setContentsMargins(12, 3, 12, 3);
     auto mark = new QLabel;
-    mark->setPixmap(windowIcon().pixmap(32));
+    mark->setPixmap(windowIcon().pixmap(27));
     top->addWidget(mark);
     auto brand = new QLabel(qApp->applicationName());
     brand->setObjectName("brand");
@@ -130,7 +130,7 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     });
     connect(tabs, &QTabBar::currentChanged, ribbon, &QStackedWidget::setCurrentIndex);
     ribbon->setObjectName("tools");
-    ribbon->setFixedHeight(109);
+    ribbon->setFixedHeight(96);
     layout->addWidget(ribbon);
     body = column(nullptr, 0);
     layout->addLayout(body, 1);
@@ -181,7 +181,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office alpha.6 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office alpha.7 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
@@ -223,7 +223,7 @@ QHBoxLayout *OfficeWindow::tab(QString title) {
     auto page = new QWidget;
     page->setObjectName("page");
     auto tools = row(page, 0);
-    tools->setContentsMargins(3, 4, 3, 3);
+    tools->setContentsMargins(3, 2, 3, 2);
     tools->setAlignment(Qt::AlignLeft);
     auto area = new QScrollArea;
     area->setFrameShape(QFrame::NoFrame);
@@ -239,7 +239,7 @@ QVBoxLayout *OfficeWindow::group(QHBoxLayout *page, QString title) {
     auto panel = new QFrame;
     panel->setObjectName("group");
     auto box = column(panel, 0);
-    box->setContentsMargins(9, 0, 9, 0);
+    box->setContentsMargins(7, 0, 7, 0);
     auto actions = column(nullptr, 2);
     actions->setAlignment(Qt::AlignCenter);
     box->addLayout(actions, 1);
@@ -266,7 +266,7 @@ QToolButton *OfficeWindow::button(QBoxLayout *box, QString icon, QString name, A
         btn->setIconSize(QSize(28, 28));
     } else {
         btn->setIconSize(QSize(18, 18));
-        btn->setFixedSize(29, 29);
+        btn->setFixedSize(27, 27);
     }
     connect(btn, &QToolButton::clicked, this, [this, fn] { attempt(fn); });
     box->addWidget(btn);
@@ -279,6 +279,7 @@ QMenu *OfficeWindow::clipboardGroup(QHBoxLayout *page, Action paste, Action cut,
     auto line = row();
     g->addLayout(line);
     auto pasteButton = button(line, "clipboard-paste", "Вставить", paste, true);
+    pasteButton->setMinimumWidth(94);
     auto choices = new QMenu(pasteButton);
     pasteButton->setMenu(choices);
     pasteButton->setPopupMode(QToolButton::MenuButtonPopup);
@@ -485,4 +486,99 @@ Obj pageDialog(QWidget *parent, Obj current, bool spreadsheet) {
         QMessageBox::warning(parent, "Поля", "Уменьшите поля, чтобы на странице осталось место для текста.");
     }
     return {};
+}
+
+QComboBox *OfficeWindow::fontPicker(QBoxLayout *line, std::function<void(QString)> apply) {
+    auto field = new QComboBox;
+    field->setObjectName("fontFamily");
+    field->setAccessibleName("Поиск шрифта");
+    field->setToolTip("Найти шрифт по части названия (Ctrl+Shift+F)");
+    field->setFixedWidth(155);
+    field->setEditable(true);
+    field->setInsertPolicy(QComboBox::NoInsert);
+    field->addItems(QFontDatabase().families());
+    field->lineEdit()->setPlaceholderText("Поиск шрифта");
+    auto complete = field->completer();
+    complete->setFilterMode(Qt::MatchContains);
+    complete->setCaseSensitivity(Qt::CaseInsensitive);
+    complete->setCompletionMode(QCompleter::PopupCompletion);
+    complete->setMaxVisibleItems(12);
+    line->addWidget(field);
+    connect(field, QOverload<int>::of(&QComboBox::activated), this, [this, field, apply](int i) {
+        if (i >= 0)
+            attempt([&] { apply(field->itemText(i)); });
+    });
+    shortcut(QKeySequence("Ctrl+Shift+F"), [this, field] {
+        tabs->setCurrentIndex(0);
+        if (ribbon->isHidden())
+            tabs->tabBarClicked(0);
+        field->setFocus();
+        field->lineEdit()->selectAll();
+    });
+    return field;
+}
+
+QToolButton *OfficeWindow::styleMenu(QBoxLayout *line, const Presets &items, std::function<Obj()> read,
+                                     std::function<void(Obj)> apply) {
+    auto trigger = button(line, "palette", "Стили ▾", [] {}, true);
+    trigger->setPopupMode(QToolButton::InstantPopup);
+    auto menu = new QMenu(trigger);
+    menu->setObjectName("styles");
+    trigger->setMenu(menu);
+    connect(menu, &QMenu::aboutToShow, this, [this, menu, apply, read, items] {
+        menu->clear();
+        auto add = [&](QString title, Obj format) {
+            QPixmap sample(24, 18);
+            sample.fill(QColor("#" + format["fill"].toString("F1F4F8")));
+            QPainter p(&sample);
+            p.setPen(QColor("#" + format["color"].toString("203450")));
+            QFont f(format["family"].toString("Liberation Sans"));
+            f.setPixelSize(13);
+            f.setBold(format["bold"].toBool());
+            f.setItalic(format["italic"].toBool());
+            p.setFont(f);
+            p.drawText(sample.rect(), Qt::AlignCenter, "Aa");
+            p.end();
+            auto action = menu->addAction(QIcon(sample), title.replace("&", "&&"));
+            action->setData(format);
+            connect(action, &QAction::triggered, this,
+                    [this, apply, format] { attempt([&] { apply(format); }); });
+        };
+        for (const auto &item : items)
+            add(item.first, item.second);
+        menu->addSeparator();
+        const QString key = "styles/personal";
+        const auto saved = QSettings().value(key).toMap();
+        for (auto it = saved.begin(); it != saved.end(); ++it)
+            add(it.key(), Obj::fromVariantMap(it.value().toMap()));
+        menu->addAction("Сохранить текущий стиль…", this, [this, read, key] {
+            attempt([&] {
+                auto data = read();
+                bool ok = false;
+                auto title =
+                    QInputDialog::getText(this, "Новый стиль", "Название", QLineEdit::Normal, {}, &ok)
+                        .trimmed();
+                if (!ok || title.isEmpty())
+                    return;
+                auto saved = QSettings().value(key).toMap();
+                if (title.size() > 60)
+                    throw QString("Укажите название до 60 символов.");
+                if (saved.contains(title) &&
+                    QMessageBox::question(this, "Стили", "Заменить существующий стиль?") != QMessageBox::Yes)
+                    return;
+                saved[title] = data.toVariantMap();
+                QSettings().setValue(key, saved);
+            });
+        });
+        if (!saved.isEmpty()) {
+            auto remove = menu->addMenu("Удалить свой стиль");
+            for (const auto &title : saved.keys())
+                remove->addAction(title, this, [title, key] {
+                    auto saved = QSettings().value(key).toMap();
+                    saved.remove(title);
+                    QSettings().setValue(key, saved);
+                });
+        }
+    });
+    return trigger;
 }
