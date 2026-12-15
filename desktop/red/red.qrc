@@ -1,0 +1,24 @@
+<RCC><qresource prefix="/red">
+  <file>icons/check.svg</file>
+  <file>icons/chevron-down.svg</file>
+  <file>icons/chevron-up.svg</file>
+  <file>icons/circle-alert.svg</file>
+  <file>icons/copy.svg</file>
+  <file>icons/expand.svg</file>
+  <file>icons/external-link.svg</file>
+  <file>icons/file-down.svg</file>
+  <file>icons/folder-open.svg</file>
+  <file>icons/minus.svg</file>
+  <file>icons/move-horizontal.svg</file>
+  <file>icons/panel-left.svg</file>
+  <file>icons/plus.svg</file>
+  <file>icons/refresh-cw.svg</file>
+  <file>icons/scan.svg</file>
+  <file>icons/search.svg</file>
+  <file>icons/settings.svg</file>
+  <file>icons/shrink.svg</file>
+  <file>icons/trash-2.svg</file>
+  <file>icons/x.svg</file>
+  <file>red.svg</file>
+  <file>style.qss</file>
+</qresource></RCC>
