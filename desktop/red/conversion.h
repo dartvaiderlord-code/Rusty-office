@@ -1,5 +1,6 @@
 #pragma once
-#include <QtCore>
+#include "formats.h"
+#include "quickdata.h"
 
 namespace Red {
 constexpr qint64 maxFile = 64LL << 20;
@@ -10,6 +11,12 @@ struct Options {
     bool useCache = false;
     bool compatibleWord = false;
     bool legacyTrusted = false;
+    QStringList enabled = defaults();
+    QStringList quick = defaults(true);
+    bool fast(const Format &type) const {
+        return type.quickOnly() ||
+               (!type.direct() && destination == Destination::Internal && quick.contains(type.ext));
+    }
     static Options load();
     void save() const;
 };
@@ -17,11 +24,12 @@ struct Options {
 struct Result {
     QByteArray pdf;
     QString error;
+    PreviewPtr preview;
+    QString directFile;
     bool cached = false;
     bool office = false;
     qint64 milliseconds = 0;
 };
-QStringList extensions();
 bool legacy(const QString &path);
 Result convert(const QString &path, const Options &options, bool refresh = false);
 bool writePrivate(const QString &path, const QByteArray &bytes);

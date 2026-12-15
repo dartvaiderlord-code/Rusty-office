@@ -3,10 +3,12 @@
 #include <poppler-qt5.h>
 
 namespace Red {
-PdfPtr Pdf::load(const QByteArray &bytes) {
+PdfPtr Pdf::load(const QByteArray &bytes, const QString &path) {
     auto pdf = std::make_shared<Pdf>();
     auto &doc = pdf->document;
-    doc.reset(Poppler::Document::loadFromData(bytes));
+    doc.reset(path.isEmpty() ? Poppler::Document::loadFromData(bytes) : Poppler::Document::load(path));
+    if (doc && doc->isLocked())
+        throw QString("PDF защищён паролем. Откройте незашифрованную копию.");
     if (!doc || doc->isLocked() || doc->numPages() < 1 || doc->numPages() > 10000)
         throw QString("Нет доступных страниц или документ превышает лимит в 10 000 страниц.");
     doc->setRenderHint(Poppler::Document::Antialiasing, true);
@@ -23,6 +25,8 @@ PdfPtr Pdf::load(const QByteArray &bytes) {
 }
 
 QImage Pdf::render(int index, int width) const {
+    if (djvu)
+        return renderDjvu(index, width);
     std::unique_ptr<Poppler::Page> page(document->page(index));
     if (!page)
         return {};
@@ -462,6 +466,23 @@ void Reader::find(const QString &text, int direction) {
     watcher->setFuture(QtConcurrent::run(&renderThread, [doc, text, active] {
         QVector<Match> found;
         for (int i = 0; active->load() && i < doc->sizes.size() && found.size() < 10000; ++i) {
+            if (doc->djvu) {
+                const auto layer = doc->layer(i);
+                int start = 0;
+                for (int at = layer.text.indexOf(text, 0, Qt::CaseInsensitive);
+                     at >= 0 && found.size() < 10000;
+                     at = layer.text.indexOf(text, at + text.size(), Qt::CaseInsensitive)) {
+                    while (start < layer.glyphs.size() && layer.glyphs[start].offset < at)
+                        ++start;
+                    QRectF box;
+                    for (int j = start; j < layer.glyphs.size() && layer.glyphs[j].offset < at + text.size();
+                         ++j)
+                        box = box.united(layer.glyphs[j].box);
+                    if (!box.isEmpty())
+                        found.append(Match{i, box});
+                }
+                continue;
+            }
             std::unique_ptr<Poppler::Page> page(doc->document->page(i));
             if (!page)
                 continue;
@@ -488,6 +509,8 @@ void Reader::copyPage() {
         putText(watcher->result());
     });
     watcher->setFuture(QtConcurrent::run(&renderThread, [doc, index] {
+        if (doc->djvu)
+            return doc->layer(index).text;
         std::unique_ptr<Poppler::Page> page(doc->document->page(index));
         return page ? page->text(QRectF()) : QString();
     }));

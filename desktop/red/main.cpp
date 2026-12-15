@@ -4,10 +4,10 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     Red::setup(app);
     QCommandLineParser args;
-    args.setApplicationDescription("Red — просмотр документов Word и Excel");
+    args.setApplicationDescription("Red — просмотр документов, таблиц и PDF");
     args.addHelpOption();
     args.addVersionOption();
-    args.addPositionalArgument("файл", "Документ Word или Excel", "[файл]");
+    args.addPositionalArgument("файл", "Файл для просмотра", "[файл]");
     args.process(app);
     if (args.positionalArguments().size() > 1)
         args.showHelp(1);

@@ -19,8 +19,7 @@ void Reader::loadText(int page) {
         }
         schedule();
     });
-    watcher->setFuture(QtConcurrent::run(
-        &renderThread, [doc, page] { return TextLayer::extract(doc->document.get(), page); }));
+    watcher->setFuture(QtConcurrent::run(&renderThread, [doc, page] { return doc->layer(page); }));
 }
 
 TextPosition Reader::position(QPoint point, bool requireHit) const {
@@ -129,8 +128,7 @@ void Reader::copy() {
     watcher->setFuture(QtConcurrent::run(&renderThread, [doc, first, last, cached] {
         QString output = "";
         for (int page = first.page; page <= last.page; ++page) {
-            const auto text = cached.contains(page) ? cached.value(page)
-                                                    : TextLayer::extract(doc->document.get(), page).text;
+            const auto text = cached.contains(page) ? cached.value(page) : doc->layer(page).text;
             int start = page == first.page ? first.offset : 0;
             int end = page == last.page ? qMin(last.offset, text.size()) : text.size();
             if (end <= start)

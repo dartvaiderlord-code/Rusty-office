@@ -4,6 +4,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <memory>
+#include <QTextDocument>
+#include <QPdfWriter>
 
 namespace Red {
 Options Options::load() {
@@ -14,6 +16,10 @@ Options Options::load() {
     o.useCache = settings.value("cache", false).toBool();
     o.compatibleWord = settings.value("compatibleWord", false).toBool();
     o.legacyTrusted = settings.value("legacyTrusted", false).toBool();
+    o.enabled = settings.value("formats/enabled", defaults()).toStringList();
+    o.quick = settings.value("formats/quick", defaults(true)).toStringList();
+    if (o.enabled.isEmpty())
+        o.enabled = defaults();
     return o;
 }
 void Options::save() const {
@@ -23,8 +29,9 @@ void Options::save() const {
     settings.setValue("cache", useCache);
     settings.setValue("compatibleWord", compatibleWord);
     settings.setValue("legacyTrusted", legacyTrusted);
+    settings.setValue("formats/enabled", enabled);
+    settings.setValue("formats/quick", quick);
 }
-QStringList extensions() { return {"docx", "docm", "dotx", "dotm", "xlsx", "doc", "xls"}; }
 bool legacy(const QString &path) {
     auto ext = QFileInfo(path).suffix().toLower();
     return ext == "doc" || ext == "xls";
@@ -92,7 +99,7 @@ void prune(bool all = false) {
 
 QString cacheKey(const QByteArray &bytes, const QString &ext, bool office) {
     QCryptographicHash hash(QCryptographicHash::Sha256);
-    hash.addData("Red/PDF/v1/c5e37c84b7abd5f8817886c09db7e693b88ceed8/");
+    hash.addData("Red/PDF/v2/c5e37c84b7abd5f8817886c09db7e693b88ceed8/");
     hash.addData(ext.toLatin1());
     hash.addData(office ? "/office/" : "/native/");
     if (office || ext == "doc") {
@@ -160,6 +167,14 @@ class Kernel {
     }
 
 public:
+    PreviewPtr plainText(const QByteArray &bytes) {
+        call(RO_OPEN_BYTES, bytes);
+        auto p = std::make_shared<Preview>();
+        p->text = QString::fromUtf8(call(RO_EXPORT, R"({"format":"txt"})"));
+        if (p->text.trimmed().isEmpty() || p->text.size() > 8 << 20)
+            throw QString("Нет доступного текста. Выберите печатный вид.");
+        return p;
+    }
     QByteArray exportPdf(const QByteArray &bytes, bool office) {
         call(RO_OPEN_BYTES, bytes);
         if (office)
@@ -173,12 +188,13 @@ public:
 
 // The kernel reads OOXML. For trusted Office 97–2003 inputs, convert a private
 // copy to OOXML first. PDF creation still goes through RO_EXPORT.
-QByteArray importBinary(const QByteArray &bytes, bool excel) {
-    if (!bytes.startsWith(QByteArray::fromHex("d0cf11e0a1b11ae1")))
-        throw QString("Ожидался двоичный файл Word или Excel 97–2003.");
+QByteArray officeConvert(const QByteArray &bytes, const QString &ext, const QString &output) {
+    if ((ext == "doc" || ext == "xls" || ext == "ppt") &&
+        !bytes.startsWith(QByteArray::fromHex("d0cf11e0a1b11ae1")))
+        throw QString("Ожидался двоичный файл Office 97–2003.");
     QTemporaryDir temp(QDir::tempPath() + "/red-import-XXXXXX");
     auto profile = temp.filePath("profile");
-    auto input = temp.filePath(excel ? "source.xls" : "source.doc");
+    auto input = temp.filePath("source." + ext);
     QByteArray macroPolicy = R"xml(<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry">
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
@@ -194,17 +210,50 @@ QByteArray importBinary(const QByteArray &bytes, bool excel) {
     process.setStandardInputFile(QProcess::nullDevice());
     process.start("/usr/bin/libreoffice",
                   {"-env:UserInstallation=" + QUrl::fromLocalFile(profile).toString(QUrl::FullyEncoded),
-                   "--headless", "--nologo", "--norestore", "--nodefault", "--convert-to",
-                   excel ? "xlsx" : "docx", "--outdir", temp.path(), input});
-    auto dest = temp.filePath(excel ? "source.xlsx" : "source.docx");
+                   "--headless", "--nologo", "--norestore", "--nodefault", "--convert-to", output, "--outdir",
+                   temp.path(), input});
+    auto dest = temp.filePath("source." + output);
     if (!process.waitForStarted() || !process.waitForFinished(120000) ||
         process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0 ||
         !QFileInfo(dest).isFile()) {
         process.kill();
         process.waitForFinished(2000);
-        throw QString("Не удалось импортировать старый формат. Проверьте файл и установленный LibreOffice.");
+        throw QString("Не удалось преобразовать документ. Проверьте файл и установленный LibreOffice.");
     }
     return readLimited(dest);
+}
+
+// Plain text and CSV stay local and never go through a spreadsheet formula interpreter.
+QByteArray plainPdf(const QString &ext, const QByteArray &bytes) {
+    auto p = readQuick(ext, bytes);
+    QString text = p->text;
+    if (!p->sheets.isEmpty()) {
+        const auto &sheet = p->sheets.first();
+        if (qint64(sheet.rows) * sheet.columns > 1000000)
+            throw QString("Таблица слишком велика для печати.");
+        for (int r = 0; r < sheet.rows; ++r) {
+            for (int c = 0; c < sheet.columns; ++c) {
+                if (c)
+                    text += '\t';
+                text += sheet.at(r, c);
+            }
+            text += '\n';
+        }
+    }
+    if (text.size() > 8 << 20)
+        throw QString("Слишком большой объём текста для печати.");
+    QBuffer buffer;
+    buffer.open(QIODevice::WriteOnly);
+    {
+        QPdfWriter writer(&buffer);
+        writer.setResolution(96);
+        writer.setPageSize(QPageSize(QPageSize::A4));
+        QTextDocument doc;
+        doc.setDefaultFont(QFont("Liberation Sans", 11));
+        doc.setPlainText(text);
+        doc.print(&writer);
+    }
+    return buffer.data();
 }
 } // namespace
 
@@ -213,14 +262,33 @@ Result convert(const QString &path, const Options &options, bool refresh) {
     timer.start();
     Result result;
     try {
-        auto ext = QFileInfo(path).suffix().toLower();
-        if (!extensions().contains(ext))
-            throw QString("Выберите документ Word или Excel поддерживаемого формата.");
+        const auto type = formatOf(path);
+        if (!type)
+            throw QString("Формат файла не поддерживается.");
+        const auto ext = type->ext;
+        if (!options.enabled.contains(ext))
+            throw QString("Формат %1 отключён. Включите его в настройках на вкладке «Форматы».")
+                .arg(ext.toUpper());
         if (legacy(path) && !options.legacyTrusted)
             throw QString("Для DOC и XLS необходимо подтвердить импорт.");
+        if (type->direct()) {
+            QFileInfo info(path);
+            if (!info.isFile() || !info.isReadable() || info.size() == 0)
+                throw QString("Проверьте размер файла и права доступа.");
+            result.directFile = info.absoluteFilePath();
+            result.milliseconds = timer.elapsed();
+            return result;
+        }
         auto bytes = readLimited(path);
-        result.office =
-            ext == "xlsx" || ext == "xls" || ((ext == "docx" || ext == "doc") && options.compatibleWord);
+        const bool word = type->route == Route::Word && ext != "doc";
+        if (options.fast(*type)) {
+            result.preview = word ? Kernel().plainText(bytes) : readQuick(ext, bytes);
+            result.milliseconds = timer.elapsed();
+            return result;
+        }
+        result.office = ext == "xlsx" || ext == "xls" ||
+                        ((ext == "docx" || ext == "doc") && options.compatibleWord) ||
+                        (type->route == Route::Slides || ext == "rtf" || ext == "odt" || ext == "ods");
         // The default keeps just the last PDF in this window's conversion thread.
         // Neither the cache directory nor a PDF file is created in this mode.
         static thread_local QString lastKey;
@@ -235,8 +303,15 @@ Result convert(const QString &path, const Options &options, bool refresh) {
         result.cached = !result.pdf.isEmpty();
         if (!result.cached) {
             if (legacy(path))
-                bytes = importBinary(bytes, ext == "xls");
-            result.pdf = Kernel().exportPdf(bytes, result.office);
+                bytes = officeConvert(bytes, ext, ext == "xls" ? "xlsx" : "docx");
+            if (word || ext == "xlsx" || legacy(path))
+                result.pdf = Kernel().exportPdf(bytes, result.office);
+            else if (ext == "txt" || ext == "csv")
+                result.pdf = plainPdf(ext, bytes);
+            else
+                result.pdf = officeConvert(bytes, ext, "pdf");
+            if (!result.pdf.startsWith("%PDF-") || result.pdf.size() > maxFile)
+                throw QString("Не удалось сформировать PDF в пределах 64 МиБ.");
             if (!cache.isEmpty() && writePrivate(cache, result.pdf)) {
                 writePrivate(cache + ".sha256", digest(result.pdf));
                 prune();

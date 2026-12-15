@@ -34,7 +34,14 @@ public:
                 qFatal("%s", qPrintable(win.result.error));
             REQUIRE(opened.count() == 1);
             opened.clear();
-            REQUIRE(win.result.pdf.startsWith("%PDF-"));
+            if (win.result.preview) {
+                REQUIRE(win.result.pdf.isEmpty());
+                REQUIRE(win.quickView->isVisible() && !win.reader->isVisible());
+                qInfo() << "quick ms" << win.result.milliseconds << win.input;
+                QTest::qWait(100);
+                return;
+            }
+            REQUIRE(win.result.pdf.startsWith("%PDF-") || !win.result.directFile.isEmpty());
             for (int i = 0; i < 300 && !win.reader->hasImage(0); ++i)
                 QTest::qWait(20);
             REQUIRE(win.reader->hasImage(0));
@@ -150,6 +157,7 @@ public:
         wait();
         REQUIRE(reader->mode == Reader::Width && win.layoutMode == Layout::Compact);
         REQUIRE(win.pull->isVisible() && !win.panels->isVisible());
+        REQUIRE(win.pull->geometry().right() == win.centralWidget()->width() - 27);
         const auto size = viewport->size();
         const int zoom = reader->percent();
         QTest::mouseClick(win.pull, Qt::LeftButton);
@@ -216,7 +224,21 @@ public:
         REQUIRE(win.reader->currentPage() == 0);
         win.open(book);
         wait();
-        REQUIRE(win.result.office);
+        REQUIRE(win.result.preview && !win.result.office);
+        auto grid = win.quickView->grid;
+        auto model = grid->model();
+        REQUIRE(model->index(1, 0).data().toString() == "Январь");
+        grid->selectionModel()->select(QItemSelection(model->index(1, 0), model->index(1, 1)),
+                                       QItemSelectionModel::ClearAndSelect);
+        QTest::mouseClick(grid->viewport(), Qt::RightButton, {}, QPoint(15, 35));
+        checkText("Январь\t30");
+        REQUIRE(win.grab().save("red-table.png"));
+        win.quickView->find("Итого");
+        REQUIRE(grid->currentIndex().row() == 3);
+        REQUIRE(win.switcher->isVisible());
+        QTest::keyClick(grid, Qt::Key_F6);
+        wait();
+        REQUIRE(win.result.office && !win.result.preview);
         REQUIRE(reader->percent() == 100 && !reader->hasSelection());
         auto cell = locate("Январь", 2, 0.4);
         QTest::mouseDClick(viewport, Qt::LeftButton, {}, cell);
@@ -224,13 +246,71 @@ public:
         QTest::mouseClick(viewport, Qt::RightButton, {}, cell);
         checkText("Январь");
         REQUIRE(win.grab().save("red-excel.png"));
-        win.open(book);
+        win.open(book, false, false, Window::Action::Print);
         wait();
         REQUIRE(win.result.cached && win.result.office);
         REQUIRE(QDir(root).entryList({"*.pdf"}, QDir::Files).isEmpty());
         REQUIRE(!QDir(root + "/.rusty-office").exists());
         auto dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/pdf";
         REQUIRE(!QDir(dir).exists());
+        const auto pathPdf = root + "/Счёт.PDF";
+        REQUIRE(writePrivate(pathPdf, win.result.pdf));
+        win.options.destination = Destination::System;
+        win.open(pathPdf);
+        wait();
+        REQUIRE(win.result.directFile == pathPdf && win.result.pdf.isEmpty() && !win.switcher->isVisible());
+        REQUIRE(win.grab().save("red-pdf.png"));
+        win.options.destination = Destination::Internal;
+        win.open(input, false, false, Window::Action::Quick);
+        wait();
+        REQUIRE(win.result.preview && win.result.preview->text.contains("Квадратное"));
+        REQUIRE(win.grab().save("red-text.png"));
+        REQUIRE(!QDir(dir).exists());
+        REQUIRE(options.enabled.contains("pdf") && !options.enabled.contains("csv") &&
+                !options.enabled.contains("pptx"));
+        const auto csv = root + "/report.csv";
+        REQUIRE(writePrivate(csv, "Месяц;Сумма\r\n\"Тест;строки\";2,25\r\n"));
+        REQUIRE(!convert(csv, options).error.isEmpty());
+        QMimeData drop;
+        drop.setUrls({QUrl::fromLocalFile(csv)});
+        QDragEnterEvent disabled(QPoint(2, 2), Qt::CopyAction, &drop, Qt::LeftButton, {});
+        win.dragEnterEvent(&disabled);
+        REQUIRE(!disabled.isAccepted());
+        QTimer::singleShot(100, [&] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg);
+            dlg->findChild<QTabWidget *>()->setCurrentIndex(1);
+            auto toggle = dlg->findChild<QCheckBox *>("allow-csv");
+            REQUIRE(toggle && !toggle->isChecked());
+            REQUIRE(dlg->findChild<QCheckBox *>("allow-pdf")->isChecked());
+            REQUIRE(dlg->findChild<QCheckBox *>("fast-xlsx")->isChecked());
+            REQUIRE(dlg->grab().save("red-formats.png"));
+            toggle->click();
+            dlg->findChild<QCheckBox *>("allow-djvu")->click();
+            dlg->accept();
+        });
+        win.settings();
+        REQUIRE(Options::load().enabled.contains("csv"));
+        QDragEnterEvent enabled(QPoint(2, 2), Qt::CopyAction, &drop, Qt::LeftButton, {});
+        win.dragEnterEvent(&enabled);
+        REQUIRE(enabled.isAccepted());
+        win.open(csv);
+        wait();
+        REQUIRE(model->index(1, 0).data().toString() == "Тест;строки");
+        REQUIRE(model->index(1, 1).data().toString() == "2,25");
+        QImage image(900, 1250, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QPainter paint(&image);
+        paint.setFont(QFont("Liberation Sans", 36));
+        paint.drawText(QRect(55, 30, 800, 200), Qt::AlignVCenter, "Red   ·   DjVu");
+        paint.end();
+        REQUIRE(image.save(root + "/scan.ppm"));
+        const auto djvu = root + "/scan.djvu";
+        REQUIRE(QProcess::execute("/usr/bin/c44", {root + "/scan.ppm", djvu}) == 0);
+        win.open(djvu);
+        wait();
+        REQUIRE(win.reader->pageCount() == 1 && !win.save->isEnabled());
+        REQUIRE(win.grab().save("red-djvu.png"));
         REQUIRE(original.open(QIODevice::ReadOnly));
         REQUIRE(original.readAll() == bytes);
         original.close();
@@ -290,11 +370,79 @@ public:
             REQUIRE(!convert(old, Options{}).error.isEmpty());
             Options trusted;
             trusted.legacyTrusted = true;
+            auto direct = convert(old, trusted);
+            if (!direct.error.isEmpty())
+                qFatal("%s", qPrintable(direct.error));
+            REQUIRE(direct.preview && direct.pdf.isEmpty());
+            if (excel)
+                REQUIRE(direct.preview->sheets[0].at(1, 0) == "Январь");
+            else
+                REQUIRE(direct.preview->text.contains("Квадратное"));
+            qInfo() << "legacy quick ms" << direct.milliseconds << old;
+            trusted.quick.clear();
             auto imported = convert(old, trusted);
             if (!imported.error.isEmpty())
                 qFatal("%s", qPrintable(imported.error));
             REQUIRE(imported.pdf.startsWith("%PDF-"));
         }
+        Options allTypes;
+        for (const auto &type : formats())
+            if (!allTypes.enabled.contains(type.ext))
+                allTypes.enabled << type.ext;
+        auto fixture = QDir(examples).absoluteFilePath("../../desktop/red/fixtures/");
+        auto generate = [&](QString src, QString ext) {
+            auto tool = QStandardPaths::findExecutable("libreoffice");
+            auto profile = "-env:UserInstallation=" + QUrl::fromLocalFile(root + "/profile").toString();
+            REQUIRE(QProcess::execute(
+                        tool, {profile, "--headless", "--convert-to", ext, "--outdir", root, src}) == 0);
+            auto dest = root + "/" + QFileInfo(src).completeBaseName() + "." + ext;
+            REQUIRE(QFileInfo(dest).isFile());
+            return dest;
+        };
+        auto quickCheck = [&](const QString &file, QString expected) {
+            auto got = convert(file, allTypes);
+            if (!got.error.isEmpty())
+                qFatal("%s: %s", qPrintable(file), qPrintable(got.error));
+            REQUIRE(got.pdf.isEmpty() && got.preview);
+            qInfo() << "quick text" << QFileInfo(file).suffix() << got.milliseconds
+                    << got.preview->text.left(60);
+            REQUIRE(got.preview->text.contains(expected));
+        };
+        auto textFile = root + "/Русский.TXT";
+        REQUIRE(
+            writePrivate(textFile, QTextCodec::codecForName("Windows-1251")->fromUnicode("Русский текст")));
+        quickCheck(textFile, "Русский текст");
+        for (QString ext : {"ppt", "pptx"})
+            quickCheck(generate(fixture + "slides.fodp", ext), "Проверка");
+        for (QString ext : {"odt", "rtf"})
+            quickCheck(generate(input, ext), "Квадратное");
+        for (QString ext : {"xlsx", "ods", "xls"}) {
+            auto dest = generate(fixture + "table.fods", ext);
+            allTypes.legacyTrusted = true;
+            auto got = convert(dest, allTypes);
+            if (!got.error.isEmpty())
+                qFatal("%s: %s", qPrintable(dest), qPrintable(got.error));
+            REQUIRE(got.preview && got.preview->sheets.size() == 2);
+            REQUIRE(got.preview->sheets[1].at(0, 0) == "Апрель" && got.preview->sheets[1].at(0, 1) == "30");
+            if (ext == "xlsx") {
+                win.open(dest);
+                wait();
+                win.quickView->find("Апрель");
+                REQUIRE(win.quickView->tabs->currentIndex() == 1 &&
+                        grid->currentIndex().data().toString() == "Апрель");
+            }
+        }
+        allTypes.quick.clear();
+        for (auto file : {textFile, csv, root + "/slides.pptx", root + "/table.ods"}) {
+            auto converted = convert(file, allTypes);
+            if (!converted.error.isEmpty())
+                qFatal("%s: %s", qPrintable(file), qPrintable(converted.error));
+            REQUIRE(converted.pdf.startsWith("%PDF-"));
+            REQUIRE(Pdf::load(converted.pdf)->sizes.size() > 0);
+        }
+        auto denied = allTypes;
+        denied.enabled.removeAll("xlsx");
+        REQUIRE(!convert(book, denied).error.isEmpty());
         options.destination = Destination::Program;
         options.program = root + "/viewer";
         win.options = options;
@@ -323,6 +471,7 @@ int main(int argc, char **argv) {
     QTemporaryDir tmp;
     REQUIRE(tmp.isValid());
     qputenv("HOME", tmp.path().toUtf8());
+    qputenv("XDG_DATA_HOME", tmp.filePath("data").toUtf8());
     qputenv("XDG_CACHE_HOME", tmp.filePath("cache").toUtf8());
     qputenv("XDG_CONFIG_HOME", tmp.filePath("config").toUtf8());
     QApplication app(argc, argv);

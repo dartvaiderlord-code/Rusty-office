@@ -1,8 +1,8 @@
 # Built natively on ALT p10 from the files staged by red-rpm.sh.
 Name: rusty-office-red
-Version: 0.2.0
+Version: 0.3.0
 Release: alt1
-Summary: Red viewer for Word and Excel documents
+Summary: Red viewer for office documents, PDF and DjVu
 License: NOASSERTION
 Group: Office
 URL: https://github.com/dartvaiderlord-code/Rusty-office
@@ -12,14 +12,14 @@ AutoReqProv: no
 Requires: glibc-core >= 2.32, glibc-pthread >= 2.32, libgcc1, libstdc++6
 Requires: libqt5-core >= 5.15, libqt5-gui, libqt5-widgets, libqt5-svg, libqt5-xcbqpa
 Requires: libpoppler1-qt5, fontconfig, fonts-ttf-liberation, qt5-translations
-Requires: /usr/bin/libreoffice
+Requires: /usr/bin/libreoffice, libzip5, freexl, libgsf, libdjvu, wv, catdoc, desktop-file-utils
 
 # Keep the published engine intact. Do not export it as a system library.
 %add_debuginfo_skiplist %_libdir/%name
 %brp_strip_none %_libdir/%name/librusty_office.so
 
 %description
-Rusty Office Red opens Word and Excel documents for reading. It uses
+Rusty Office Red opens documents, spreadsheets, PDF and DjVu files. It uses
 a private copy of Rusty Office alpha.7 and the system LibreOffice for
 spreadsheet rendering and legacy import. Includes a Qt PDF reader.
 

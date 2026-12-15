@@ -32,7 +32,7 @@ bool ViewPrefs::valid(const QKeySequence &key) {
         return false;
     for (const auto reserved :
          {"Ctrl+O", "Ctrl+W", "Ctrl+F", "Ctrl+S", "Ctrl+C", "Ctrl+Insert", "Ctrl+A", "Ctrl+G", "Ctrl+,",
-          "Ctrl+0", "Ctrl++", "Ctrl+=", "Ctrl+-", "F5", "F11", "Alt+F4"})
+          "Ctrl+0", "Ctrl++", "Ctrl+=", "Ctrl+-", "F5", "F6", "F11", "Alt+F4"})
         if (key == QKeySequence(reserved))
             return false;
     return true;
@@ -114,7 +114,8 @@ void Window::applyLayout(Layout mode) {
     tools->setVisible(document);
     footer->setVisible(document && standard);
     sidebar->setChecked(QSettings().value(compact ? "compactSidebar" : "sidebar", !compact).toBool());
-    reader->navigation->setVisible(document && layoutMode != Layout::Reading && sidebar->isChecked());
+    reader->navigation->setVisible(document && !result.preview && layoutMode != Layout::Reading &&
+                                   sidebar->isChecked());
     auto box = static_cast<QVBoxLayout *>(centralWidget()->layout());
     if (compact) {
         box->removeWidget(panels);
@@ -127,7 +128,7 @@ void Window::applyLayout(Layout mode) {
         panels->setVisible(standard);
     }
     if (document)
-        reader->setFocus();
+        focusView();
     box->activate();
 }
 
@@ -161,7 +162,7 @@ void Window::floatPanels(bool show, bool pin) {
     if (show && !pin)
         autoHide.start(500);
     if (!show && number->hasFocus())
-        reader->setFocus();
+        focusView();
 }
 
 void Window::positionPanels() {
@@ -172,7 +173,8 @@ void Window::positionPanels() {
         edge->raise();
         panels->setGeometry(0, y, root->width(), panels->sizeHint().height());
         panels->raise();
-        pull->move((root->width() - pull->width()) / 2, y + (panels->isHidden() ? 0 : panels->height()));
+        pull->move(qMax(0, root->width() - pull->width() - 26),
+                   y + (panels->isHidden() ? 0 : panels->height()));
         pull->raise();
     }
     toast->move((root->width() - toast->width()) / 2, root->height() - toast->height() - 54);

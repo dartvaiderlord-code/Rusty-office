@@ -18,5 +18,5 @@ if [ "${1:-}" = test ]; then
     make -j"${JOBS:-3}"
     "$core/rusty-office" new-word "$dir/test/pages.docx" "$root/examples/pages.json"
     export QT_QPA_PLATFORM=offscreen
-    timeout 120 ./rusty-office-red "$root/target/red-core"
+    timeout 240 ./rusty-office-red "$root/target/red-core"
 fi

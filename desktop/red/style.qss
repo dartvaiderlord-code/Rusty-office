@@ -59,3 +59,12 @@ QSpinBox#initialZoom::down-button {subcontrol-origin:padding;subcontrol-position
 QSpinBox#initialZoom::up-arrow {image:url(:/red/icons/chevron-up.svg);width:14px;height:12px;}
 QSpinBox#initialZoom::down-arrow {image:url(:/red/icons/chevron-down.svg);width:14px;height:12px;}
 QLabel#toast[success="true"] {background:#146347; color:white; font-weight:bold;}
+
+QTableView {background:white;alternate-background-color:#f8fafc;gridline-color:#dbe1e9;border:1px solid #dfe3e9;selection-background-color:#ffe1e5;selection-color:#46111d;}
+QHeaderView::section {background:#f1f3f7;color:#415367;padding:5px;border:0;border-bottom:1px solid #d8dee8;border-right:1px solid #d8dee8;}
+QTableView#grid::item {padding:0 6px;}
+QTableView#grid::item:selected {background:#ffdbe1;color:#471721;}
+QTableView#grid::item:focus {border:1px solid #c42940;}
+QCheckBox::indicator:disabled {background:#e8ebef; border-color:#dce1e8;}
+QTabBar#sheets {background:white;}
+QTabBar#sheets::tab:selected {background:#fff0f2;}

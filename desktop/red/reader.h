@@ -8,10 +8,15 @@ namespace Poppler {
 class Document;
 }
 namespace Red {
+struct Djvu;
 struct Pdf {
+    std::shared_ptr<Djvu> djvu;
     std::shared_ptr<Poppler::Document> document;
     QVector<QSizeF> sizes;
-    static std::shared_ptr<Pdf> load(const QByteArray &bytes);
+    static std::shared_ptr<Pdf> load(const QByteArray &bytes, const QString &path = {});
+    static std::shared_ptr<Pdf> loadDjvu(const QString &path);
+    QImage renderDjvu(int index, int width) const;
+    TextLayer layer(int page) const;
     QImage render(int index, int width) const;
 };
 using PdfPtr = std::shared_ptr<Pdf>;

@@ -1,6 +1,7 @@
 #pragma once
 #include "conversion.h"
 #include "reader.h"
+#include "quickview.h"
 
 namespace Red {
 void setup(QApplication &app);
@@ -19,7 +20,8 @@ class Window : public QMainWindow {
     Q_OBJECT
 public:
     explicit Window();
-    void open(QString path, bool startup = false, bool refresh = false);
+    enum class Action { Auto, Quick, Print, Save, Send };
+    void open(QString path, bool startup = false, bool refresh = false, Action action = Action::Auto);
 signals:
     void ready();
 
@@ -31,6 +33,18 @@ protected:
 private:
     friend class RedTest;
     Reader *reader = new Reader;
+    QuickView *quickView = new QuickView;
+    QToolButton *switcher;
+    QPushButton *retry;
+    QLabel *formatNote;
+    QWidget *pageTools;
+    bool lastQuick = false;
+    void changeView();
+    void zoomBy(int steps);
+    void findText(const QString &text, int direction = 1);
+    void focusView();
+    void send();
+    void updateFormatNote();
     QLabel *title, *subtitle, *status, *pages, *notice, *hint, *heading, *picture, *matches;
     QProgressBar *progress = new QProgressBar;
     QPushButton *choose;
