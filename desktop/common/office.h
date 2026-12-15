@@ -40,6 +40,7 @@ protected:
     virtual void storeDocument(const QString &name) = 0;
     virtual void history(bool redo) = 0;
     virtual void scale(int percent) = 0;
+    virtual bool commitPending() { return true; }
     virtual bool needsCopy() const { return false; }
     void dirty(bool yes);
     void shortcut(const QKeySequence &key, Action fn);
