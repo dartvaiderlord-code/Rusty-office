@@ -1,5 +1,6 @@
 //! Version 1 JSON requests shared by the native library and the command line.
 //! File operations are intentionally separate from untrusted document content.
+use crate::excel::layout::clipboard::{Clip, Mode};
 use crate::{Error, Result, Session, excel, invalid, recovery::Recovery, word};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +32,10 @@ pub enum Request {
     },
     Comments,
     Pages,
+    Sections,
+    CopyWord {
+        range: word::clipboard::Selection,
+    },
     Rendering,
     Word {
         revision: Option<u64>,
@@ -39,6 +44,25 @@ pub enum Request {
     Excel {
         revision: Option<u64>,
         edits: Vec<excel::Edit>,
+    },
+    CopyRange {
+        sheet: String,
+        at: String,
+        rows: usize,
+        columns: usize,
+    },
+    PasteRange {
+        revision: Option<u64>,
+        sheet: String,
+        at: String,
+        content: Clip,
+        mode: Mode,
+    },
+    PasteTsv {
+        revision: Option<u64>,
+        sheet: String,
+        at: String,
+        text: String,
     },
     Range {
         sheet: String,
@@ -122,6 +146,8 @@ impl Session {
                     })
                     .collect(),
             ),
+            Request::CopyWord { range } => json!(word::clipboard::copy(self.word()?, range)?),
+            Request::Sections => word::pages::inspect(self.word()?),
             Request::Pages => json!(self.page_count()?),
             Request::Rendering => self.rendering()?,
             Request::Word { revision, edits } => {
@@ -131,6 +157,31 @@ impl Session {
             Request::Excel { revision, edits } => {
                 self.check(revision)?;
                 json!(self.edit_excel(&edits)?)
+            }
+            Request::CopyRange {
+                sheet,
+                at,
+                rows,
+                columns,
+            } => json!(self.copy_range(&sheet, &at, rows, columns)?),
+            Request::PasteRange {
+                revision,
+                sheet,
+                at,
+                content,
+                mode,
+            } => {
+                self.check(revision)?;
+                json!(self.paste_range(&sheet, &at, content, mode)?)
+            }
+            Request::PasteTsv {
+                revision,
+                sheet,
+                at,
+                text,
+            } => {
+                self.check(revision)?;
+                json!(self.paste_range(&sheet, &at, Clip::from_tsv(&text)?, Mode::Values)?)
             }
             Request::Range {
                 sheet,

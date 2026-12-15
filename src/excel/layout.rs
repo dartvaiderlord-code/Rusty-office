@@ -1,5 +1,8 @@
 //! Targeted edits to SpreadsheetML layout. Refuse ambiguous transformations
 //! rather than rebuilding the workbook and discarding producer extensions.
+pub mod clipboard;
+pub mod print;
+mod styles;
 use super::{Address, sheets};
 use crate::{Result, invalid, package};
 use roxmltree::{Document, Node};
@@ -13,17 +16,46 @@ use zip::ZipArchive;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Freeze { rows: u32, columns: u32 },
-    Merge { range: String },
-    Unmerge { range: String },
-    Style { range: String, format: CellFormat },
-    RowHeight { row: u32, points: f64 },
-    ColumnWidth { column: u32, width: f64 },
+    PageSetup {
+        setup: print::Setup,
+    },
+    PageBreaks {
+        rows: Option<Vec<u32>>,
+        columns: Option<Vec<u32>>,
+    },
+    Freeze {
+        rows: u32,
+        columns: u32,
+    },
+    Merge {
+        range: String,
+    },
+    Unmerge {
+        range: String,
+    },
+    Style {
+        range: String,
+        format: CellFormat,
+    },
+    RowHeight {
+        row: u32,
+        points: f64,
+    },
+    ColumnWidth {
+        column: u32,
+        width: f64,
+    },
 }
 
-#[derive(Default, Debug, Deserialize)]
+#[derive(Default, Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CellFormat {
+    pub family: Option<String>,
+    pub strike: bool,
+    pub horizontal: Option<String>,
+    pub vertical: Option<String>,
+    pub rotation: Option<i16>,
+    pub border: Option<String>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -325,69 +357,6 @@ fn rgb(s: &str) -> Result<String> {
     Ok(format!("FF{}", s.to_ascii_uppercase()))
 }
 
-fn new_style(styles: &str, format: &CellFormat) -> Result<(String, usize)> {
-    let doc = Document::parse(styles)?;
-    let root = root(&doc)?;
-    let fonts = require(root, "fonts")?;
-    let fills = require(root, "fills")?;
-    let xfs = require(root, "cellXfs")?;
-    let count = |node: Node<'_, '_>| node.children().filter(Node::is_element).count();
-    let (font_id, style_id) = (count(fonts), count(xfs));
-    let size = format.points.unwrap_or(11.);
-    if style_id >= 65490
-        || font_id >= 512
-        || !(1.0..=409.).contains(&size)
-        || format.number_format >= 164
-    {
-        return Err(invalid("invalid style or Excel style limit exceeded"));
-    }
-    let mut font = String::from("<font>");
-    if format.bold {
-        font += "<b/>";
-    }
-    if format.italic {
-        font += "<i/>";
-    }
-    if format.underline {
-        font += "<u/>";
-    }
-    font += &format!("<sz val=\"{size}\"/>");
-    if let Some(color) = &format.color {
-        font += &format!("<color rgb=\"{}\"/>", rgb(color)?);
-    }
-    font += "<name val=\"Calibri\"/></font>";
-    let mut edits = vec![(fonts.range(), append(fonts, &font, Some(font_id + 1))?)];
-    let mut fill_id = 0;
-    if let Some(fill) = &format.fill {
-        fill_id = count(fills);
-        let tag = format!(
-            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
-            rgb(fill)?
-        );
-        edits.push((fills.range(), append(fills, &tag, Some(fill_id + 1))?));
-    }
-    let wrap = u8::from(format.wrap);
-    let xf = format!(
-        "<xf numFmtId=\"{}\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment wrapText=\"{wrap}\"/></xf>",
-        format.number_format
-    );
-    edits.push((xfs.range(), append(xfs, &xf, Some(style_id + 1))?));
-    Ok((splice(styles, edits)?, style_id))
-}
-
-fn style(xml: &str, root: Node<'_, '_>, rect: Rect, id: usize) -> Result<String> {
-    let mut edits = Vec::new();
-    for cell in cells(root)? {
-        if rect.contains(address(cell)?) {
-            edits.push((cell.range(), attributes(cell, &[("s", id.to_string())])?));
-        }
-    }
-    if edits.is_empty() {
-        return Err(invalid("no materialized cells in range"));
-    }
-    splice(xml, edits)
-}
-
 pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec<u8>> {
     if changes.is_empty() || changes.len() > 128 {
         return Err(invalid("expected 1 to 128 layout operations"));
@@ -405,6 +374,8 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             return Err(invalid("protected worksheet"));
         }
         xml = match change {
+            Change::PageSetup { setup } => print::setup(&xml, setup)?,
+            Change::PageBreaks { rows, columns } => print::breaks(&xml, rows, columns)?,
             Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
             Change::Merge { range } => merge(&xml, root, Rect::parse(range)?, false)?,
             Change::Unmerge { range } => merge(&xml, root, Rect::parse(range)?, true)?,
@@ -430,9 +401,9 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
                     None => package::xml(&mut zip, name, 16 << 20)?,
                     Some(s) => s,
                 };
-                let (styles, id) = new_style(&styles, format)?;
+                let (styles, id) = styles::define(&styles, format)?;
                 updates.insert(name.to_owned(), styles);
-                style(&xml, root, Rect::parse(range)?, id)?
+                styles::set(&xml, root, Rect::parse(range)?, |_| id)?
             }
         };
     }
@@ -470,7 +441,7 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
     let pane=child(root,"sheetViews").and_then(|g|child(g,"sheetView")).and_then(|v|child(v,"pane"))
         .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
     Ok(
-        json!({"merges":merges,"columns":columns,"rows":rows,"pane":pane,
+        json!({"print":print::inspect(root),"merges":merges,"columns":columns,"rows":rows,"pane":pane,
         "protected":child(root,"sheetProtection").is_some(),
         "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
     )

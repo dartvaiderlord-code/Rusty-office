@@ -4,6 +4,7 @@ pub mod excel;
 mod ffi;
 mod namespaces;
 mod package;
+pub mod paper;
 pub mod protocol;
 pub mod recovery;
 pub mod render;
@@ -340,6 +341,54 @@ impl Session {
         };
         let (book, data, report) = excel::apply(self.format, &self.data, book, edits)?;
         self.commit(Model::Excel(book), data.into())?;
+        Ok(report)
+    }
+    pub fn copy_range(
+        &mut self,
+        sheet: &str,
+        at: &str,
+        rows: usize,
+        columns: usize,
+    ) -> Result<excel::layout::clipboard::Clip> {
+        let bytes = self.snapshot();
+        excel::layout::clipboard::copy(self.workbook()?, &bytes, sheet, at, rows, columns)
+    }
+
+    /// Format and value changes share one commit, including after a recalculation.
+    pub fn paste_range(
+        &mut self,
+        sheet: &str,
+        at: &str,
+        clip: excel::layout::clipboard::Clip,
+        mode: excel::layout::clipboard::Mode,
+    ) -> Result<Option<excel::Calculation>> {
+        use excel::layout::clipboard::{self, Mode};
+        let (rows, cols) = clip.validate()?;
+        let Model::Excel(book) = self.begin()? else {
+            return Err(invalid("expected an Excel workbook"));
+        };
+        let (data, report) = if mode == Mode::Formats {
+            (self.snapshot(), None)
+        } else {
+            let edit = excel::Edit {
+                sheet: sheet.to_owned(),
+                at: at.to_owned(),
+                values: clip.values,
+            };
+            let (book, data, report) = excel::apply(self.format, &self.data, book, &[edit])?;
+            if mode == Mode::Values {
+                self.commit(Model::Excel(book), data.into())?;
+                return Ok(Some(report));
+            }
+            (data.into(), Some(report))
+        };
+        let formatting = clip
+            .formatting
+            .as_ref()
+            .ok_or_else(|| invalid("no source formats"))?;
+        let data: Arc<[u8]> = clipboard::apply(&data, sheet, at, rows, cols, formatting)?.into();
+        let model = Model::load(self.format, self.strict, data.clone())?;
+        self.commit(model, data)?;
         Ok(report)
     }
     /// Append a worksheet without renumbering existing sheets.

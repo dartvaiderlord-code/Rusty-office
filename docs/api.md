@@ -27,9 +27,12 @@
 
 ## Word
 
+[Страницы, выделения и вставка](editing.md) описывает операции `copy_word`, `paste`, `format_range`, `clear_format`, `paragraph_format`, `page_setup`, `page_break`, `new_page`, `section_break`, `page_numbers`. В Rust для чтения выделения можно вызвать `word::clipboard::copy`, для правок — `Session::edit_paragraphs`.
+
 ```json
 {"op":"text"}
 {"op":"pages"}
+{"op":"sections"}
 {"op":"paragraphs","start":0,"count":20}
 {"op":"table","index":0}
 {"op":"comments"}
@@ -62,9 +65,11 @@
 | `revisions` | `accept` принимает или отклоняет все исправления |
 | `page` | `width_mm`, `height_mm`, `margin_mm` |
 
-`font` принимает `bold`, `italic`, `strike`, `underline`, `family`, `points` и `color` в RRGGBB. `align` принимает `left`, `center`, `right`, `justify`. Для `style` используйте идентификатор стиля исходного файла. Свойства фрагмента в ответе отражают прямую разметку. Наследование стилей и вёрстку учитывает отдельный механизм отображения.
+`font` принимает `highlight`, `script`, `all_caps`, `small_caps`, `bold`, `italic`, `strike`, `underline`, `family`, `points` и `color` в RRGGBB. `align` принимает `left`, `center`, `right`, `justify`. Для `style` используйте идентификатор стиля исходного файла. Свойства фрагмента в ответе отражают прямую разметку. Наследование стилей и вёрстку учитывает отдельный механизм отображения.
 
 ## Excel
+
+[Вставка диапазонов и печать](editing.md#excel) описывает `copy_range`, `paste_range`, `paste_tsv` и изменения печатных страниц. В Rust доступны `Session::copy_range`, `Session::paste_range` и `excel::layout::clipboard::Clip::from_tsv`.
 
 ```json
 {"op":"add_sheet","name":"Итого"}
@@ -80,7 +85,7 @@
 
 Ответ `layout` включает размеры строк и столбцов, скрытые диапазоны, объединения, закрепление и признак `protected`. Ядро отклоняет изменения на листах с элементом `sheetProtection`, включая отдельные разблокированные ячейки.
 
-Доступны `freeze` (число закреплённых строк и столбцов, два нуля снимают закрепление), `merge` и `unmerge` (поле `range`), `column_width` (номер столбца с единицы и `width`), `row_height` (существующая строка с единицы и `points`), `style` (`range` и `format`). Последняя команда задаёт полный новый стиль существующим ячейкам диапазона. Для `format` доступны `bold`, `italic`, `underline`, `wrap`, `points`, `color`, `fill` и встроенный `number_format` от 0 до 163. Для редких региональных форматов используйте нативный API создания книг.
+Доступны `freeze` (число закреплённых строк и столбцов, два нуля снимают закрепление), `merge` и `unmerge` (поле `range`), `column_width` (номер столбца с единицы и `width`), `row_height` (существующая строка с единицы и `points`), `style` (`range` и `format`). Последняя команда задаёт полный новый стиль всем ячейкам диапазона, включая пустые, в пределах 100 000 ячеек. Для `format` доступны `family`, `strike`, `horizontal`, `vertical`, `rotation`, `border`, `bold`, `italic`, `underline`, `wrap`, `points`, `color`, `fill` и встроенный `number_format` от 0 до 163. Для редких региональных форматов используйте нативный API создания книг.
 
 ## C ABI v1
 

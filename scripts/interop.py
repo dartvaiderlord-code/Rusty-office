@@ -240,6 +240,75 @@ def corpus(root, folder):
         raise SystemExit(failures)
 
 
+def clipboard(root):
+    # Start with producer-authored files. Check the persisted fields, not just
+    # the in-memory responses, using readers independent of the Rust engine.
+    source, target = root / "исходный.docx", root / "вставка.docx"
+    doc = docx.Document()
+    paragraph = doc.add_paragraph()
+    paragraph.add_run("Цена ").bold = True
+    paragraph.add_run("товара").italic = True
+    doc.add_paragraph("Результат")
+    doc.save(source)
+    clip = json.loads(cli("query", source, request={
+        "op": "copy_word", "range": {"paragraph": 0, "start": 0, "end": 11},
+    }))["result"]
+    margins = {"left": 20, "right": 10, "top": 15, "bottom": 20}
+    setup = {"paper": "a4", "orientation": "landscape", "margins_mm": margins}
+    cli("edit", source, target, request={"op": "word", "edits": [
+        {"op": "paste", "content": clip, "mode": "source",
+         "range": {"paragraph": 1, "start": 0, "end": 9}},
+        {"op": "page_setup", "setup": setup},
+        {"op": "page_break", "paragraph": 1, "enabled": True},
+        {"op": "page_numbers", "prefix": "Стр. ", "total": True},
+    ]})
+    doc = docx.Document(target)
+    pasted = doc.paragraphs[1]
+    assert pasted.text == "Цена товара"
+    assert pasted.runs[0].bold and pasted.runs[1].italic
+    assert pasted.paragraph_format.page_break_before
+    section = doc.sections[0]
+    assert abs(section.page_width.mm - 297) < 0.05
+    assert abs(section.left_margin.mm - 20) < 0.05
+    footer = section.footer._element.xml
+    assert "PAGE" in footer and "NUMPAGES" in footer
+    print("python-docx clipboard, page break, margins and page fields OK")
+
+    source, target = root / "цены.xlsx", root / "вставка.xlsx"
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet["A1"] = "Цена"
+    sheet["A1"].font = Font(name="Arial", bold=True, color="FF234567")
+    sheet["B1"] = 42
+    sheet["B1"].number_format = "0.00"
+    book.save(source)
+    clip = json.loads(cli("query", source, request={
+        "op": "copy_range", "sheet": "Sheet", "at": "A1", "rows": 1, "columns": 2,
+    }))["result"]
+    cli("edit", source, target, request={
+        "op": "paste_range", "sheet": "Sheet", "at": "C3", "content": clip, "mode": "source",
+    })
+    cli("edit", target, target, request={"op": "change_layout", "sheet": "Sheet", "changes": [
+        {"action": "page_setup", "setup": {**setup, "grid_lines": True}},
+        {"action": "page_breaks", "rows": [5, 10], "columns": [2]},
+        {"action": "style", "range": "C4:D5", "format": {
+            "rotation": -30, "border": "002244", "family": "Test & Co", "horizontal": "center",
+        }},
+    ]})
+    saved = openpyxl.load_workbook(target).active
+    assert saved["C3"].value == "Цена" and saved["C3"].font.bold
+    assert saved["D3"].value == 42 and saved["D3"].number_format == "0.00"
+    assert saved["C4"].font.name == "Test & Co"
+    assert saved["D5"].alignment.textRotation == 120
+    assert saved["D5"].border.top.color.rgb == "FF002244"
+    assert saved.page_setup.orientation == "landscape"
+    assert abs(saved.page_margins.left * 25.4 - 20) < 0.01
+    assert saved.print_options.gridLines
+    assert [b.id for b in saved.row_breaks.brk] == [5, 10]
+    assert [b.id for b in saved.col_breaks.brk] == [2]
+    print("openpyxl clipboard, sparse formatting, print setup and manual breaks OK")
+
+
 def backup(root):
     import shutil
     work = root / "work"
@@ -266,3 +335,4 @@ with tempfile.TemporaryDirectory() as tmp:
         word_spacing(Path(tmp))
         excel(Path(tmp))
         backup(Path(tmp))
+        clipboard(Path(tmp))

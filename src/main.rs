@@ -64,6 +64,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     | Request::ChangeLayout { .. }
                     | Request::Word { .. }
                     | Request::Excel { .. }
+                    | Request::PasteRange { .. }
+                    | Request::PasteTsv { .. }
                     | Request::Undo { .. }
                     | Request::Redo { .. }
             ) {
