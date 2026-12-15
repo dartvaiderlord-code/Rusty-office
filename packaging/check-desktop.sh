@@ -20,12 +20,12 @@ check_window() {
     "$1" "$2" >"$1.log" 2>&1 &
     pid=$!
     for _ in {1..100}; do
-        if id=$(xdotool search --onlyvisible --pid "$pid" --name "Rusty Office" | head -1) && test -n "$id"; then
+        if id=$(xdotool search --all --onlyvisible --pid "$pid" --name "Rusty Office" | head -1) && test -n "$id"; then
             echo "$1 mapped after $(($(date +%s%3N)-start)) ms"
             sleep 0.6
             grep VmRSS "/proc/$pid/status"
             xdotool windowfocus "$id"
-            xdotool key ctrl+f1 ctrl+f1 ctrl+w
+            xdotool key ctrl+F1 ctrl+F1 ctrl+w
             for _ in {1..60}; do
                 if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; return 0; fi
                 sleep 0.1

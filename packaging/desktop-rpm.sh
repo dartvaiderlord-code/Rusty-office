@@ -4,7 +4,7 @@
 set -eu
 archive=Rusty-office-0.1.0-alpha.4-linux-x86_64.tar.gz
 dir="$PWD/target/desktop-rpm"
-mkdir -p "$dir"/BUILD "$dir"/RPMS "$dir"/SOURCES "$dir"/SPECS "$dir"/SRPMS
+mkdir -p "$dir"/BUILD "$dir"/RPMS "$dir"/SOURCES "$dir"/SPECS "$dir"/SRPMS "$dir"/rpmdb
 printf '%s  %s\n' f637c22b16abb299894e668bbb415cc7665e9a465e9b67e93f5227a423bc89e0 "target/core/$archive" | sha256sum -c -
 stage=$(mktemp -d "$dir/tmp.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -28,4 +28,4 @@ for app in blue green; do
 done
 chmod -R a+rX "$out"
 tar -czf "$dir/SOURCES/desktop.tar.gz" -C "$stage" desktop
-rpmbuild -bb --define "_topdir $dir" --define "_buildhost builder" packaging/desktop.spec
+rpmbuild -bb --define "_dbpath $dir/rpmdb" --define "_topdir $dir" --define "_buildhost builder" packaging/desktop.spec
