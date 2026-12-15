@@ -116,3 +116,51 @@ fn office_preview_is_based_on_editable_snapshot() -> Result<()> {
     assert_ne!(page(&mut doc, 0)?, first);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_supports_alt_launcher_without_retrying_conversion_failures() -> Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    Session::new_excel(&[])?.save(root.join("book.xlsx"))?;
+    fs::write(root.join("request.json"), r#"{"format":"pdf"}"#)?;
+    fs::write(root.join("print.json"), r#"{"engine":"libreoffice"}"#)?;
+    let launcher = |name: &str, body: &str| -> std::io::Result<()> {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n"))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    };
+    // Only the child gets a restricted PATH, unaffected by installed office suites.
+    let export = || {
+        Command::new(env!("CARGO_BIN_EXE_rusty-office"))
+            .current_dir(root)
+            .env("PATH", root)
+            .args(["export", "book.xlsx", "request.json", "print.json"])
+            .output()
+    };
+    launcher(
+        "libreoffice",
+        r#"for arg do
+    if [ "$arg" = "--outdir" ]; then
+        printf '%%PDF-test' > "$2/document.pdf"
+        exit 0
+    fi
+    shift
+done
+exit 2"#,
+    )?;
+    let out = export()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"%PDF-test");
+
+    launcher("soffice", "exit 7")?;
+    let out = export()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("soffice exited"));
+    Ok(())
+}

@@ -82,17 +82,30 @@ fn file_url(path: &Path) -> Result<String> {
     Ok(uri)
 }
 
-fn run(name: &str, command: &mut Command, seconds: u64) -> Result<()> {
+fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| invalid(format!("cannot start {name}: {e}")))?;
+    command.stdin(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
+fn run(name: &str, command: &mut Command, seconds: u64) -> Result<()> {
+    // ALT Workstation 10.4 installs only the libreoffice wrapper in PATH.
+    // Retry only when the launcher is absent, never after a conversion error.
+    let (name, mut child) = match spawn(command) {
+        Ok(child) => (name, child),
+        Err(e) if name == "soffice" && e.kind() == std::io::ErrorKind::NotFound => {
+            let mut alt = Command::new("libreoffice");
+            alt.args(command.get_args()).stdout(Stdio::null());
+            let child = spawn(&mut alt).map_err(|e| {
+                invalid(format!("soffice not found, cannot start libreoffice: {e}"))
+            })?;
+            ("libreoffice", child)
+        }
+        Err(e) => return Err(invalid(format!("cannot start {name}: {e}"))),
+    };
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
