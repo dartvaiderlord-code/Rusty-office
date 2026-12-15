@@ -11527,7 +11527,17 @@ fn layout_paragraph_with_source_and_table(
 
             // Bullet glyphs are not in every font either, so the marker gets
             // the same coverage check as body text.
-            let display_selection = if marker
+            // Rusty-office: legacy bullet levels can store the symbol
+            // byte directly instead of its U+F0xx private-use equivalent.
+            // Keep normal runs and formatted numbering entirely untouched.
+            let byte_symbol = marker.number_current.is_empty()
+                && marker.marker_text.chars().count() == 1
+                && marker_font_family.is_some_and(|family| {
+                    family.eq_ignore_ascii_case("Wingdings")
+                        || family.eq_ignore_ascii_case("Wingdings 2")
+                        || family.eq_ignore_ascii_case("Symbol")
+                });
+            let display_selection = if byte_symbol || marker
                 .marker_text
                 .chars()
                 .any(|character| (0xf000..=0xf0ff).contains(&(character as u32)))

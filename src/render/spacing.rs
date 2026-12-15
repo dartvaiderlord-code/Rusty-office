@@ -181,24 +181,53 @@ fn patch(xml: &str, styles: &Styles, ns: &str) -> Result<Option<(String, usize)>
     Ok(Some((out, count)))
 }
 
-pub(super) fn project(bytes: &[u8], strict: bool) -> Result<Option<(Vec<u8>, usize)>> {
+#[derive(Default)]
+pub(super) struct Projection {
+    pub copy: Option<(Vec<u8>, usize)>,
+    pub mentions_verdana: bool,
+}
+
+// A conservative hint to avoid loading four extra faces for unrelated files.
+// Actual font resolution stays with the layout engine, including embedded faces.
+fn mentions_verdana(xml: &str) -> bool {
+    xml.match_indices(['V', 'v']).any(|(i, _)| {
+        xml.as_bytes()
+            .get(i..i + 7)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"Verdana"))
+    })
+}
+
+pub(super) fn project(bytes: &[u8], strict: bool) -> Result<Projection> {
     let ns = if strict {
         namespaces::WORD.0
     } else {
         namespaces::WORD.1
     };
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let mut view = Projection::default();
     const PART: &str = "word/document.xml";
+    for part in ["word/fontTable.xml", "word/theme/theme1.xml"] {
+        if zip.index_for_name(part).is_some()
+            && zip.by_name(part)?.size() <= 1 << 20
+            && let Ok(xml) = package::xml(&mut zip, part, 1 << 20)
+            && mentions_verdana(&xml)
+        {
+            view.mentions_verdana = true;
+            break;
+        }
+    }
     if zip.index_for_name(PART).is_none() || zip.by_name(PART)?.size() > 16 << 20 {
-        return Ok(None);
+        return Ok(view);
     }
     let xml = package::xml(&mut zip, PART, 16 << 20)?;
+    view.mentions_verdana = view.mentions_verdana || mentions_verdana(&xml);
     let direct = xml.contains("contextualSpacing");
     let styles = if zip.index_for_name("word/styles.xml").is_some() {
         if zip.by_name("word/styles.xml")?.size() > 8 << 20 {
-            return Ok(None);
+            return Ok(view);
         }
         let style_xml = package::xml(&mut zip, "word/styles.xml", 8 << 20)?;
+        view.mentions_verdana = view.mentions_verdana || mentions_verdana(&style_xml);
         // A direct flag can link an implicit default to an explicit pStyle.
         if direct || style_xml.contains("contextualSpacing") {
             Styles::parse(&style_xml, ns)?
@@ -209,13 +238,13 @@ pub(super) fn project(bytes: &[u8], strict: bool) -> Result<Option<(Vec<u8>, usi
         Styles::default()
     };
     if styles.table.is_empty() && !styles.base && !direct {
-        return Ok(None);
+        return Ok(view);
     }
-    let Some((new, count)) = patch(&xml, &styles, ns)? else {
-        return Ok(None);
-    };
-    let data = package::patch(bytes, HashMap::from([(PART.into(), new)]))?;
-    Ok(Some((data, count)))
+    if let Some((new, count)) = patch(&xml, &styles, ns)? {
+        let data = package::patch(bytes, HashMap::from([(PART.into(), new)]))?;
+        view.copy = Some((data, count));
+    }
+    Ok(view)
 }
 
 #[cfg(test)]
@@ -241,7 +270,7 @@ mod tests {
             </w:body></w:document>"#
         )?;
         let bytes = writer.finish()?.into_inner();
-        let (copy, count) = project(&bytes, false)?.unwrap();
+        let (copy, count) = project(&bytes, false)?.copy.unwrap();
         assert_eq!(count, 1);
         let mut zip = ZipArchive::new(Cursor::new(copy.as_slice()))?;
         let rendered = package::xml(&mut zip, "word/document.xml", 8192)?;

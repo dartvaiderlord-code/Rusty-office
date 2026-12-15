@@ -1680,8 +1680,6 @@ dependencies = [
 [[package]]
 name = "rdocx-layout"
 version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d394d5a2cf86c10d446da5fdf1ed4a6490c03d6aa5c948067e57c4726293c77"
 dependencies = [
  "oxml-chart",
  "oxml-drawing",
@@ -1839,7 +1837,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-office"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "formualizer",
  "libc",

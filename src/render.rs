@@ -11,6 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+// A renamed DejaVu Sans derivative with matching vertical metrics. The real
+// family, embedded in a document or supplied by the host, wins over an alias.
+const SUBSTITUTE: &str = "Rusty Sans";
+const SUBSTITUTE_FACES: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/RustySans-Regular.ttf"),
+    include_bytes!("../assets/fonts/RustySans-Bold.ttf"),
+    include_bytes!("../assets/fonts/RustySans-Italic.ttf"),
+    include_bytes!("../assets/fonts/RustySans-BoldItalic.ttf"),
+];
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
@@ -143,7 +153,7 @@ impl Session {
             };
             let projection = spacing::project(&self.data, self.strict)?;
             let projected;
-            let doc = if let Some((data, count)) = projection {
+            let doc = if let Some((data, count)) = projection.copy {
                 projected = crate::word::open(&data, self.strict)?;
                 self.renderer.contextual_paragraphs = count;
                 &projected
@@ -158,26 +168,46 @@ impl Session {
                     options.revision_style = rdocx::RevisionStyle::Legal;
                 }
             }
-            let result = if self.renderer.faces.is_empty() && settings.aliases.is_empty() {
-                doc.layout_deterministic_with_options(options)?
-            } else {
-                let fonts: Vec<_> = self
+            let substitute = projection.mentions_verdana
+                && !settings
+                    .aliases
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("Verdana"))
+                && !self
                     .renderer
                     .faces
                     .iter()
-                    .map(|(family, data)| (family.as_str(), data.as_slice()))
-                    .collect();
-                let aliases: Vec<_> = settings
-                    .aliases
-                    .iter()
-                    .map(|(a, b)| (a.as_str(), b.as_str()))
-                    .collect();
-                Arc::new(
-                    doc.layout_with_fonts_aliases_and_bundled_fallback_and_options(
-                        &fonts, &aliases, options,
-                    )?,
-                )
-            };
+                    .any(|(f, _)| f.eq_ignore_ascii_case("Verdana"));
+            let result =
+                if self.renderer.faces.is_empty() && settings.aliases.is_empty() && !substitute {
+                    doc.layout_deterministic_with_options(options)?
+                } else {
+                    let mut fonts: Vec<_> = self
+                        .renderer
+                        .faces
+                        .iter()
+                        .map(|(family, data)| (family.as_str(), data.as_slice()))
+                        .collect();
+                    let mut aliases: Vec<_> = settings
+                        .aliases
+                        .iter()
+                        .map(|(a, b)| (a.as_str(), b.as_str()))
+                        .collect();
+                    if substitute {
+                        if !fonts
+                            .iter()
+                            .any(|(f, _)| f.eq_ignore_ascii_case(SUBSTITUTE))
+                        {
+                            fonts.extend(SUBSTITUTE_FACES.map(|data| (SUBSTITUTE, data)));
+                        }
+                        aliases.push(("Verdana", SUBSTITUTE));
+                    }
+                    Arc::new(
+                        doc.layout_with_fonts_aliases_and_bundled_fallback_and_options(
+                            &fonts, &aliases, options,
+                        )?,
+                    )
+                };
             self.renderer.layout = Some(result);
         }
         Ok(self.renderer.layout.as_deref().unwrap())
@@ -260,3 +290,6 @@ impl Session {
             .ok_or_else(|| invalid("page could not be rendered"))
     }
 }
+
+#[cfg(test)]
+mod tests;

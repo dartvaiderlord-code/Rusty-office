@@ -39,6 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
     notices = tree / "notices"
     fonts = notices / "fonts"
     fonts.mkdir(parents=True)
+    for f in (base / "assets/fonts").glob("*"):
+        if f.name.startswith(("LICENSE-", "NOTICE-")):
+            shutil.copy(f, fonts / f.name)
     metadata = json.loads(
         run(
             [
@@ -85,11 +88,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 if f.name.startswith(("NOTICE", "LICENSE", "SUBSET-")):
                     shutil.copy(f, fonts / f.name)
     (notices / "DEPENDENCIES.txt").write_text(
-        """This test build uses the unmodified third-party Rust crates listed below.
+        """This build uses the third-party Rust crates listed below. The patched
+rdocx-layout source is in vendor/rdocx-layout in the source archive, with
+changes described in NOTICE-Rusty-office.md. It is used under MIT.
 Source distributions and all corresponding MPL-covered source files are available
 from the versioned crates.io links. The list also includes build dependencies and
 optional packages from the resolved graph. See Cargo.lock in the source archive
-for checksums. The rdocx / oxml crates are used under Apache-2.0. Bundled fonts
+for checksums. Other rdocx / oxml crates are used under Apache-2.0. Bundled fonts
 are covered by the notices in fonts/. No rights in the project itself are assigned
 by this list.
 

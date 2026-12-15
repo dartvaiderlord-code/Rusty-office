@@ -2442,13 +2442,19 @@ impl<'a> Pager<'a> {
 
     /// The space a paragraph adds above itself at the cursor.
     ///
-    /// Nothing at the top of a page. Word otherwise keeps the larger of the
+    /// Rusty-office: the first paragraph at the start of the document
+    /// keeps its authored spacing. Suppress it on subsequent flow breaks.
+    /// Word otherwise keeps the larger of the
     /// previous paragraph's space after and this space before, so only the
     /// part of `before` that exceeds the space after already below the cursor
     /// is added, unless the document asks for the two to be summed.
     fn space_before(&self, before: f64) -> f64 {
         if self.cursor_y == 0.0 {
-            0.0
+            if self.page_number == 1 && self.track_index == 0 && !self.has_content() {
+                before
+            } else {
+                0.0
+            }
         } else if self.geometry.do_not_use_html_paragraph_auto_spacing {
             before
         } else {

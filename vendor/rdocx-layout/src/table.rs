@@ -539,7 +539,33 @@ fn layout_table_inner(
         doc_grid,
     )? {
         Some(widths) => widths,
-        None => compute_column_widths(tbl.grid.as_ref(), available_width, tbl, &source_rows),
+        None => {
+            // Rusty-office: before Word 2013 the paragraph margins bound the
+            // outer cells' text, not their outer borders. Preserve a declared
+            // grid that fits when its cell insets are taken into account.
+            let mut limit = available_width;
+            if top_level
+                && input.legacy_table_positioning
+                && !bidi_visual
+                && floating.is_none()
+                && matches!(authored_width_type.as_deref(), None | Some("auto" | "pct"))
+                && let Some(props) = tbl.properties.as_ref()
+                && matches!(props.jc, None | Some(ST_Jc::Left | ST_Jc::Start))
+                && props.layout.as_deref() != Some("fixed")
+                && let Some(insets) = props.cell_margin.as_ref()
+                && let Some(indent) = props.indent.as_ref().filter(|i| i.width_type == "dxa" && i.w >= 0)
+                && let Some(grid) = tbl.grid.as_ref()
+            {
+                let left = insets.left.map_or(0.0, |v| v.to_pt());
+                let right = insets.right.map_or(0.0, |v| v.to_pt());
+                let extra = left + right - indent.w as f64 / 20.0;
+                let width: f64 = grid.columns.iter().map(|col| col.width.to_pt()).sum();
+                if extra > 0.0 && width > available_width && width <= available_width + extra + 0.05 {
+                    limit = width;
+                }
+            }
+            compute_column_widths(tbl.grid.as_ref(), limit, tbl, &source_rows)
+        }
     };
     let table_width: f64 = col_widths.iter().sum();
 

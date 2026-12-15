@@ -1,6 +1,6 @@
 [package]
 name = "rusty-office"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 edition = "2024"
 rust-version = "1.93"
 description = "Offline Word and Excel document engine for native applications"
@@ -34,3 +34,6 @@ debug = 0
 
 [profile.release]
 strip = "debuginfo"
+
+[patch.crates-io]
+rdocx-layout = { path = "vendor/rdocx-layout" }
