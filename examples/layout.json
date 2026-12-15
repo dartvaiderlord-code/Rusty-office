@@ -1,0 +1,12 @@
+{
+  "op": "change_layout",
+  "sheet": "Заказы",
+  "changes": [
+    {"action": "freeze", "columns": 1, "rows": 1},
+    {"action": "column_width", "column": 1, "width": 20},
+    {"action": "column_width", "column": 2, "width": 16},
+    {"action": "row_height", "row": 1, "points": 24},
+    {"action": "style", "range": "A1:D1", "format": {"bold": true, "color": "FFFFFF", "fill": "174860", "points": 12}},
+    {"action": "style", "range": "D2:D4", "format": {"number_format": 4}}
+  ]
+}

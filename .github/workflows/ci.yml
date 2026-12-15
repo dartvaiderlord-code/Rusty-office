@@ -1,0 +1,41 @@
+name: Core
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+      - if: runner.os == 'Linux'
+        run: |
+          cc -std=c11 -Wall -Werror -Iinclude tests/c_api.c -Ltarget/release -lrusty_office -o target/c_api
+          LD_LIBRARY_PATH=target/release target/c_api
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/interop.py target/release/rusty-office
+          target/interop/bin/python scripts/check_formulas.py target/release/rusty-office
+      - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
+        run: |
+          sh scripts/alt_smoke.sh target/release
+          target/interop/bin/python scripts/fetch_poi.py target/poi
+          target/interop/bin/python scripts/interop.py target/release/rusty-office target/poi
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: rustup target add aarch64-linux-android
+      - run: cargo check --locked --lib --target aarch64-linux-android

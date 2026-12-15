@@ -1,0 +1,566 @@
+//! Targeted edits to SpreadsheetML layout. Refuse ambiguous transformations
+//! rather than rebuilding the workbook and discarding producer extensions.
+use super::{Address, sheets};
+use crate::{Result, invalid, package};
+use roxmltree::{Document, Node};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::ops::Range;
+use zip::ZipArchive;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Change {
+    Freeze { rows: u32, columns: u32 },
+    Merge { range: String },
+    Unmerge { range: String },
+    Style { range: String, format: CellFormat },
+    RowHeight { row: u32, points: f64 },
+    ColumnWidth { column: u32, width: f64 },
+}
+
+#[derive(Default, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CellFormat {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub wrap: bool,
+    pub color: Option<String>,
+    pub fill: Option<String>,
+    pub points: Option<f64>,
+    pub number_format: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rect(Address, Address);
+impl Rect {
+    fn parse(s: &str) -> Result<Self> {
+        let (a, b) = s.split_once(':').unwrap_or((s, s));
+        let (a, b) = (Address::parse(a)?, Address::parse(b)?);
+        if a.row > b.row || a.column > b.column {
+            return Err(invalid("reversed range"));
+        }
+        Ok(Self(a, b))
+    }
+    fn contains(self, a: Address) -> bool {
+        (self.0.row..=self.1.row).contains(&a.row)
+            && (self.0.column..=self.1.column).contains(&a.column)
+    }
+    fn intersects(self, other: Self) -> bool {
+        self.0.row <= other.1.row
+            && other.0.row <= self.1.row
+            && self.0.column <= other.1.column
+            && other.0.column <= self.1.column
+    }
+}
+
+fn child<'a>(parent: Node<'a, 'a>, name: &str) -> Option<Node<'a, 'a>> {
+    parent
+        .children()
+        .find(|c| c.has_tag_name(name) && c.tag_name().namespace() == parent.tag_name().namespace())
+}
+fn require<'a>(parent: Node<'a, 'a>, name: &str) -> Result<Node<'a, 'a>> {
+    child(parent, name).ok_or_else(|| invalid(format!("missing {name}")))
+}
+fn source<'a>(node: Node<'a, 'a>) -> &'a str {
+    &node.document().input_text()[node.range()]
+}
+fn root<'a>(doc: &'a Document<'_>) -> Result<Node<'a, 'a>> {
+    let n = doc.root_element();
+    if n.default_namespace() != n.tag_name().namespace() {
+        return Err(invalid(
+            "layout editing requires the default SpreadsheetML namespace",
+        ));
+    }
+    Ok(n)
+}
+fn opening_end(text: &str) -> Result<usize> {
+    let mut quote = None;
+    for (i, b) in text.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            None if matches!(b, b'\'' | b'"') => quote = Some(b),
+            None if b == b'>' => return Ok(i),
+            _ => (),
+        }
+    }
+    Err(invalid("missing start tag"))
+}
+// Attribute values passed here are validated numbers and flags only.
+fn attributes(node: Node<'_, '_>, attrs: &[(&str, String)]) -> Result<String> {
+    let text = source(node);
+    let at = opening_end(text)?;
+    let at = if text[..at].ends_with('/') {
+        at - 1
+    } else {
+        at
+    };
+    let mut inserts = String::new();
+    let mut edits = Vec::new();
+    for (name, value) in attrs {
+        if let Some(attr) = node.attribute_node(*name) {
+            let r = attr.range_value();
+            let start = node.range().start;
+            edits.push((r.start - start..r.end - start, value.clone()));
+        } else {
+            inserts.push_str(&format!(" {name}=\"{value}\""));
+        }
+    }
+    edits.push((at..at, inserts));
+    splice(text, edits)
+}
+fn splice(xml: &str, mut edits: Vec<(Range<usize>, String)>) -> Result<String> {
+    edits.sort_by_key(|(r, _)| r.start);
+    let mut output = String::with_capacity(xml.len());
+    let mut pos = 0;
+    for (span, insert) in edits {
+        if span.start < pos {
+            return Err(invalid("overlapping layout edits"));
+        }
+        output.push_str(&xml[pos..span.start]);
+        output.push_str(&insert);
+        pos = span.end;
+    }
+    output.push_str(&xml[pos..]);
+    Ok(output)
+}
+
+fn append(node: Node<'_, '_>, item: &str, count: Option<usize>) -> Result<String> {
+    let mut tag = if let Some(n) = count {
+        attributes(node, &[("count", n.to_string())])?
+    } else {
+        source(node).to_owned()
+    };
+    let pos = tag
+        .rfind("</")
+        .ok_or_else(|| invalid("cannot append to compact empty container"))?;
+    tag.insert_str(pos, item);
+    Ok(tag)
+}
+
+fn cells<'a>(root: Node<'a, 'a>) -> Result<impl Iterator<Item = Node<'a, 'a>>> {
+    Ok(require(root, "sheetData")?
+        .children()
+        .filter(|n| n.has_tag_name("row"))
+        .flat_map(|row| row.children().filter(|c| c.has_tag_name("c"))))
+}
+fn address(cell: Node<'_, '_>) -> Result<Address> {
+    Address::parse(
+        cell.attribute("r")
+            .ok_or_else(|| invalid("expected explicit cell addresses"))?,
+    )
+}
+fn merge(xml: &str, root: Node<'_, '_>, target: Rect, remove: bool) -> Result<String> {
+    if target.0 == target.1 {
+        return Err(invalid("cannot merge a single cell"));
+    }
+    let item = format!("<mergeCell ref=\"{}:{}\"/>", target.0.a1(), target.1.a1());
+    if !remove {
+        for cell in cells(root)? {
+            let a = address(cell)?;
+            if a != target.0 && target.contains(a) && cell.children().any(|n| n.is_element()) {
+                return Err(invalid("merge would hide data"));
+            }
+        }
+    }
+    if let Some(group) = child(root, "mergeCells") {
+        let mut refs = Vec::new();
+        let mut found = false;
+        for elem in group.children().filter(Node::is_element) {
+            if !elem.has_tag_name("mergeCell") {
+                return Err(invalid("unexpected merge extension"));
+            }
+            let bounds = Rect::parse(elem.attribute("ref").unwrap_or(""))?;
+            if remove && bounds == target {
+                found = true;
+                continue;
+            }
+            if !remove && bounds.intersects(target) {
+                return Err(invalid("overlapping merge"));
+            }
+            refs.push(source(elem));
+        }
+        if remove && !found {
+            return Err(invalid("no such merge"));
+        }
+        if !remove {
+            refs.push(&item);
+        }
+        let new = if refs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<mergeCells count=\"{}\">{}</mergeCells>",
+                refs.len(),
+                refs.concat()
+            )
+        };
+        return splice(xml, vec![(group.range(), new)]);
+    }
+    if remove {
+        return Err(invalid("no such merge"));
+    }
+    // ECMA-376 CT_Worksheet particle order.
+    let before = [
+        "sheetData",
+        "sheetCalcPr",
+        "sheetProtection",
+        "protectedRanges",
+        "scenarios",
+        "autoFilter",
+        "sortState",
+        "dataConsolidate",
+        "customSheetViews",
+    ];
+    let at = root
+        .children()
+        .rfind(|n| before.contains(&n.tag_name().name()))
+        .ok_or_else(|| invalid("missing sheetData"))?
+        .range()
+        .end;
+    splice(
+        xml,
+        vec![(
+            at..at,
+            format!("<mergeCells count=\"1\">{item}</mergeCells>"),
+        )],
+    )
+}
+
+fn freeze(xml: &str, root: Node<'_, '_>, rows: u32, columns: u32) -> Result<String> {
+    if rows >= super::ROWS || columns >= super::COLS {
+        return Err(invalid("pane outside sheet"));
+    }
+    let view = require(require(root, "sheetViews")?, "sheetView")?;
+    let pane = match (rows, columns) {
+        (0, 0) => String::new(),
+        _ => {
+            let active = if rows == 0 {
+                "topRight"
+            } else if columns == 0 {
+                "bottomLeft"
+            } else {
+                "bottomRight"
+            };
+            let top = Address {
+                row: rows + 1,
+                column: columns + 1,
+            }
+            .a1();
+            format!(
+                "<pane xSplit=\"{columns}\" ySplit=\"{rows}\" topLeftCell=\"{top}\" activePane=\"{active}\" state=\"frozen\"/><selection pane=\"{active}\" activeCell=\"{top}\" sqref=\"{top}\"/>"
+            )
+        }
+    };
+    let text = source(view);
+    let end = opening_end(text)?;
+    let replacement = if text[..end].ends_with('/') {
+        format!("{}>{pane}</sheetView>", &text[..end - 1])
+    } else {
+        let at = view.range().start + end + 1;
+        let mut edits = vec![(at..at, pane)];
+        for c in view
+            .children()
+            .filter(|n| n.has_tag_name("pane") || n.has_tag_name("selection"))
+        {
+            edits.push((c.range(), String::new()));
+        }
+        return splice(xml, edits);
+    };
+    splice(xml, vec![(view.range(), replacement)])
+}
+
+fn column_width(xml: &str, root: Node<'_, '_>, column: u32, width: f64) -> Result<String> {
+    if !(1..=super::COLS).contains(&column) || !(0.1..=255.).contains(&width) {
+        return Err(invalid("invalid column or width"));
+    }
+    let tag =
+        format!("<col min=\"{column}\" max=\"{column}\" width=\"{width}\" customWidth=\"1\"/>");
+    if let Some(group) = child(root, "cols") {
+        for col in group.children().filter(|n| n.has_tag_name("col")) {
+            let index = |k: &str| {
+                col.attribute(k)
+                    .unwrap_or("")
+                    .parse::<u32>()
+                    .map_err(|_| invalid("invalid column span"))
+            };
+            let (lo, hi) = (index("min")?, index("max")?);
+            if column < lo {
+                let pos = col.range().start;
+                return splice(xml, vec![(pos..pos, tag)]);
+            }
+            if column <= hi {
+                let mut new = String::new();
+                if lo < column {
+                    new += &attributes(col, &[("max", (column - 1).to_string())])?;
+                }
+                new += &attributes(
+                    col,
+                    &[
+                        ("min", column.to_string()),
+                        ("max", column.to_string()),
+                        ("width", width.to_string()),
+                        ("customWidth", "1".into()),
+                    ],
+                )?;
+                if column < hi {
+                    new += &attributes(col, &[("min", (column + 1).to_string())])?;
+                }
+                return splice(xml, vec![(col.range(), new)]);
+            }
+        }
+        return splice(xml, vec![(group.range(), append(group, &tag, None)?)]);
+    }
+    let at = require(root, "sheetData")?.range().start;
+    splice(xml, vec![(at..at, format!("<cols>{tag}</cols>"))])
+}
+
+fn rgb(s: &str) -> Result<String> {
+    if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("expected six-digit RGB color"));
+    }
+    Ok(format!("FF{}", s.to_ascii_uppercase()))
+}
+
+fn new_style(styles: &str, format: &CellFormat) -> Result<(String, usize)> {
+    let doc = Document::parse(styles)?;
+    let root = root(&doc)?;
+    let fonts = require(root, "fonts")?;
+    let fills = require(root, "fills")?;
+    let xfs = require(root, "cellXfs")?;
+    let count = |node: Node<'_, '_>| node.children().filter(Node::is_element).count();
+    let (font_id, style_id) = (count(fonts), count(xfs));
+    let size = format.points.unwrap_or(11.);
+    if style_id >= 65490
+        || font_id >= 512
+        || !(1.0..=409.).contains(&size)
+        || format.number_format >= 164
+    {
+        return Err(invalid("invalid style or Excel style limit exceeded"));
+    }
+    let mut font = String::from("<font>");
+    if format.bold {
+        font += "<b/>";
+    }
+    if format.italic {
+        font += "<i/>";
+    }
+    if format.underline {
+        font += "<u/>";
+    }
+    font += &format!("<sz val=\"{size}\"/>");
+    if let Some(color) = &format.color {
+        font += &format!("<color rgb=\"{}\"/>", rgb(color)?);
+    }
+    font += "<name val=\"Calibri\"/></font>";
+    let mut edits = vec![(fonts.range(), append(fonts, &font, Some(font_id + 1))?)];
+    let mut fill_id = 0;
+    if let Some(fill) = &format.fill {
+        fill_id = count(fills);
+        let tag = format!(
+            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
+            rgb(fill)?
+        );
+        edits.push((fills.range(), append(fills, &tag, Some(fill_id + 1))?));
+    }
+    let wrap = u8::from(format.wrap);
+    let xf = format!(
+        "<xf numFmtId=\"{}\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment wrapText=\"{wrap}\"/></xf>",
+        format.number_format
+    );
+    edits.push((xfs.range(), append(xfs, &xf, Some(style_id + 1))?));
+    Ok((splice(styles, edits)?, style_id))
+}
+
+fn style(xml: &str, root: Node<'_, '_>, rect: Rect, id: usize) -> Result<String> {
+    let mut edits = Vec::new();
+    for cell in cells(root)? {
+        if rect.contains(address(cell)?) {
+            edits.push((cell.range(), attributes(cell, &[("s", id.to_string())])?));
+        }
+    }
+    if edits.is_empty() {
+        return Err(invalid("no materialized cells in range"));
+    }
+    splice(xml, edits)
+}
+
+pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec<u8>> {
+    if changes.is_empty() || changes.len() > 128 {
+        return Err(invalid("expected 1 to 128 layout operations"));
+    }
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let path = sheets(&mut zip)?
+        .remove(sheet)
+        .ok_or_else(|| invalid("worksheet not found"))?;
+    let mut xml = package::xml(&mut zip, &path, 32 << 20)?;
+    let mut updates = HashMap::new();
+    for change in changes {
+        let doc = Document::parse(&xml)?;
+        let root = root(&doc)?;
+        if child(root, "sheetProtection").is_some() {
+            return Err(invalid("protected worksheet"));
+        }
+        xml = match change {
+            Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
+            Change::Merge { range } => merge(&xml, root, Rect::parse(range)?, false)?,
+            Change::Unmerge { range } => merge(&xml, root, Rect::parse(range)?, true)?,
+            Change::ColumnWidth { column, width } => column_width(&xml, root, *column, *width)?,
+            Change::RowHeight { row, points } => {
+                if !(1.0..=409.).contains(points) {
+                    return Err(invalid("invalid height"));
+                }
+                let r = row.to_string();
+                let node = require(root, "sheetData")?
+                    .children()
+                    .find(|c| c.has_tag_name("row") && c.attribute("r") == Some(&r))
+                    .ok_or_else(|| invalid("row not materialized"))?;
+                let tag = attributes(
+                    node,
+                    &[("ht", points.to_string()), ("customHeight", "1".into())],
+                )?;
+                splice(&xml, vec![(node.range(), tag)])?
+            }
+            Change::Style { range, format } => {
+                let name = "xl/styles.xml";
+                let styles = match updates.remove(name) {
+                    None => package::xml(&mut zip, name, 16 << 20)?,
+                    Some(s) => s,
+                };
+                let (styles, id) = new_style(&styles, format)?;
+                updates.insert(name.to_owned(), styles);
+                style(&xml, root, Rect::parse(range)?, id)?
+            }
+        };
+    }
+    updates.insert(path, xml);
+    package::patch(bytes, updates)
+}
+
+pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let path = sheets(&mut zip)?
+        .remove(sheet)
+        .ok_or_else(|| invalid("worksheet not found"))?;
+    let xml = package::xml(&mut zip, &path, 32 << 20)?;
+    let doc = Document::parse(&xml)?;
+    let root = doc.root_element();
+    let mut merges = Vec::new();
+    let mut columns = Vec::new();
+    let mut rows = Vec::new();
+    if let Some(group) = child(root, "mergeCells") {
+        for node in group.children().filter(|n| n.has_tag_name("mergeCell")) {
+            merges.push(node.attribute("ref"));
+        }
+    }
+    if let Some(group) = child(root, "cols") {
+        for node in group.children().filter(|n| n.has_tag_name("col")) {
+            columns.push(json!({"first":node.attribute("min"),"last":node.attribute("max"),"width":node.attribute("width"),"hidden":node.attribute("hidden")}));
+        }
+    }
+    for node in require(root, "sheetData")?
+        .children()
+        .filter(|n| n.has_tag_name("row") && (n.has_attribute("ht") || n.has_attribute("hidden")))
+    {
+        rows.push(json!({"row":node.attribute("r"),"height":node.attribute("ht"),"hidden":node.attribute("hidden")}));
+    }
+    let pane=child(root,"sheetViews").and_then(|g|child(g,"sheetView")).and_then(|v|child(v,"pane"))
+        .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
+    Ok(
+        json!({"merges":merges,"columns":columns,"rows":rows,"pane":pane,
+        "protected":child(root,"sheetProtection").is_some(),
+        "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
+    )
+}
+
+/// Add a blank worksheet by extending the three package indexes. Existing
+/// sheet IDs and relationship IDs remain stable, including chartsheets.
+pub(crate) fn add_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
+    const BOOK: &str = "xl/workbook.xml";
+    const RELS: &str = "xl/_rels/workbook.xml.rels";
+    const TYPES: &str = "[Content_Types].xml";
+    use crate::namespaces::{R_NORMAL, R_STRICT, SHEET};
+    rust_xlsxwriter::Worksheet::new().set_name(name)?;
+    if name.chars().any(|c| c.is_control()) {
+        return Err(invalid("invalid sheet name"));
+    }
+    let mut zip = ZipArchive::new(Cursor::new(bytes))?;
+    let book = package::xml(&mut zip, BOOK, 8 << 20)?;
+    let rels = package::xml(&mut zip, RELS, 8 << 20)?;
+    let types = package::xml(&mut zip, TYPES, 4 << 20)?;
+    let book_doc = Document::parse(&book)?;
+    let rel_doc = Document::parse(&rels)?;
+    let type_doc = Document::parse(&types)?;
+    let workbook = root(&book_doc)?;
+    if child(workbook, "workbookProtection").is_some() {
+        return Err(invalid("expected unprotected workbook"));
+    }
+    let (main, rel_ns) = match workbook.default_namespace() {
+        Some(ns) if ns == SHEET.0 => (ns, R_STRICT),
+        Some(ns) if ns == SHEET.1 => (ns, R_NORMAL),
+        _ => return Err(invalid("unknown SpreadsheetML namespace")),
+    };
+    let group = require(workbook, "sheets")?;
+    let mut max_id = 0u32;
+    let key = name.to_lowercase();
+    for sheet in group.children().filter(|n| n.has_tag_name("sheet")) {
+        if sheet.attribute("name").unwrap_or("").to_lowercase() == key {
+            return Err(invalid("duplicate sheet name"));
+        }
+        let id = sheet
+            .attribute("sheetId")
+            .unwrap_or("")
+            .parse::<u32>()
+            .map_err(|_| invalid("invalid sheetId"))?;
+        max_id = max_id.max(id);
+    }
+    let id = max_id
+        .checked_add(1)
+        .ok_or_else(|| invalid("no sheet IDs available"))?;
+    let mut number = 1;
+    let path = loop {
+        let path = format!("xl/worksheets/sheet{number}.xml");
+        if zip.index_for_name(&path).is_none() {
+            break path;
+        }
+        number += 1;
+    };
+    let links = root(&rel_doc)?;
+    let link = format!("roSheet{id}");
+    if links.children().any(|n| n.attribute("Id") == Some(&link)) {
+        return Err(invalid("relationship ID in use"));
+    }
+    let name = name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let sheet =
+        format!("<sheet xmlns:r=\"{rel_ns}\" name=\"{name}\" sheetId=\"{id}\" r:id=\"{link}\"/>");
+    let relationship = format!(
+        "<Relationship Id=\"{link}\" Type=\"{rel_ns}/worksheet\" Target=\"{}\"/>",
+        &path[3..]
+    );
+    let content_type = format!(
+        "<Override PartName=\"/{path}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+    );
+    let mut updates = HashMap::new();
+    for (part, xml, container, item) in [
+        (BOOK, &book, group, sheet),
+        (RELS, &rels, links, relationship),
+        (TYPES, &types, root(&type_doc)?, content_type),
+    ] {
+        let updated = splice(
+            xml,
+            vec![(container.range(), append(container, &item, None)?)],
+        )?;
+        updates.insert(part.to_owned(), updated);
+    }
+    let worksheet = format!(
+        "<worksheet xmlns=\"{main}\"><dimension ref=\"A1\"/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetData/></worksheet>"
+    );
+    package::patch_with_new_part(bytes, updates, Some((&path, &worksheet)))
+}

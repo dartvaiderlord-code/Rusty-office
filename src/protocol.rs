@@ -1,0 +1,259 @@
+//! Version 1 JSON requests shared by the native library and the command line.
+//! File operations are intentionally separate from untrusted document content.
+use crate::{Error, Result, Session, excel, invalid, recovery::Recovery, word};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Info,
+    AddSheet {
+        revision: Option<u64>,
+        name: String,
+    },
+    Layout {
+        sheet: String,
+    },
+    ChangeLayout {
+        revision: Option<u64>,
+        sheet: String,
+        changes: Vec<excel::layout::Change>,
+    },
+    Text,
+    Paragraphs {
+        start: usize,
+        count: usize,
+    },
+    Table {
+        index: usize,
+    },
+    Comments,
+    Pages,
+    Rendering,
+    Word {
+        revision: Option<u64>,
+        edits: Vec<word::Edit>,
+    },
+    Excel {
+        revision: Option<u64>,
+        edits: Vec<excel::Edit>,
+    },
+    Range {
+        sheet: String,
+        at: String,
+        rows: usize,
+        columns: usize,
+    },
+    Undo {
+        revision: Option<u64>,
+    },
+    Redo {
+        revision: Option<u64>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Export {
+    Original,
+    Pdf,
+    Html,
+    Markdown,
+    Png { page: usize, dpi: f64 },
+    Txt,
+    Odt,
+    Rtf,
+}
+
+impl Session {
+    fn check(&self, revision: Option<u64>) -> Result<()> {
+        if revision.is_some_and(|r| r != self.revision()) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    pub fn execute(&mut self, req: Request) -> Result<Value> {
+        let result = match req {
+            Request::Layout { sheet } => excel::layout::inspect(self.bytes(), &sheet)?,
+            Request::ChangeLayout {
+                revision,
+                sheet,
+                changes,
+            } => {
+                self.check(revision)?;
+                self.change_layout(&sheet, &changes)?;
+                Value::Null
+            }
+            Request::AddSheet { revision, name } => {
+                self.check(revision)?;
+                self.add_sheet(&name)?;
+                json!(self.workbook()?.sheet_names())
+            }
+            Request::Info => {
+                let mut info = json!({"format":self.format(),"strict":self.is_strict(),"read_only":self.is_read_only(),
+                    "can_undo":self.can_undo(),"can_redo":self.can_redo(),"bytes":self.bytes().len()});
+                if self.format().is_word() {
+                    let doc = self.word()?;
+                    info["paragraphs"] = json!(doc.paragraph_count());
+                    info["tables"] = json!(doc.table_count());
+                    info["comments"] = json!(doc.comments().len());
+                    info["revisions"] = json!(doc.revisions().len());
+                    info["header"] = json!(doc.header_text());
+                    info["footer"] = json!(doc.footer_text());
+                } else {
+                    info["sheets"] = json!(self.workbook()?.sheet_names());
+                }
+                info
+            }
+            Request::Text => json!(self.word()?.text()),
+            Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
+            Request::Table { index } => word::table(self.word()?, index)?,
+            Request::Comments => Value::Array(
+                self.word()?
+                    .comments()
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "id":c.id(),"author":c.author(),"text":c.text(),"date":c.date()
+                        })
+                    })
+                    .collect(),
+            ),
+            Request::Pages => json!(self.page_count()?),
+            Request::Rendering => self.rendering()?,
+            Request::Word { revision, edits } => {
+                self.check(revision)?;
+                Value::Array(self.edit_paragraphs(&edits)?)
+            }
+            Request::Excel { revision, edits } => {
+                self.check(revision)?;
+                json!(self.edit_excel(&edits)?)
+            }
+            Request::Range {
+                sheet,
+                at,
+                rows,
+                columns,
+            } => excel::range(self.workbook()?, &sheet, &at, rows, columns)?,
+            Request::Undo { revision } => {
+                self.check(revision)?;
+                self.undo()?;
+                Value::Null
+            }
+            Request::Redo { revision } => {
+                self.check(revision)?;
+                self.redo()?;
+                Value::Null
+            }
+        };
+        Ok(json!({"revision":self.revision(),"result":result}))
+    }
+
+    pub fn request(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        let req = serde_json::from_slice(request)?;
+        Ok(serde_json::to_vec(&self.execute(req)?)?)
+    }
+
+    pub fn export(&mut self, format: Export) -> Result<Vec<u8>> {
+        Ok(match format {
+            Export::Original => self.bytes().to_vec(),
+            Export::Txt => self.word()?.text().into_bytes(),
+            Export::Pdf => self.print_pdf()?,
+            Export::Html => self.word()?.to_html().into_bytes(),
+            Export::Markdown => self.word()?.to_markdown().into_bytes(),
+            Export::Rtf => self.word()?.to_rtf_bytes()?.bytes,
+            Export::Odt => self.word()?.to_odt_bytes()?.bytes,
+            Export::Png { page, dpi } => self.preview(page, dpi)?,
+        })
+    }
+}
+
+/// File commands for trusted host applications. A path argument locates a
+/// sibling recovery store, even when the original document has been deleted.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileRequest {
+    NewWord,
+    ConfigureRendering {
+        settings: crate::render::Settings,
+    },
+    NewExcel {
+        #[serde(default)]
+        sheets: Vec<String>,
+    },
+    Open {
+        path: PathBuf,
+    },
+    Save {
+        path: PathBuf,
+    },
+    Backup {
+        directory: PathBuf,
+    },
+    Drafts {
+        directory: Option<PathBuf>,
+    },
+    DraftVersions {
+        directory: PathBuf,
+    },
+    RecoverDraft {
+        directory: PathBuf,
+        id: Option<String>,
+    },
+    Versions {
+        path: PathBuf,
+    },
+    Recover {
+        path: PathBuf,
+        id: Option<String>,
+    },
+}
+
+pub fn file_command(session: &mut Option<Session>, req: FileRequest) -> Result<Value> {
+    match req {
+        FileRequest::ConfigureRendering { settings } => {
+            active(session)?.configure_rendering(settings)?
+        }
+        FileRequest::NewWord => *session = Some(Session::new_word()?),
+        FileRequest::NewExcel { sheets } => *session = Some(Session::new_excel(&sheets)?),
+        FileRequest::Open { path } => *session = Some(Session::open(path)?),
+        FileRequest::Save { path } => active(session)?.save(path)?,
+        FileRequest::Backup { directory } => {
+            let id = Recovery::in_directory(directory).backup(active(session)?)?;
+            return Ok(json!({"id": id}));
+        }
+        FileRequest::Drafts { directory } => {
+            active(session)?.set_recovery(directory.map(Recovery::in_directory))
+        }
+        FileRequest::DraftVersions { directory } => {
+            return Ok(json!(Recovery::in_directory(directory).versions()?));
+        }
+        FileRequest::RecoverDraft { directory, id } => {
+            let store = Recovery::in_directory(directory);
+            let mut draft = match id {
+                Some(id) => store.recover(&id)?,
+                None => store.latest()?,
+            };
+            draft.set_recovery(Some(store));
+            *session = Some(draft);
+        }
+        FileRequest::Versions { path } => return Ok(json!(Recovery::for_path(path)?.versions()?)),
+        FileRequest::Recover { path, id } => {
+            let store = Recovery::for_path(path)?;
+            *session = Some(match id {
+                Some(id) => store.recover(&id)?,
+                None => store.latest()?,
+            });
+        }
+    }
+    active(session)?.execute(Request::Info)
+}
+
+pub(crate) fn active(session: &mut Option<Session>) -> Result<&mut Session> {
+    session
+        .as_mut()
+        .ok_or_else(|| invalid("no active document"))
+}

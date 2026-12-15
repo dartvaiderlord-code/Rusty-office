@@ -1,0 +1,12 @@
+{
+  "op": "word",
+  "edits": [
+    {"op": "page", "width_mm": 210, "height_mm": 297, "margin_mm": 20},
+    {"op": "paragraph", "text": "Материалы к встрече", "align": "center", "font": {"bold": true, "points": 17, "color": "174860"}},
+    {"op": "paragraph", "text": "Сроки поставок на июнь"},
+    {"op": "table", "rows": [["Позиция", "Количество"], ["Бумага А4", "24 пачки"], ["Карандаши", "60 шт."]]},
+    {"op": "list_item", "text": "Уточнить дату отгрузки", "numbered": true},
+    {"op": "list_item", "text": "Согласовать доставку", "numbered": true},
+    {"op": "footer", "text": "Отдел снабжения"}
+  ]
+}

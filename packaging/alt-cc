@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+root=${RUSTY_ALT_SYSROOT:?set RUSTY_ALT_SYSROOT}
+exec cc --sysroot="$root" -B"$root/usr/lib64/" -L"$root/usr/lib64" -L"$root/lib64" "$@"

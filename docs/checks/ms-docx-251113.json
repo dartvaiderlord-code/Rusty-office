@@ -1,0 +1,706 @@
+{
+  "dpi": 96,
+  "pymupdf": "1.26.6",
+  "reference_sha256": "c772ee166c2bf0bf553ddaf4e2adfee75e38ffc39873c875583dab1f120f0565",
+  "candidate_sha256": "d1e82c8e182c188fdac24842a11b4bdb06d45a26bc2a277ed4ba486d76fa5d17",
+  "reference_pages": 118,
+  "candidate_pages": 111,
+  "identical_pages": 0,
+  "exact": false,
+  "pages": [
+    {
+      "page": 1,
+      "status": "different",
+      "different_pixels": 194651,
+      "foreground_iou": 0.13795552253645
+    },
+    {
+      "page": 2,
+      "status": "different",
+      "different_pixels": 175886,
+      "foreground_iou": 0.1887194758784991
+    },
+    {
+      "page": 3,
+      "status": "different",
+      "different_pixels": 184269,
+      "foreground_iou": 0.19158658616095472
+    },
+    {
+      "page": 4,
+      "status": "different",
+      "different_pixels": 98290,
+      "foreground_iou": 0.04102099541724395
+    },
+    {
+      "page": 5,
+      "status": "different",
+      "different_pixels": 127596,
+      "foreground_iou": 0.10509191883708871
+    },
+    {
+      "page": 6,
+      "status": "different",
+      "different_pixels": 127216,
+      "foreground_iou": 0.11353634775597958
+    },
+    {
+      "page": 7,
+      "status": "different",
+      "different_pixels": 134740,
+      "foreground_iou": 0.08831431024067657
+    },
+    {
+      "page": 8,
+      "status": "different",
+      "different_pixels": 169467,
+      "foreground_iou": 0.10501161506531094
+    },
+    {
+      "page": 9,
+      "status": "different",
+      "different_pixels": 106674,
+      "foreground_iou": 0.02880915446138969
+    },
+    {
+      "page": 10,
+      "status": "different",
+      "different_pixels": 194078,
+      "foreground_iou": 0.1034750737178604
+    },
+    {
+      "page": 11,
+      "status": "different",
+      "different_pixels": 108664,
+      "foreground_iou": 0.023565120870701256
+    },
+    {
+      "page": 12,
+      "status": "different",
+      "different_pixels": 170022,
+      "foreground_iou": 0.09572366564446033
+    },
+    {
+      "page": 13,
+      "status": "different",
+      "different_pixels": 164017,
+      "foreground_iou": 0.07207649093893674
+    },
+    {
+      "page": 14,
+      "status": "different",
+      "different_pixels": 169044,
+      "foreground_iou": 0.11026368355468726
+    },
+    {
+      "page": 15,
+      "status": "different",
+      "different_pixels": 218906,
+      "foreground_iou": 0.12291679662944532
+    },
+    {
+      "page": 16,
+      "status": "different",
+      "different_pixels": 193797,
+      "foreground_iou": 0.09047587927109543
+    },
+    {
+      "page": 17,
+      "status": "different",
+      "different_pixels": 195989,
+      "foreground_iou": 0.15870166699415303
+    },
+    {
+      "page": 18,
+      "status": "different",
+      "different_pixels": 199411,
+      "foreground_iou": 0.10878540666977148
+    },
+    {
+      "page": 19,
+      "status": "different",
+      "different_pixels": 177771,
+      "foreground_iou": 0.18398391808568793
+    },
+    {
+      "page": 20,
+      "status": "different",
+      "different_pixels": 185859,
+      "foreground_iou": 0.10515400525462575
+    },
+    {
+      "page": 21,
+      "status": "different",
+      "different_pixels": 161621,
+      "foreground_iou": 0.09199055635124619
+    },
+    {
+      "page": 22,
+      "status": "different",
+      "different_pixels": 157270,
+      "foreground_iou": 0.08005176806826914
+    },
+    {
+      "page": 23,
+      "status": "different",
+      "different_pixels": 147763,
+      "foreground_iou": 0.0995461833591021
+    },
+    {
+      "page": 24,
+      "status": "different",
+      "different_pixels": 99987,
+      "foreground_iou": 0.10305153658167347
+    },
+    {
+      "page": 25,
+      "status": "different",
+      "different_pixels": 142579,
+      "foreground_iou": 0.06826293984922689
+    },
+    {
+      "page": 26,
+      "status": "different",
+      "different_pixels": 146269,
+      "foreground_iou": 0.058980994021593645
+    },
+    {
+      "page": 27,
+      "status": "different",
+      "different_pixels": 142328,
+      "foreground_iou": 0.05568287726696307
+    },
+    {
+      "page": 28,
+      "status": "different",
+      "different_pixels": 153687,
+      "foreground_iou": 0.09816858466389326
+    },
+    {
+      "page": 29,
+      "status": "different",
+      "different_pixels": 136982,
+      "foreground_iou": 0.07668675595821219
+    },
+    {
+      "page": 30,
+      "status": "different",
+      "different_pixels": 126554,
+      "foreground_iou": 0.0907022934456007
+    },
+    {
+      "page": 31,
+      "status": "different",
+      "different_pixels": 155870,
+      "foreground_iou": 0.11307076537697063
+    },
+    {
+      "page": 32,
+      "status": "different",
+      "different_pixels": 163821,
+      "foreground_iou": 0.08751063125296214
+    },
+    {
+      "page": 33,
+      "status": "different",
+      "different_pixels": 139998,
+      "foreground_iou": 0.0916684498517409
+    },
+    {
+      "page": 34,
+      "status": "different",
+      "different_pixels": 116720,
+      "foreground_iou": 0.06387872741381222
+    },
+    {
+      "page": 35,
+      "status": "different",
+      "different_pixels": 129396,
+      "foreground_iou": 0.07276469166868027
+    },
+    {
+      "page": 36,
+      "status": "different",
+      "different_pixels": 159696,
+      "foreground_iou": 0.0776977168156958
+    },
+    {
+      "page": 37,
+      "status": "different",
+      "different_pixels": 134166,
+      "foreground_iou": 0.09152118501418746
+    },
+    {
+      "page": 38,
+      "status": "different",
+      "different_pixels": 178940,
+      "foreground_iou": 0.12509510223490253
+    },
+    {
+      "page": 39,
+      "status": "different",
+      "different_pixels": 133859,
+      "foreground_iou": 0.06607890570374597
+    },
+    {
+      "page": 40,
+      "status": "different",
+      "different_pixels": 125892,
+      "foreground_iou": 0.08453831897030312
+    },
+    {
+      "page": 41,
+      "status": "different",
+      "different_pixels": 140855,
+      "foreground_iou": 0.06802632784582023
+    },
+    {
+      "page": 42,
+      "status": "different",
+      "different_pixels": 147579,
+      "foreground_iou": 0.055906826817190655
+    },
+    {
+      "page": 43,
+      "status": "different",
+      "different_pixels": 165938,
+      "foreground_iou": 0.07302528717809564
+    },
+    {
+      "page": 44,
+      "status": "different",
+      "different_pixels": 117464,
+      "foreground_iou": 0.06558307769790761
+    },
+    {
+      "page": 45,
+      "status": "different",
+      "different_pixels": 120360,
+      "foreground_iou": 0.09049870639664555
+    },
+    {
+      "page": 46,
+      "status": "different",
+      "different_pixels": 122565,
+      "foreground_iou": 0.07362712698635916
+    },
+    {
+      "page": 47,
+      "status": "different",
+      "different_pixels": 122526,
+      "foreground_iou": 0.07182713059956836
+    },
+    {
+      "page": 48,
+      "status": "different",
+      "different_pixels": 140152,
+      "foreground_iou": 0.13055445120645892
+    },
+    {
+      "page": 49,
+      "status": "different",
+      "different_pixels": 98778,
+      "foreground_iou": 0.0767169728783902
+    },
+    {
+      "page": 50,
+      "status": "different",
+      "different_pixels": 116394,
+      "foreground_iou": 0.10274724767679005
+    },
+    {
+      "page": 51,
+      "status": "different",
+      "different_pixels": 121385,
+      "foreground_iou": 0.06950128443617681
+    },
+    {
+      "page": 52,
+      "status": "different",
+      "different_pixels": 115127,
+      "foreground_iou": 0.053701723782191964
+    },
+    {
+      "page": 53,
+      "status": "different",
+      "different_pixels": 138455,
+      "foreground_iou": 0.06140426095836484
+    },
+    {
+      "page": 54,
+      "status": "different",
+      "different_pixels": 164765,
+      "foreground_iou": 0.09652766891362283
+    },
+    {
+      "page": 55,
+      "status": "different",
+      "different_pixels": 116833,
+      "foreground_iou": 0.0851420878897966
+    },
+    {
+      "page": 56,
+      "status": "different",
+      "different_pixels": 139548,
+      "foreground_iou": 0.08331536305104587
+    },
+    {
+      "page": 57,
+      "status": "different",
+      "different_pixels": 117755,
+      "foreground_iou": 0.08578269484808454
+    },
+    {
+      "page": 58,
+      "status": "different",
+      "different_pixels": 134845,
+      "foreground_iou": 0.07794772569180705
+    },
+    {
+      "page": 59,
+      "status": "different",
+      "different_pixels": 145707,
+      "foreground_iou": 0.07908991616483646
+    },
+    {
+      "page": 60,
+      "status": "different",
+      "different_pixels": 170225,
+      "foreground_iou": 0.10116480542311146
+    },
+    {
+      "page": 61,
+      "status": "different",
+      "different_pixels": 124964,
+      "foreground_iou": 0.09133457223484066
+    },
+    {
+      "page": 62,
+      "status": "different",
+      "different_pixels": 148431,
+      "foreground_iou": 0.12470950520552282
+    },
+    {
+      "page": 63,
+      "status": "different",
+      "different_pixels": 126974,
+      "foreground_iou": 0.07527705729780712
+    },
+    {
+      "page": 64,
+      "status": "different",
+      "different_pixels": 162182,
+      "foreground_iou": 0.10103319671591043
+    },
+    {
+      "page": 65,
+      "status": "different",
+      "different_pixels": 150670,
+      "foreground_iou": 0.09240996368876896
+    },
+    {
+      "page": 66,
+      "status": "different",
+      "different_pixels": 149708,
+      "foreground_iou": 0.08736918439312934
+    },
+    {
+      "page": 67,
+      "status": "different",
+      "different_pixels": 111928,
+      "foreground_iou": 0.07980398008992269
+    },
+    {
+      "page": 68,
+      "status": "different",
+      "different_pixels": 136549,
+      "foreground_iou": 0.08718641541077543
+    },
+    {
+      "page": 69,
+      "status": "different",
+      "different_pixels": 121698,
+      "foreground_iou": 0.08426956506592813
+    },
+    {
+      "page": 70,
+      "status": "different",
+      "different_pixels": 107172,
+      "foreground_iou": 0.1031784598601676
+    },
+    {
+      "page": 71,
+      "status": "different",
+      "different_pixels": 165384,
+      "foreground_iou": 0.08694873631433542
+    },
+    {
+      "page": 72,
+      "status": "different",
+      "different_pixels": 143499,
+      "foreground_iou": 0.09587957367322272
+    },
+    {
+      "page": 73,
+      "status": "different",
+      "different_pixels": 133841,
+      "foreground_iou": 0.08391833062922684
+    },
+    {
+      "page": 74,
+      "status": "different",
+      "different_pixels": 115402,
+      "foreground_iou": 0.09789746983658301
+    },
+    {
+      "page": 75,
+      "status": "different",
+      "different_pixels": 130032,
+      "foreground_iou": 0.10177600579920261
+    },
+    {
+      "page": 76,
+      "status": "different",
+      "different_pixels": 147840,
+      "foreground_iou": 0.08980745451333687
+    },
+    {
+      "page": 77,
+      "status": "different",
+      "different_pixels": 124773,
+      "foreground_iou": 0.10075903401783688
+    },
+    {
+      "page": 78,
+      "status": "different",
+      "different_pixels": 136688,
+      "foreground_iou": 0.14818616064883053
+    },
+    {
+      "page": 79,
+      "status": "different",
+      "different_pixels": 123956,
+      "foreground_iou": 0.06940049638796729
+    },
+    {
+      "page": 80,
+      "status": "different",
+      "different_pixels": 140816,
+      "foreground_iou": 0.07569535969770613
+    },
+    {
+      "page": 81,
+      "status": "different",
+      "different_pixels": 110323,
+      "foreground_iou": 0.07081926152519581
+    },
+    {
+      "page": 82,
+      "status": "different",
+      "different_pixels": 117932,
+      "foreground_iou": 0.10382786383539715
+    },
+    {
+      "page": 83,
+      "status": "different",
+      "different_pixels": 128221,
+      "foreground_iou": 0.05430210325047801
+    },
+    {
+      "page": 84,
+      "status": "different",
+      "different_pixels": 104684,
+      "foreground_iou": 0.08685393713545042
+    },
+    {
+      "page": 85,
+      "status": "different",
+      "different_pixels": 106768,
+      "foreground_iou": 0.08335491324874006
+    },
+    {
+      "page": 86,
+      "status": "different",
+      "different_pixels": 65005,
+      "foreground_iou": 0.027594074465974474
+    },
+    {
+      "page": 87,
+      "status": "different",
+      "different_pixels": 110077,
+      "foreground_iou": 0.07827798229811232
+    },
+    {
+      "page": 88,
+      "status": "different",
+      "different_pixels": 81978,
+      "foreground_iou": 0.038157032376458254
+    },
+    {
+      "page": 89,
+      "status": "different",
+      "different_pixels": 47735,
+      "foreground_iou": 0.044521395003710114
+    },
+    {
+      "page": 90,
+      "status": "different",
+      "different_pixels": 147166,
+      "foreground_iou": 0.08298600719713282
+    },
+    {
+      "page": 91,
+      "status": "different",
+      "different_pixels": 131842,
+      "foreground_iou": 0.08592767815787733
+    },
+    {
+      "page": 92,
+      "status": "different",
+      "different_pixels": 114675,
+      "foreground_iou": 0.08261485375336268
+    },
+    {
+      "page": 93,
+      "status": "different",
+      "different_pixels": 96527,
+      "foreground_iou": 0.07113170809469045
+    },
+    {
+      "page": 94,
+      "status": "different",
+      "different_pixels": 132808,
+      "foreground_iou": 0.09642558891378583
+    },
+    {
+      "page": 95,
+      "status": "different",
+      "different_pixels": 86907,
+      "foreground_iou": 0.054519386926512384
+    },
+    {
+      "page": 96,
+      "status": "different",
+      "different_pixels": 94553,
+      "foreground_iou": 0.031495876946341234
+    },
+    {
+      "page": 97,
+      "status": "different",
+      "different_pixels": 156281,
+      "foreground_iou": 0.12060050735385852
+    },
+    {
+      "page": 98,
+      "status": "different",
+      "different_pixels": 124400,
+      "foreground_iou": 0.12002031524266914
+    },
+    {
+      "page": 99,
+      "status": "different",
+      "different_pixels": 121262,
+      "foreground_iou": 0.12446929214552375
+    },
+    {
+      "page": 100,
+      "status": "different",
+      "different_pixels": 125791,
+      "foreground_iou": 0.10002027557146258
+    },
+    {
+      "page": 101,
+      "status": "different",
+      "different_pixels": 129083,
+      "foreground_iou": 0.10059623386093595
+    },
+    {
+      "page": 102,
+      "status": "different",
+      "different_pixels": 120978,
+      "foreground_iou": 0.08053189091728645
+    },
+    {
+      "page": 103,
+      "status": "different",
+      "different_pixels": 131245,
+      "foreground_iou": 0.0866122082286589
+    },
+    {
+      "page": 104,
+      "status": "different",
+      "different_pixels": 95425,
+      "foreground_iou": 0.05950289017341041
+    },
+    {
+      "page": 105,
+      "status": "different",
+      "different_pixels": 109127,
+      "foreground_iou": 0.062474389597929184
+    },
+    {
+      "page": 106,
+      "status": "different",
+      "different_pixels": 64873,
+      "foreground_iou": 0.029098786828422877
+    },
+    {
+      "page": 107,
+      "status": "different",
+      "different_pixels": 164584,
+      "foreground_iou": 0.08157984830928053
+    },
+    {
+      "page": 108,
+      "status": "different",
+      "different_pixels": 157009,
+      "foreground_iou": 0.08862663906142167
+    },
+    {
+      "page": 109,
+      "status": "different",
+      "different_pixels": 85860,
+      "foreground_iou": 0.04236605682361527
+    },
+    {
+      "page": 110,
+      "status": "different",
+      "different_pixels": 175901,
+      "foreground_iou": 0.09458047268971384
+    },
+    {
+      "page": 111,
+      "status": "different",
+      "different_pixels": 123280,
+      "foreground_iou": 0.0996044495111756
+    },
+    {
+      "page": 112,
+      "status": "missing"
+    },
+    {
+      "page": 113,
+      "status": "missing"
+    },
+    {
+      "page": 114,
+      "status": "missing"
+    },
+    {
+      "page": 115,
+      "status": "missing"
+    },
+    {
+      "page": 116,
+      "status": "missing"
+    },
+    {
+      "page": 117,
+      "status": "missing"
+    },
+    {
+      "page": 118,
+      "status": "missing"
+    }
+  ]
+}

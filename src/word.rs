@@ -1,0 +1,574 @@
+//! Word editing commands. Paragraph, table and run indices start at zero.
+use crate::{Result, invalid, namespaces, package};
+use rdocx::{Alignment, Document, Length, Run};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub(crate) fn open(bytes: &[u8], strict: bool) -> Result<Document> {
+    use std::{collections::HashMap, io::Cursor};
+    if !strict {
+        return Ok(Document::from_bytes(bytes)?);
+    }
+    // The projected package is only for reading. Never serialize this model
+    // over a Strict document. Supported edits go into the original package.
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut updates = HashMap::new();
+    for index in 0..zip.len() {
+        let name = zip.by_index_raw(index)?.name()?.into_owned();
+        let rels = name.ends_with(".rels");
+        if !(rels || name.starts_with("word/") && name.ends_with(".xml")) {
+            continue;
+        }
+        let xml = package::xml(&mut zip, &name, 128 << 20)?;
+        if let Some(new) = namespaces::map(&xml, rels, false, namespaces::WORD)? {
+            updates.insert(name, new);
+        }
+    }
+    if !updates.contains_key("word/document.xml") {
+        return Err(invalid("unsupported Strict Word main part"));
+    }
+    Ok(Document::from_bytes(&package::patch(bytes, updates)?)?)
+}
+
+#[derive(Default, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Font {
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    pub family: Option<String>,
+    pub points: Option<f64>,
+    pub color: Option<String>,
+}
+impl Font {
+    fn apply(&self, run: &mut Run<'_>) -> Result<()> {
+        if let Some(b) = self.bold {
+            run.set_bold(b);
+        }
+        if let Some(b) = self.italic {
+            run.set_italic(b);
+        }
+        if let Some(b) = self.underline {
+            run.set_underline(b);
+        }
+        if let Some(b) = self.strike {
+            run.set_strike(b);
+        }
+        if let Some(ref s) = self.family {
+            run.set_font(s);
+        }
+        if let Some(n) = self.points {
+            if !(1.0..=1638.0).contains(&n) {
+                return Err(invalid("invalid font size"));
+            }
+            run.set_size(n);
+        }
+        if let Some(ref s) = self.color {
+            if s.len() != 6 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(invalid("expected RRGGBB"));
+            }
+            run.set_color(s);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+impl Align {
+    fn native(&self) -> Alignment {
+        match self {
+            Self::Left => Alignment::Left,
+            Self::Center => Alignment::Center,
+            Self::Right => Alignment::Right,
+            Self::Justify => Alignment::Justify,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Edit {
+    Paragraph {
+        text: String,
+        style: Option<String>,
+        align: Option<Align>,
+        #[serde(default)]
+        font: Font,
+        #[serde(default)]
+        new_page: bool,
+    },
+    Insert {
+        before: usize,
+        text: String,
+    },
+    Delete {
+        paragraph: usize,
+    },
+    ParagraphStyle {
+        paragraph: usize,
+        style: Option<String>,
+        align: Option<Align>,
+        line_spacing: Option<f64>,
+    },
+    AppendRun {
+        paragraph: usize,
+        text: String,
+        #[serde(default)]
+        font: Font,
+    },
+    /// Half-open range of Unicode scalar offsets in a direct, text-only run.
+    Splice {
+        paragraph: usize,
+        run: usize,
+        start: usize,
+        end: usize,
+        text: String,
+    },
+    /// Replacement with an optional match-count guard, scoped to one paragraph.
+    ReplaceIn {
+        paragraph: usize,
+        find: String,
+        with: String,
+        expected: Option<usize>,
+    },
+    FormatRun {
+        paragraph: usize,
+        run: usize,
+        font: Font,
+    },
+    SplitRun {
+        paragraph: usize,
+        run: usize,
+        offset: usize,
+    },
+    Replace {
+        find: String,
+        with: String,
+    },
+    ListItem {
+        text: String,
+        #[serde(default)]
+        numbered: bool,
+        #[serde(default)]
+        level: u32,
+    },
+    Table {
+        rows: Vec<Vec<String>>,
+        style: Option<String>,
+    },
+    SetCell {
+        table: usize,
+        row: usize,
+        column: usize,
+        text: String,
+    },
+    Merge {
+        table: usize,
+        from: (usize, usize),
+        to: (usize, usize),
+    },
+    Header {
+        text: String,
+    },
+    Footer {
+        text: String,
+    },
+    Comment {
+        anchor: String,
+        author: String,
+        text: String,
+        #[serde(default)]
+        occurrence: usize,
+    },
+    Resolve {
+        id: i32,
+        resolved: bool,
+    },
+    Revisions {
+        accept: bool,
+    },
+    Page {
+        width_mm: f64,
+        height_mm: f64,
+        margin_mm: f64,
+    },
+}
+
+fn paragraph(doc: &mut Document, index: usize) -> Result<rdocx::Paragraph<'_>> {
+    doc.paragraph_mut(index)
+        .ok_or_else(|| invalid("unknown paragraph"))
+}
+fn direct(doc: &Document, index: usize) -> Result<usize> {
+    doc.content_index_of_paragraph(index)
+        .ok_or_else(|| invalid("expected direct body paragraph"))
+}
+
+fn decorate(
+    p: &mut rdocx::Paragraph<'_>,
+    style: &Option<String>,
+    align: &Option<Align>,
+    font: &Font,
+    new_page: bool,
+) -> Result<()> {
+    if let Some(style) = style {
+        p.set_style(style);
+    }
+    if let Some(a) = align {
+        p.set_alignment(a.native());
+    }
+    if new_page {
+        p.set_page_break_before(true);
+    }
+    if let Some(mut run) = p.run_mut(0) {
+        font.apply(&mut run)?;
+    }
+    Ok(())
+}
+
+pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
+    let mut results = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let mut result = Value::Null;
+        match edit {
+            Edit::Paragraph {
+                text,
+                style,
+                align,
+                font,
+                new_page,
+            } => {
+                let mut p = doc.try_add_paragraph(text)?;
+                decorate(&mut p, style, align, font, *new_page)?;
+            }
+            Edit::Insert { before, text } => {
+                doc.try_insert_paragraph(direct(doc, *before)?, text)?;
+            }
+            Edit::Delete { paragraph } => {
+                let slot = direct(doc, *paragraph)?;
+                if !doc.remove_content(slot) {
+                    return Err(invalid("cannot remove paragraph"));
+                }
+            }
+            Edit::ParagraphStyle {
+                paragraph: index,
+                style,
+                align,
+                line_spacing,
+            } => {
+                let mut p = paragraph(doc, *index)?;
+                if let Some(s) = style {
+                    p.set_style(s);
+                }
+                if let Some(a) = align {
+                    p.set_alignment(a.native());
+                }
+                if let Some(n) = line_spacing {
+                    if !(0.1..=100.0).contains(n) {
+                        return Err(invalid("invalid line spacing"));
+                    }
+                    p.set_line_spacing_multiple(*n);
+                }
+            }
+            Edit::AppendRun {
+                paragraph: index,
+                text,
+                font,
+            } => font.apply(&mut paragraph(doc, *index)?.add_run(text))?,
+            Edit::Splice {
+                paragraph: index,
+                run,
+                start,
+                end,
+                text,
+            } => {
+                if start > end || text.contains(['\n', '\r', '\t']) {
+                    return Err(invalid("expected ordered offsets and inline text"));
+                }
+                let mut p = paragraph(doc, *index)?;
+                let original = p.run(*run).ok_or_else(|| invalid("unknown run"))?;
+                if !original
+                    .items()
+                    .all(|item| matches!(item, rdocx::RunItemRef::Text(_)))
+                {
+                    return Err(invalid("selection includes a non-text item"));
+                }
+                let mut current = original.text();
+                let boundary = |index: usize| {
+                    current
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(current.len()))
+                        .nth(index)
+                        .ok_or_else(|| invalid("offset is outside the run"))
+                };
+                let range = boundary(*start)?..boundary(*end)?;
+                current.replace_range(range, text);
+                p.run_mut(*run)
+                    .ok_or_else(|| invalid("expected direct paragraph run"))?
+                    .set_text(&current);
+                result = json!(start + text.chars().count());
+            }
+            Edit::ReplaceIn {
+                paragraph,
+                find,
+                with,
+                expected,
+            } => {
+                if find.is_empty() {
+                    return Err(invalid("empty search text"));
+                }
+                let location = doc
+                    .paragraph_story_location(*paragraph)?
+                    .ok_or_else(|| invalid("unknown paragraph"))?;
+                let count = doc
+                    .try_replace_text_at(&location, find, with, *expected)?
+                    .map_err(|_| crate::Error::Conflict)?;
+                result = json!(count);
+            }
+            Edit::FormatRun {
+                paragraph: index,
+                run,
+                font,
+            } => {
+                let mut p = paragraph(doc, *index)?;
+                let mut run = p
+                    .run_mut(*run)
+                    .ok_or_else(|| invalid("expected direct paragraph run"))?;
+                font.apply(&mut run)?;
+            }
+            Edit::SplitRun {
+                paragraph: index,
+                run,
+                offset,
+            } => {
+                result = json!(paragraph(doc, *index)?.split_run(*run, *offset)?);
+            }
+            Edit::Replace { find, with } => {
+                if find.is_empty() {
+                    return Err(invalid("empty search text"));
+                }
+                result = json!(doc.try_replace_text(find, with)?);
+            }
+            Edit::ListItem {
+                text,
+                numbered,
+                level,
+            } => {
+                if *numbered {
+                    doc.try_add_numbered_list_item(text, *level)?;
+                } else {
+                    doc.try_add_bullet_list_item(text, *level)?;
+                }
+            }
+            Edit::Table { rows, style } => {
+                let n = rows.first().map_or(0, Vec::len);
+                if n == 0
+                    || n > 63
+                    || rows.len().saturating_mul(n) > 100_000
+                    || rows.iter().any(|r| r.len() != n)
+                {
+                    return Err(invalid("invalid Word table dimensions"));
+                }
+                let mut table = doc.try_add_table(rows.len(), n)?;
+                if let Some(style) = style {
+                    table.set_style(style);
+                }
+                for (i, row) in rows.iter().enumerate() {
+                    for (j, text) in row.iter().enumerate() {
+                        table
+                            .cell(i, j)
+                            .ok_or_else(|| invalid("missing table cell"))?
+                            .try_set_text(text)?;
+                    }
+                }
+            }
+            Edit::SetCell {
+                table,
+                row,
+                column,
+                text,
+            } => doc.try_set_cell_text(*table, *row, *column, text)?,
+            Edit::Merge { table, from, to } => {
+                doc.table_mut(*table)
+                    .ok_or_else(|| invalid("unknown table"))?
+                    .merge_cells(*from, *to)?;
+            }
+            Edit::Header { text } => doc.try_set_header(text)?,
+            Edit::Footer { text } => doc.try_set_footer(text)?,
+            Edit::Comment {
+                anchor,
+                author,
+                text,
+                occurrence,
+            } => {
+                result = json!(doc.add_comment_on_text(
+                    anchor,
+                    *occurrence,
+                    author,
+                    None,
+                    text,
+                    None
+                )?);
+            }
+            Edit::Resolve { id, resolved } => {
+                result = json!(doc.resolve_comment(*id, *resolved)?);
+            }
+            Edit::Revisions { accept } => {
+                result = json!(if *accept {
+                    doc.accept_all()?
+                } else {
+                    doc.reject_all()?
+                });
+            }
+            Edit::Page {
+                width_mm,
+                height_mm,
+                margin_mm,
+            } => {
+                if ![width_mm, height_mm]
+                    .iter()
+                    .all(|&&n| (10.0..=558.8).contains(&n))
+                    || !(0.0..width_mm.min(*height_mm) / 2.).contains(margin_mm)
+                {
+                    return Err(invalid("invalid paper size or margins"));
+                }
+                let mm = |v: f64| Length::inches(v / 25.4);
+                doc.set_page_size(mm(*width_mm), mm(*height_mm));
+                let m = mm(*margin_mm);
+                doc.set_margins(m, m, m, m);
+            }
+        }
+        results.push(result);
+    }
+    Ok(results)
+}
+
+pub fn paragraphs(doc: &Document, start: usize, count: usize) -> Result<Value> {
+    if count > 10_000 {
+        return Err(invalid("paragraph window too large"));
+    }
+    let mut items = Vec::new();
+    for (i, p) in doc
+        .paragraphs()
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(count)
+    {
+        let runs:Vec<_>=p.runs().map(|r|json!({
+            "text":r.text(),"bold":r.is_bold(),"italic":r.is_italic(),"underline":r.is_underline(),
+            "strike":r.is_strike(),"family":r.font_name(),"points":r.size(),"color":r.color()
+        })).collect();
+        items.push(
+            json!({"index":i,"text":p.text(),"style":p.style_id(),"runs":runs,
+            "alignment":p.alignment().map(|a|format!("{a:?}").to_lowercase())}),
+        );
+    }
+    Ok(Value::Array(items))
+}
+
+pub fn table(doc: &Document, index: usize) -> Result<Value> {
+    let t = doc.table(index).ok_or_else(|| invalid("unknown table"))?;
+    if t.row_count().saturating_mul(t.column_count()) > 100_000 {
+        return Err(invalid("table too large"));
+    }
+    let rows: Vec<_> = (0..t.row_count())
+        .map(|r| {
+            (0..t.column_count())
+                .map(|c| t.cell(r, c).map(|cell| cell.text()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    Ok(json!(rows))
+}
+
+/// Appending standalone paragraphs can preserve even older producer namespaces
+/// that the high-level model is unable to serialize. Keep the final sectPr
+/// last, and never remap any prefix of the surrounding document.
+pub(crate) fn append(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Option<Vec<u8>>> {
+    use std::{collections::HashMap, io::Cursor};
+    const PART: &str = "word/document.xml";
+    let ns = if strict {
+        namespaces::WORD.0
+    } else {
+        namespaces::WORD.1
+    };
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+    if zip.index_for_name(PART).is_none() || zip.by_name(PART)?.size() > 16 << 20 {
+        return Ok(None);
+    }
+    let mut xml = crate::package::xml(&mut zip, PART, 16 << 20)?;
+    let dom = roxmltree::Document::parse(&xml)?;
+    let Some(body) = dom
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name((ns, "body")))
+    else {
+        return Ok(None);
+    };
+    let Some(at) = body
+        .children()
+        .find(|n| n.has_tag_name((ns, "sectPr")))
+        .map(|section| section.range().start)
+        .or_else(|| {
+            xml[body.range()]
+                .rfind("</")
+                .map(|offset| body.range().start + offset)
+        })
+    else {
+        return Ok(None);
+    };
+    if body.lookup_namespace_uri(Some("w")) != Some(ns) {
+        return Ok(None);
+    }
+    let mut writer = quick_xml::Writer::new(Vec::new());
+    for edit in edits {
+        let Edit::Paragraph {
+            text,
+            style,
+            align,
+            font,
+            new_page,
+        } = edit
+        else {
+            return Ok(None);
+        };
+        if strict
+            && (style.is_some()
+                || align.is_some()
+                || *new_page
+                || *font != Font::default()
+                || text.contains(['\n', '\t', '\r']))
+        {
+            return Err(invalid(
+                "Strict Word editing supports appending plain paragraphs only",
+            ));
+        }
+        let mut item = Document::detached_text_paragraph(text);
+        decorate(
+            &mut rdocx::Paragraph::detached(&mut item),
+            style,
+            align,
+            font,
+            *new_page,
+        )?;
+        item.to_xml(&mut writer)
+            .map_err(|e| invalid(e.to_string()))?;
+    }
+    let added =
+        String::from_utf8(writer.into_inner()).map_err(|_| invalid("invalid paragraph text"))?;
+    xml.insert_str(at, &added);
+    roxmltree::Document::parse(&xml)?;
+    Ok(Some(crate::package::patch(
+        bytes,
+        HashMap::from([(PART.into(), xml)]),
+    )?))
+}
