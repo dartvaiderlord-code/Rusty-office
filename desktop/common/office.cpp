@@ -335,7 +335,7 @@ bool OfficeWindow::attempt(const Action &fn) {
     return false;
 }
 bool OfficeWindow::mayDiscard() {
-    if (worker.busy())
+    if (worker.busy() || !commitPending())
         return false;
     if (!modified)
         return true;
@@ -396,6 +396,8 @@ QString OfficeWindow::destination(const QString &suffix, QString suggested) {
     return name;
 }
 bool OfficeWindow::save(bool as) {
+    if (worker.busy() || !commitPending())
+        return false;
     bool done = false;
     attempt([&] {
         auto name = path;
