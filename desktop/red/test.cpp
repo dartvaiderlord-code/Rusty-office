@@ -12,6 +12,32 @@ public:
     static void run(const QString &examples, QString root) {
         Options options = Options::load();
         REQUIRE(!options.useCache);
+        const QStringList standardTypes{"pdf", "docx", "doc", "docm", "dotx", "dotm", "xlsx", "xls"};
+        REQUIRE(options.enabled == standardTypes);
+        for (const auto &type : formats()) {
+            if (type.enabled)
+                REQUIRE(!options.fast(type));
+            if (type.quickOnly())
+                REQUIRE(!type.enabled && options.fast(type));
+        }
+        // Only migrate complete, untouched presets once, including on an upgrade from 0.4.
+        {
+            QSettings old;
+            const auto prior = standardTypes + QStringList{"xlsm", "xltx", "xltm"};
+            const auto priorQuick = QStringList{"doc", "xlsx", "xls"} + defaults(true);
+            old.setValue("formats/enabled", prior);
+            old.setValue("formats/quick", priorQuick);
+            auto migrated = Options::load();
+            REQUIRE(migrated.enabled == standardTypes && migrated.quick == defaults(true));
+            migrated.enabled = prior;
+            migrated.quick = priorQuick;
+            migrated.save();
+            REQUIRE(Options::load().enabled == prior && Options::load().quick == priorQuick);
+            old.remove("formats/version");
+            old.setValue("formats/enabled", prior + QStringList{"csv"});
+            REQUIRE(Options::load().enabled.contains("csv") && Options::load().quick == priorQuick);
+            old.remove("formats");
+        }
         auto word = examples + "/example-equations.docx", sheet = examples + "/example-orders.xlsx";
         auto input = root + "/Документ с пробелами.docx";
         auto book = root + "/Таблица.xlsx";
@@ -230,7 +256,10 @@ public:
         REQUIRE(win.reader->currentPage() == 0);
         win.open(book);
         wait();
-        REQUIRE(win.result.preview && !win.result.office);
+        REQUIRE(win.result.office && !win.result.preview && win.ocrButton->isEnabled());
+        QTest::keyClick(reader, Qt::Key_F6);
+        wait();
+        REQUIRE(win.result.preview && !win.result.office && !win.ocrButton->isEnabled());
         auto grid = win.quickView->grid;
         auto model = grid->model();
         REQUIRE(model->index(1, 0).data().toString() == "Январь");
@@ -288,7 +317,18 @@ public:
             auto toggle = dlg->findChild<QCheckBox *>("allow-csv");
             REQUIRE(toggle && !toggle->isChecked());
             REQUIRE(dlg->findChild<QCheckBox *>("allow-pdf")->isChecked());
-            REQUIRE(dlg->findChild<QCheckBox *>("fast-xlsx")->isChecked());
+            dlg->findChild<QCheckBox *>("fast-xlsx")->click();
+            dlg->findChild<QCheckBox *>("allow-xlsm")->click();
+            dlg->findChild<QCheckBox *>("allow-doc")->click();
+            dlg->findChild<QPushButton *>("resetFormats")->click();
+            for (const auto &type : formats()) {
+                auto allow = dlg->findChild<QCheckBox *>("allow-" + type.ext);
+                REQUIRE(allow && allow->isChecked() == standardTypes.contains(type.ext));
+                if (auto fast = dlg->findChild<QCheckBox *>("fast-" + type.ext))
+                    REQUIRE(fast->isChecked() == type.quick);
+            }
+            dlg->resize(685, 670);
+            QTest::qWait(50);
             REQUIRE(dlg->grab().save("red-formats.png"));
             toggle->click();
             dlg->findChild<QCheckBox *>("allow-djvu")->click();
@@ -354,7 +394,16 @@ public:
         };
         const auto scanLeft = at(0.03, 0.21), right = at(0.8, 0.30);
         REQUIRE(reader->ocrPageAt(scanLeft) == -1);
+        REQUIRE(win.ocrButton->isEnabled() && !win.ocrButton->isChecked());
+        auto bar = win.tools->layout();
+        auto previous = bar->itemAt(bar->indexOf(win.ocrButton) - 1)->widget();
+        REQUIRE(previous && previous->toolTip().contains("Поиск"));
+        QTest::mouseClick(win.ocrButton, Qt::LeftButton);
+        REQUIRE(reader->ocr.enabled && win.ocrButton->isChecked() && ViewPrefs::load().ocr);
+        QTest::mouseClick(win.ocrButton, Qt::LeftButton);
+        REQUIRE(!reader->ocr.enabled && !ViewPrefs::load().ocr);
         settingsForOcr(true);
+        REQUIRE(win.ocrButton->isChecked());
         clipboard->setText("sentinel");
         drag(scanLeft, right);
         awaitOcr("Проверка 2026");
@@ -419,6 +468,7 @@ public:
         wait();
         REQUIRE(!reader->hasOcrArea() && clipboard->text() == "Document reader");
         settingsForOcr(false);
+        REQUIRE(!win.ocrButton->isChecked());
         REQUIRE(original.open(QIODevice::ReadOnly));
         REQUIRE(original.readAll() == bytes);
         original.close();
@@ -477,24 +527,58 @@ public:
             REQUIRE(QFile::exists(old));
             REQUIRE(!convert(old, Options{}).error.isEmpty());
             if (!excel) {
-                QTimer::singleShot(60, [&] {
+                auto answer = [&](bool accept) {
+                    QTimer::singleShot(60, [accept] {
+                        auto dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                        REQUIRE(dialog && dialog->text().contains("установленный на этом компьютере"));
+                        REQUIRE(dialog->text().contains("локально"));
+                        auto skip = dialog->checkBox();
+                        REQUIRE(skip && !skip->isChecked() && skip->text() == "Больше не спрашивать");
+                        REQUIRE(dialog->grab().save("red-warning.png"));
+                        skip->click();
+                        dialog->button(accept ? QMessageBox::Open : QMessageBox::Cancel)->click();
+                    });
+                };
+                const auto before = win.input;
+                answer(false);
+                win.open(old);
+                REQUIRE(win.input == before && !Options::load().skipOfficeWarning);
+                answer(true);
+                win.open(old);
+                wait();
+                REQUIRE(win.result.pdf.startsWith("%PDF-"));
+                REQUIRE(Options::load().skipOfficeWarning && !Options::load().skipWarnings);
+                win.open(old);
+                wait();
+                REQUIRE(win.result.cached);
+                // The LibreOffice checkbox must not suppress a quick legacy-import prompt.
+                QTimer::singleShot(60, [] {
                     auto dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                    REQUIRE(dialog && dialog->text().contains("установленный на этом компьютере"));
-                    REQUIRE(dialog->text().contains("локально"));
-                    REQUIRE(dialog->grab().save("red-warning.png"));
+                    REQUIRE(dialog && !dialog->checkBox() && !dialog->text().contains("LibreOffice"));
                     dialog->button(QMessageBox::Cancel)->click();
                 });
-                const auto before = win.input;
-                win.open(old, false, false, Window::Action::Print);
-                REQUIRE(win.input == before);
+                win.open(old, false, false, Window::Action::Quick);
+                REQUIRE(!win.result.preview);
+                QTimer::singleShot(60, [] {
+                    auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                    REQUIRE(dlg);
+                    dlg->findChild<QTabWidget *>()->setCurrentIndex(3);
+                    auto skip = dlg->findChild<QCheckBox *>("skipOfficeWarning");
+                    REQUIRE(skip && skip->isChecked() && skip->isEnabled());
+                    skip->click();
+                    dlg->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+                });
+                win.settings();
+                REQUIRE(!win.options.skipOfficeWarning && !Options::load().skipOfficeWarning);
                 win.options.skipWarnings = true;
-                win.open(old);
+                win.open(old, false, false, Window::Action::Quick);
                 wait();
                 REQUIRE(win.result.preview && win.result.preview->text.contains("Квадратное"));
                 win.options.skipWarnings = false;
             }
             Options trusted;
             trusted.legacyTrusted = true;
+            trusted.quick << (excel ? "xls" : "doc");
             auto direct = convert(old, trusted);
             if (!direct.error.isEmpty())
                 qFatal("%s", qPrintable(direct.error));
@@ -514,6 +598,7 @@ public:
         for (const auto &type : formats())
             if (!allTypes.enabled.contains(type.ext))
                 allTypes.enabled << type.ext;
+        allTypes.quick << "xlsx" << "xls";
         auto fixture = QDir(examples).absoluteFilePath("../../desktop/red/fixtures/");
         auto generate = [&](QString src, QString ext) {
             auto tool = QStandardPaths::findExecutable("libreoffice");
@@ -550,7 +635,7 @@ public:
             REQUIRE(got.preview && got.preview->sheets.size() == 2);
             REQUIRE(got.preview->sheets[1].at(0, 0) == "Апрель" && got.preview->sheets[1].at(0, 1) == "30");
             if (ext == "xlsx") {
-                win.open(dest);
+                win.open(dest, false, false, Window::Action::Quick);
                 wait();
                 win.quickView->find("Апрель");
                 REQUIRE(win.quickView->tabs->currentIndex() == 1 &&

@@ -17,8 +17,24 @@ Options Options::load() {
     o.compatibleWord = settings.value("compatibleWord", false).toBool();
     o.legacyTrusted = settings.value("legacyTrusted", false).toBool();
     o.skipWarnings = settings.value("skipOpenWarnings", false).toBool();
+    o.skipOfficeWarning = settings.value("skipOfficeWarning", false).toBool();
     o.enabled = settings.value("formats/enabled", defaults()).toStringList();
     o.quick = settings.value("formats/quick", defaults(true)).toStringList();
+    // 0.3 and 0.4 saved both lists even when the user only changed unrelated preferences.
+    // Replace only the exact old preset. A later explicit choice of that preset must stick.
+    if (!settings.contains("formats/version") && settings.contains("formats/enabled")) {
+        const QStringList previousTypes{"pdf",  "docx", "doc",  "docm", "dotx", "dotm",
+                                        "xlsx", "xls",  "xlsm", "xltx", "xltm"};
+        const QStringList previousQuick{"doc", "xlsx", "xls", "xlsm", "xltx", "xltm", "rtf",
+                                        "odt", "ods",  "ppt", "pptx", "txt",  "csv"};
+        if (o.enabled == previousTypes && o.quick == previousQuick) {
+            o.enabled = defaults();
+            o.quick = defaults(true);
+            settings.remove("formats/enabled");
+            settings.remove("formats/quick");
+        }
+        settings.setValue("formats/version", 2);
+    }
     if (o.enabled.isEmpty())
         o.enabled = defaults();
     return o;
@@ -31,6 +47,8 @@ void Options::save() const {
     settings.setValue("compatibleWord", compatibleWord);
     settings.setValue("legacyTrusted", legacyTrusted);
     settings.setValue("skipOpenWarnings", skipWarnings);
+    settings.setValue("skipOfficeWarning", skipOfficeWarning);
+    settings.setValue("formats/version", 2);
     settings.setValue("formats/enabled", enabled);
     settings.setValue("formats/quick", quick);
 }

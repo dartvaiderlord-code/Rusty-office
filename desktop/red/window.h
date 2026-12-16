@@ -58,13 +58,15 @@ private:
     Layout layoutMode = Layout::Standard;
     Layout previousMode = Layout::Standard;
     QShortcut *readingShortcut;
-    QToolButton *readingButton, *pull;
+    QToolButton *readingButton, *ocrButton, *pull;
     QWidget *panels, *edge;
     QLabel *toast;
     QTimer autoHide, toastTimer;
     bool pinned = false;
     void initDisplay();
     void updateKey();
+    void updateOcr();
+    bool confirmOpen(bool fast);
     void applyLayout(Layout mode);
     void toggleReading();
     void floatPanels(bool show, bool pin = false);

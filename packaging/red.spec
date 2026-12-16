@@ -1,6 +1,6 @@
 # Built natively on ALT p10 from the files staged by red-rpm.sh.
 Name: rusty-office-red
-Version: 0.4.0
+Version: 0.5.0
 Release: alt1
 Summary: Red viewer for office documents, PDF and DjVu
 License: NOASSERTION

@@ -83,7 +83,7 @@ void setup(QApplication &app) {
     app.setApplicationDisplayName("Red");
     app.setOrganizationName("Rusty Office");
     app.setDesktopFileName("rusty-office-red");
-    app.setApplicationVersion("0.4.0");
+    app.setApplicationVersion("0.5.0");
     app.setWindowIcon(QIcon(":/red/red.svg"));
     app.setStyle("Fusion");
     app.setPalette(app.style()->standardPalette());
@@ -156,7 +156,7 @@ Window::Window() {
     buildSearch(box);
     buildBody(box);
     initDisplay();
-    reader->setOcrEnabled(view.ocr);
+    updateOcr();
     connect(reader, &Reader::pageChanged, this, [this](int n) {
         QSignalBlocker guard(number);
         number->setValue(n + 1);
@@ -295,9 +295,29 @@ void Window::buildTools(QVBoxLayout *box) {
     whole = button(line, "scan", "Страница целиком", [this] { reader->setMode(Reader::Whole); }, true);
     line->addStretch();
     button(line, "search", "Поиск по тексту (Ctrl+F)", [this] { searchPanel(!searchBox->isVisible()); });
+    ocrButton = button(
+        line, "scan-text", "Распознавание текста (OCR)",
+        [this] {
+            view.ocr = ocrButton->isChecked();
+            QSettings().setValue("view/ocr", view.ocr);
+            updateOcr();
+            message(view.ocr ? "OCR включён. Обведите текст на изображении." : "OCR выключен");
+            focusView();
+        },
+        true);
+    ocrButton->setObjectName("ocrButton");
     readingButton = button(line, "book-open", "Режим чтения", [this] { toggleReading(); });
     fullscreen = button(line, "expand", "Полный экран (F11)", [this] { fullscreenMode(!isFullScreen()); });
     tools->hide();
+}
+void Window::updateOcr() {
+    reader->setOcrEnabled(view.ocr);
+    const bool paged = !result.preview;
+    ocrButton->setChecked(view.ocr && paged);
+    ocrButton->setEnabled(paged);
+    ocrButton->setToolTip(!paged     ? "OCR доступен только в постраничном просмотре"
+                          : view.ocr ? "Выключить распознавание текста (OCR)"
+                                     : "Включить распознавание текста (OCR)");
 }
 void Window::buildSearch(QVBoxLayout *box) {
     auto fields = bar(box, "searchBox");
@@ -524,7 +544,8 @@ void Window::settings() {
         return;
     QDialog dlg(this);
     dlg.setWindowTitle("Настройки Red");
-    dlg.resize(685, 568);
+    // Keep PDF, Word and Excel together when there is room for all eleven rows.
+    dlg.resize(685, qBound(568, screen()->availableGeometry().height() - 60, 670));
     auto main = new QVBoxLayout(&dlg);
     main->setContentsMargins(20, 18, 20, 16);
     main->setSpacing(15);
@@ -647,6 +668,7 @@ void Window::settings() {
     auto formatButtons = new QHBoxLayout;
     auto all = new QPushButton("Разрешить все");
     auto standard = new QPushButton("По умолчанию");
+    standard->setObjectName("resetFormats");
     formatButtons->addWidget(all);
     formatButtons->addWidget(standard);
     formatButtons->addStretch();
@@ -718,6 +740,12 @@ void Window::settings() {
     skip->setObjectName("skipOpenWarnings");
     skip->setChecked(options.skipWarnings);
     box->addWidget(skip);
+    auto skipOffice = new QCheckBox("Не спрашивать перед обработкой в LibreOffice");
+    skipOffice->setObjectName("skipOfficeWarning");
+    skipOffice->setChecked(options.skipOfficeWarning);
+    skipOffice->setEnabled(!skip->isChecked());
+    connect(skip, &QCheckBox::toggled, skipOffice, &QCheckBox::setDisabled);
+    box->addWidget(skipOffice);
     // Keep older DOC/XLS consent scoped to those two formats until the user changes it.
     auto trust = new QCheckBox("Не спрашивать только для DOC и XLS");
     trust->setChecked(options.legacyTrusted);
@@ -773,7 +801,8 @@ void Window::settings() {
                !memory->isChecked(),
                word->isChecked(),
                trust->isChecked(),
-               skip->isChecked()};
+               skip->isChecked(),
+               skipOffice->isChecked()};
     options.enabled.clear();
     options.quick.clear();
     for (int i = 0; i < allowed.size(); ++i) {
@@ -791,7 +820,7 @@ void Window::settings() {
     const auto oldView = view;
     view = {zoomType->currentIndex() ? 1 - zoomType->currentIndex() : percent->value(),
             Layout(modes->checkedId()), key->keySequence(), ocr->isChecked()};
-    reader->setOcrEnabled(view.ocr);
+    updateOcr();
     view.save();
     updateKey();
     if (central->currentWidget() == book) {
@@ -830,6 +859,31 @@ void Window::showError(QString message) {
     subtitle->setText("Ошибка открытия");
 }
 
+bool Window::confirmOpen(bool fast) {
+    if (!isVisible())
+        show();
+    QMessageBox prompt(QMessageBox::Question, "Открыть документ?",
+                       fast ? "Red прочитает документ старого формата на этом компьютере. "
+                              "Открывайте только файлы из доверенных источников."
+                            : "Для печатного вида Red использует LibreOffice, установленный на этом "
+                              "компьютере. Обработка выполняется локально.\n\n"
+                              "Открывайте только файлы из доверенных источников.",
+                       QMessageBox::Open | QMessageBox::Cancel, this);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    if (!fast) {
+        auto skip = new QCheckBox("Больше не спрашивать");
+        skip->setToolTip("Вернуть запрос можно в настройках на вкладке «Совместимость»");
+        prompt.setCheckBox(skip);
+    }
+    if (prompt.exec() != QMessageBox::Open)
+        return false;
+    if (prompt.checkBox() && prompt.checkBox()->isChecked()) {
+        options.skipOfficeWarning = true;
+        QSettings().setValue("skipOfficeWarning", true);
+    }
+    return true;
+}
+
 void Window::open(QString name, bool startup, bool refresh, Action action) {
     auto requested = options;
     const auto type = formatOf(name);
@@ -846,16 +900,7 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
             type->route == Route::Slides || type->ext == "rtf" || type->ext == "odt" || type->ext == "ods";
         if (!requested.skipWarnings && requested.enabled.contains(type->ext) &&
             ((legacy(name) && !requested.legacyTrusted) || type->ext == "ppt" || (officeImport && !fast))) {
-            if (!isVisible())
-                show();
-            if (QMessageBox::question(
-                    this, "Открыть документ?",
-                    fast ? "Red прочитает документ старого формата на этом компьютере. "
-                           "Открывайте только файлы из доверенных источников."
-                         : "Для печатного вида Red использует LibreOffice, установленный на этом "
-                           "компьютере. Обработка выполняется локально.\n\n"
-                           "Открывайте только файлы из доверенных источников.",
-                    QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Open)
+            if ((fast || !requested.skipOfficeWarning) && !confirmOpen(fast))
                 return;
             requested.legacyTrusted = true;
         }
@@ -994,6 +1039,7 @@ void Window::showPdf(PdfPtr data) {
     pageTools->setVisible(!fast);
     width->setVisible(!fast);
     whole->setVisible(!fast);
+    updateOcr();
     reader->setVisible(!fast);
     quickView->setVisible(fast);
     central->setCurrentWidget(book);
