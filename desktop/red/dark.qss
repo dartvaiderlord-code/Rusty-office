@@ -1,0 +1,41 @@
+QWidget {color:#e4e9f1;}
+QMainWindow, QDialog, #landing {background:#191d24;}
+#header, #tools, #searchBox, #footer {background:#242932; border-color:#373f4c;}
+#name, QTabBar::tab:selected {color:#ff879b;}
+#sub, #hint, QTabBar::tab, #footer QLabel {color:#abb7c7;}
+#rule {background:#414a58;}
+#navigation {background:#20252d; border-color:#38404c;}
+QToolButton:hover, QTabBar::tab:hover, QMenu::item:selected {background:#38414d; color:#ffffff;}
+QToolButton:checked, QToolButton:pressed, QPushButton[layoutChoice="true"]:checked,
+QTabBar#sheets::tab:selected {background:#582e3c; color:#ffb6c1; border-color:#a14d62;}
+QTabBar::tab:selected {border-bottom-color:#f06b80;}
+QPushButton, QLineEdit, QComboBox, QSpinBox, QKeySequenceEdit {background:#2c333f; border-color:#465161;}
+QPushButton:hover, QLineEdit:focus, QComboBox:focus, QSpinBox:focus {border-color:#e96e84; background:#353c48;}
+QPushButton#primary {background:#c42940; color:white;}
+QPushButton#primary:hover {background:#dc3854;}
+QPushButton:disabled, QToolButton:disabled, QSpinBox:disabled, QComboBox:disabled, QPushButton#primary:disabled {background:#282e38; color:#8591a2;}
+QComboBox::down-arrow, QSpinBox#initialZoom::down-arrow, QSpinBox#copies::down-arrow {image:url(:/red/icons/down-light.svg);}
+QSpinBox#initialZoom::up-arrow, QSpinBox#copies::up-arrow {image:url(:/red/icons/up-light.svg);}
+QSpinBox#initialZoom::up-button, QSpinBox#copies::up-button, QSpinBox#initialZoom::down-button, QSpinBox#copies::down-button {background:#38404c;}
+QCheckBox::indicator {border-color:#697789; background:#20252d;}
+QCheckBox::indicator:checked {background:#c42940;border-color:#e04460;}
+QCheckBox::indicator:disabled {background:#343e4a;border-color:#424e60;}
+QMenu, QTabWidget::pane, QTabBar#sheets, QComboBox QAbstractItemView, QPlainTextEdit {background:#242932; border-color:#414955;}
+QMenu::separator {background:#414955;}
+QTableView {background:#242932; alternate-background-color:#292f39; gridline-color:#3a424e; border-color:#414955; selection-background-color:#64394b; selection-color:white;}
+QHeaderView::section {background:#313844; color:#d5deea; border-color:#434d5d;}
+QTableView#grid::item:selected {background:#713748;color:white;}
+QScrollBar:vertical, QScrollBar:horizontal, QProgressBar {background:#212730;}
+QScrollBar::handle {border-color:#212730; background:#596779;}
+QScrollBar::handle:hover {background:#8091a6;}
+#notice {background:#534224; color:#ffdf9a;}
+QToolButton#pull, #ocrPanel {background:#29313d;border-color:#586578;}
+QToolButton#pull:hover {background:#373e4c;}
+#ocrTitle {color:#aecdf4;}
+#ocrPanel QPushButton {color:#ff91a4;}
+#ocrPanel QPlainTextEdit {background:#29313d; border-color:#465161;}
+#printPreview {background:#14181e; border-color:#3e4855;}
+#printCard {background:#242932; border-color:#3e4855;}
+#printError {color:#ffa3b2;}
+QPlainTextEdit {color:#e4e9f1;}
+#printDialog QTableWidget::item:selected {background:#582e3c;color:#ffb6c1;}

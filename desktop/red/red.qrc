@@ -24,4 +24,8 @@
   <file>icons/x.svg</file>
   <file>red.svg</file>
   <file>style.qss</file>
+  <file>dark.qss</file>
+  <file>icons/up-light.svg</file>
+  <file>icons/down-light.svg</file>
+  <file>icons/printer.svg</file>
 </qresource></RCC>

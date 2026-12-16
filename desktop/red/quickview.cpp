@@ -1,3 +1,4 @@
+#include "theme.h"
 #include "quickview.h"
 namespace Red {
 namespace {
@@ -36,8 +37,14 @@ public:
         const auto style = sheet->styles.value(cell.style);
         if (role == Qt::BackgroundRole && style.fill.size() == 6)
             return QColor("#" + style.fill);
-        if (role == Qt::ForegroundRole && style.ink.size() == 6)
-            return QColor("#" + style.ink);
+        if (role == Qt::ForegroundRole) {
+            if (darkMode() && style.fill.size() != 6 && QColor("#" + style.ink).lightness() < 90)
+                return QColor("#e4e9f1");
+            if (style.ink.size() == 6)
+                return QColor("#" + style.ink);
+            if (style.fill.size() == 6)
+                return QColor("#" + style.fill).lightness() > 135 ? QColor("#202735") : QColor("#ffffff");
+        }
         if (role == Qt::FontRole) {
             QFont f("Liberation Sans");
             f.setBold(style.bold);
@@ -152,9 +159,7 @@ void QuickView::setZoom(int value) {
                 grid->setColumnWidth(it.key(), it.value() * zoom / 100);
         grid->viewport()->update();
     } else {
-        plain->setStyleSheet(QString("QPlainTextEdit{background:white;color:#1f2937;selection-background-"
-                                     "color:#afd2ff;selection-color:#102040;font-size:%1px;}")
-                                 .arg(qMax(6, 17 * zoom / 100)));
+        plain->setStyleSheet(QString("QPlainTextEdit {font-size:%1px;}").arg(qMax(6, 17 * zoom / 100)));
     }
     emit zoomChanged(zoom);
 }

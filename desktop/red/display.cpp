@@ -1,3 +1,4 @@
+#include "theme.h"
 #include "window.h"
 
 namespace Red {
@@ -33,8 +34,8 @@ bool ViewPrefs::valid(const QKeySequence &key) {
     if (code == key[0] && (code == Qt::Key_Space || (code >= Qt::Key_Home && code <= Qt::Key_PageDown)))
         return false;
     for (const auto reserved :
-         {"Ctrl+O", "Ctrl+W", "Ctrl+F", "Ctrl+S", "Ctrl+C", "Ctrl+Insert", "Ctrl+A", "Ctrl+G", "Ctrl+,",
-          "Ctrl+0", "Ctrl++", "Ctrl+=", "Ctrl+-", "F5", "F6", "F11", "Alt+F4"})
+         {"Ctrl+P", "Ctrl+Shift+P", "Ctrl+O", "Ctrl+W", "Ctrl+F", "Ctrl+S", "Ctrl+C", "Ctrl+Insert", "Ctrl+A",
+          "Ctrl+G", "Ctrl+,", "Ctrl+0", "Ctrl++", "Ctrl+=", "Ctrl+-", "F5", "F6", "F11", "Alt+F4"})
         if (key == QKeySequence(reserved))
             return false;
     return true;
@@ -161,7 +162,7 @@ void Window::floatPanels(bool show, bool pin) {
     pinned = show && pin;
     panels->setVisible(show);
     edge->setVisible(!show);
-    pull->setIcon(QIcon(show ? ":/red/icons/chevron-up.svg" : ":/red/icons/chevron-down.svg"));
+    pull->setIcon(icon(show ? "chevron-up" : "chevron-down"));
     pull->setToolTip(show ? "Скрыть панель" : "Показать и закрепить панель");
     pull->setAccessibleName(pull->toolTip());
     pull->show();

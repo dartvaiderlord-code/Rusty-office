@@ -1,4 +1,6 @@
 #include "window.h"
+#include "theme.h"
+#include "printing.h"
 #include <QtTest>
 #define REQUIRE(expr)                                                                                        \
     do {                                                                                                     \
@@ -12,6 +14,23 @@ public:
     static void run(const QString &examples, QString root) {
         Options options = Options::load();
         REQUIRE(!options.useCache);
+        REQUIRE(!ViewPrefs::valid(QKeySequence::Print) && !ViewPrefs::valid(QKeySequence("Ctrl+Shift+P")));
+        REQUIRE(printPages("1, 3-5, 3", 5) == QVector<int>({0, 2, 3, 4}));
+        REQUIRE(printPages("3–1", 6).isEmpty() && printPages("0", 5).isEmpty());
+        REQUIRE(printPages("1, 7", 6).isEmpty() && printPages("3-", 6).isEmpty());
+        REQUIRE(printPages("", 4).size() == 4);
+        const auto previousGtk = qgetenv("GTK_THEME");
+        qputenv("GTK_THEME", "Adwaita:dark");
+        applyTheme(Theme::System);
+        REQUIRE(darkMode());
+        qputenv("GTK_THEME", "Adwaita");
+        applyTheme(Theme::System);
+        REQUIRE(!darkMode());
+        if (previousGtk.isNull())
+            qunsetenv("GTK_THEME");
+        else
+            qputenv("GTK_THEME", previousGtk);
+        applyTheme(Theme::System);
         const QStringList standardTypes{"pdf", "docx", "doc", "docm", "dotx", "dotm", "xlsx", "xls"};
         REQUIRE(options.enabled == standardTypes);
         for (const auto &type : formats()) {
@@ -134,6 +153,71 @@ public:
         REQUIRE(win.grab().save("red-word.png"));
         QTest::qWait(1800);
         REQUIRE(!win.toast->isVisible());
+        auto changeTheme = [&](Theme value, bool accept) {
+            QTimer::singleShot(100, [&] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                REQUIRE(dialog);
+                auto chooser = dialog->findChild<QComboBox *>("theme");
+                REQUIRE(chooser && chooser->count() == 3);
+                chooser->setCurrentIndex(int(value));
+                QTest::qWait(150);
+                if (value == Theme::Dark)
+                    REQUIRE(dialog->grab().save("red-theme.png"));
+                dialog->findChild<QDialogButtonBox *>()
+                    ->button(accept ? QDialogButtonBox::Save : QDialogButtonBox::Cancel)
+                    ->click();
+            });
+            win.settings();
+            QApplication::setActiveWindow(&win);
+            QTest::qWait(80);
+        };
+        REQUIRE(preferredTheme() == Theme::System);
+        changeTheme(Theme::Dark, true);
+        REQUIRE(darkMode() && preferredTheme() == Theme::Dark);
+        win.toast->hide();
+        REQUIRE(win.grab().save("red-dark.png"));
+        changeTheme(Theme::Light, false);
+        REQUIRE(darkMode() && preferredTheme() == Theme::Dark);
+        changeTheme(Theme::Light, true);
+        REQUIRE(!darkMode());
+        auto printDialog = [&](int expected, QString shot) {
+            QTimer::singleShot(120, [&, expected, shot] {
+                auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                REQUIRE(dialog && dialog->objectName() == "printDialog");
+                auto list = dialog->findChild<QTableWidget *>("printList");
+                auto image = dialog->findChild<QLabel *>("previewPage");
+                auto submit = dialog->findChild<QPushButton *>("primary");
+                REQUIRE(list && image && submit);
+                for (int i = 0;
+                     i < 600 && (!submit->isEnabled() || image->pixmap(Qt::ReturnByValue).isNull()); ++i)
+                    QTest::qWait(30);
+                REQUIRE(list->rowCount() == expected);
+                REQUIRE(submit->isEnabled() && !image->pixmap(Qt::ReturnByValue).isNull());
+                dialog->resize(960, 660);
+                QTest::qWait(100);
+                REQUIRE(dialog->grab().save(shot));
+                auto edit = dialog->findChild<QLineEdit *>("printRange");
+                QTest::keyClicks(edit, "99999");
+                REQUIRE(!submit->isEnabled());
+                edit->selectAll();
+                QTest::keyClicks(edit, "1");
+                REQUIRE(submit->isEnabled());
+                if (expected > 1) {
+                    auto buttons = dialog->findChildren<QToolButton *>();
+                    for (auto *b : buttons)
+                        if (b->toolTip() == "Ниже") {
+                            auto first = list->item(0, 0)->text();
+                            b->click();
+                            REQUIRE(list->item(1, 0)->text() == first && list->item(1, 1)->text() == "1");
+                        }
+                }
+                QTest::keyClick(dialog, Qt::Key_Escape);
+            });
+        };
+        printDialog(1, "red-print.png");
+        QTest::keyClick(reader, Qt::Key_P, Qt::ControlModifier);
+        QApplication::setActiveWindow(&win);
+        REQUIRE(win.result.pdf.startsWith("%PDF-"));
         drag(locate("Квадратное", 5, 0.9), locate("Квадратное", 1, 0.1));
         QTest::keyClick(reader, Qt::Key_C, Qt::ControlModifier);
         checkText("вадра");
@@ -268,6 +352,9 @@ public:
         QTest::mouseClick(grid->viewport(), Qt::RightButton, {}, QPoint(15, 35));
         checkText("Январь\t30");
         REQUIRE(win.grab().save("red-table.png"));
+        applyTheme(Theme::Dark);
+        REQUIRE(win.grab().save("red-table-dark.png"));
+        applyTheme(Theme::Light);
         win.quickView->find("Итого");
         REQUIRE(grid->currentIndex().row() == 3);
         QTest::keyClick(grid, Qt::Key_F6);
@@ -294,6 +381,52 @@ public:
         wait();
         REQUIRE(win.result.directFile == pathPdf && win.result.pdf.isEmpty());
         REQUIRE(win.grab().save("red-pdf.png"));
+        applyTheme(Theme::Dark);
+        printDialog(2, "red-batch.png");
+        win.printFiles({input, pathPdf});
+        QApplication::setActiveWindow(&win);
+        applyTheme(Theme::Light);
+        auto firstPrint = preparePrint("pages.docx", options);
+        auto secondPrint = preparePrint(pathPdf, options);
+        REQUIRE(firstPrint.count == 2 && secondPrint.count > 0);
+        firstPrint.range = "2";
+        secondPrint.range = "1";
+        PrintOptions printSettings;
+        printSettings.output = root + "/Сборник.pdf";
+        auto batch = printQueue({firstPrint, secondPrint}, printSettings, std::make_shared<PrintProgress>());
+        REQUIRE(batch.error.isEmpty() && batch.pages == 2);
+        auto combined = Pdf::load({}, printSettings.output);
+        REQUIRE(combined->sizes.size() == 2);
+        REQUIRE(combined->layer(0).text.contains("Проверка поставки"));
+        REQUIRE(combined->layer(1).text.contains("Январь"));
+        REQUIRE(writePrivate("red-test-output.pdf", QByteArray("keep")));
+        printSettings.output = "red-test-output.pdf";
+        auto badPrint = firstPrint;
+        badPrint.range = "0";
+        REQUIRE(!printQueue({firstPrint, badPrint}, printSettings, std::make_shared<PrintProgress>())
+                     .error.isEmpty());
+        auto stopped = std::make_shared<PrintProgress>();
+        stopped->stop();
+        REQUIRE(!printQueue({firstPrint}, printSettings, stopped).error.isEmpty());
+        REQUIRE(QFileInfo(printSettings.output).size() == 4);
+        printSettings.output = pathPdf;
+        REQUIRE(!printQueue({secondPrint}, printSettings, std::make_shared<PrintProgress>()).error.isEmpty());
+        printSettings.output = "red-test-output.pdf";
+        printSettings.mono = true;
+        printSettings.paper = "A5";
+        printSettings.orientation = 2;
+        REQUIRE(printQueue({secondPrint}, printSettings, std::make_shared<PrintProgress>()).error.isEmpty());
+        auto raster = Pdf::load({}, printSettings.output);
+        REQUIRE(raster->sizes[0].width() > raster->sizes[0].height());
+        REQUIRE(!raster->render(0, 540).isNull());
+        auto gridPath = root + "/grid.xltx";
+        REQUIRE(QFile::copy(book, gridPath));
+        auto gridOptions = options;
+        REQUIRE(!preparePrint(gridPath, gridOptions).error.isEmpty());
+        gridOptions.enabled << "xltx";
+        const auto gridPrint = preparePrint(gridPath, gridOptions);
+        REQUIRE(gridPrint.count > 0 && Pdf::load({}, gridPrint.rendered)->layer(0).text.contains("Январь"));
+        qInfo() << "Print queue OK";
         win.options.destination = Destination::Internal;
         win.open(input, false, false, Window::Action::Quick);
         wait();
@@ -357,6 +490,10 @@ public:
         wait();
         REQUIRE(win.reader->pageCount() == 1 && !win.save->isEnabled());
         REQUIRE(win.grab().save("red-djvu.png"));
+        auto scannedPrint = preparePrint(djvu, win.options);
+        REQUIRE(scannedPrint.count == 1);
+        printSettings.output = "red-test-djvu.pdf";
+        REQUIRE(printQueue({scannedPrint}, printSettings, std::make_shared<PrintProgress>()).error.isEmpty());
         REQUIRE(!win.options.skipWarnings && !reader->ocr.enabled);
         auto settingsForOcr = [&](bool enabled) {
             QTimer::singleShot(100, [&] {

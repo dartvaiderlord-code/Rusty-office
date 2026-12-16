@@ -21,6 +21,7 @@ class Window : public QMainWindow {
     Q_OBJECT
 public:
     explicit Window();
+    void printFiles(QStringList names = {}, bool choose = false);
     enum class Action { Auto, Quick, Print, Save, Send };
     void open(QString path, bool startup = false, bool refresh = false, Action action = Action::Auto);
 signals:
@@ -50,7 +51,7 @@ private:
     QPushButton *choose;
     QLineEdit *search = new QLineEdit;
     QSpinBox *number = new QSpinBox;
-    QToolButton *preferences, *width, *whole, *zoom, *sidebar, *save, *external, *fullscreen;
+    QToolButton *printButton, *preferences, *width, *whole, *zoom, *sidebar, *save, *external, *fullscreen;
     QStackedWidget *central = new QStackedWidget;
     QWidget *landing, *book, *header, *tools, *searchBox, *footer;
     Options options = Options::load();
@@ -66,7 +67,7 @@ private:
     void initDisplay();
     void updateKey();
     void updateOcr();
-    bool confirmOpen(bool fast);
+    bool confirmOpen(bool fast, QWidget *parent = nullptr);
     void applyLayout(Layout mode);
     void toggleReading();
     void floatPanels(bool show, bool pin = false);

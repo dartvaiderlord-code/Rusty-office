@@ -1,3 +1,4 @@
+#include "theme.h"
 #include "reader.h"
 #include <QtConcurrent>
 #include <poppler-qt5.h>
@@ -72,14 +73,15 @@ public:
         p->setRenderHint(QPainter::Antialiasing);
         if (active || (opt.state & QStyle::State_MouseOver)) {
             p->setPen(Qt::NoPen);
-            p->setBrush(QColor(active ? "#fff0ef" : "#f1f3f5"));
+            p->setBrush(
+                QColor(darkMode() ? (active ? "#512d39" : "#343e4c") : (active ? "#fff0ef" : "#f1f3f5")));
             p->drawRoundedRect(opt.rect.adjusted(8, 3, -8, -3), 8, 8);
         }
         reader->drawPage(p, n, page, true);
         p->setPen(QPen(QColor(active ? "#c72f3c" : "#d6dbe2"), active ? 2 : 1));
         p->setBrush(Qt::NoBrush);
         p->drawRect(page.adjusted(-1, -1, 0, 0));
-        p->setPen(QColor(active ? "#b72135" : "#536273"));
+        p->setPen(QColor(darkMode() ? (active ? "#ff96a7" : "#becada") : (active ? "#b72135" : "#536273")));
         auto f = p->font();
         f.setBold(active);
         p->setFont(f);
@@ -339,14 +341,14 @@ void Reader::drawPage(QPainter *p, int page, QRect bounds, bool thumb) {
 }
 void Reader::paintEvent(QPaintEvent *) {
     QPainter p(viewport());
-    p.fillRect(viewport()->rect(), QColor("#e9edf2"));
+    p.fillRect(viewport()->rect(), QColor(darkMode() ? "#15191f" : "#e9edf2"));
     if (boxes.isEmpty())
         return;
     int y = verticalScrollBar()->value();
     p.translate(-horizontalScrollBar()->value(), -y);
     for (int i = pageAt(y); i < boxes.size() && boxes[i].top() < y + viewport()->height(); ++i) {
         auto bound = boxes.at(i);
-        p.fillRect(bound.adjusted(-1, -1, 1, 2), QColor("#ced4dc"));
+        p.fillRect(bound.adjusted(-1, -1, 1, 2), QColor(darkMode() ? "#0e1015" : "#ced4dc"));
         drawPage(&p, i, bound);
         paintSelection(p, i);
         if (match >= 0 && matches[match].page == i) {

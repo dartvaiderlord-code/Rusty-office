@@ -7,14 +7,18 @@ int main(int argc, char **argv) {
     args.setApplicationDescription("Red — просмотр документов, таблиц и PDF");
     args.addHelpOption();
     args.addVersionOption();
-    args.addPositionalArgument("файл", "Файл для просмотра", "[файл]");
+    QCommandLineOption print({"p", "print"}, "Открыть окно печати без отправки на принтер.");
+    args.addOption(print);
+    args.addPositionalArgument("файл", "Файл для просмотра или несколько файлов для печати", "[файл…]");
     args.process(app);
-    if (args.positionalArguments().size() > 1)
-        args.showHelp(1);
     Red::Window window;
-    if (args.positionalArguments().isEmpty())
+    const auto files = args.positionalArguments();
+    if (args.isSet(print) || files.size() > 1) {
+        window.show();
+        QTimer::singleShot(0, &window, [&window, files] { window.printFiles(files); });
+    } else if (files.isEmpty())
         window.show();
     else
-        window.open(args.positionalArguments().first(), true);
+        window.open(files.first(), true);
     return app.exec();
 }

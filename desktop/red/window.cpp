@@ -1,24 +1,9 @@
 #include "window.h"
 #include <QtConcurrent>
-#include <QSvgRenderer>
+#include "theme.h"
 
 namespace Red {
 namespace {
-QIcon icon(QString name, QString color = "#394757") {
-    QFile file(":/red/icons/" + name + ".svg");
-    file.open(QIODevice::ReadOnly);
-    QSvgRenderer svg(file.readAll().replace("currentColor", color.toUtf8()));
-    QIcon result;
-    for (int width : {16, 20, 24, 32, 40, 64}) {
-        QPixmap pix(width, width);
-        pix.fill(Qt::transparent);
-        QPainter p(&pix);
-        svg.render(&p);
-        p.end();
-        result.addPixmap(pix);
-    }
-    return result;
-}
 QLabel *label(QString text, QString name = {}) {
     auto l = new QLabel;
     l->setObjectName(name);
@@ -83,16 +68,12 @@ void setup(QApplication &app) {
     app.setApplicationDisplayName("Red");
     app.setOrganizationName("Rusty Office");
     app.setDesktopFileName("rusty-office-red");
-    app.setApplicationVersion("0.5.0");
+    app.setApplicationVersion("0.6.0");
     app.setWindowIcon(QIcon(":/red/red.svg"));
-    app.setStyle("Fusion");
-    app.setPalette(app.style()->standardPalette());
+    initTheme(app);
     auto tr = new QTranslator(&app);
     if (tr->load("qtbase_ru", QLibraryInfo::location(QLibraryInfo::TranslationsPath)))
         app.installTranslator(tr);
-    QFile style(":/red/style.qss");
-    style.open(QIODevice::ReadOnly);
-    app.setStyleSheet(QString::fromUtf8(style.readAll()));
 }
 
 // External viewers need a path. Give each launch a private disposable copy,
@@ -175,6 +156,8 @@ Window::Window() {
     connect(quickView, &QuickView::zoomChanged, this,
             [this](int value) { zoom->setText(QString::number(value) + " %"); });
     shortcut(Qt::Key_F6, [this] { changeView(); });
+    shortcut(QKeySequence::Print, [this] { printFiles(); });
+    shortcut(QKeySequence("Ctrl+Shift+P"), [this] { printFiles({}, true); });
     shortcut(QKeySequence::Open, [this] { select(); });
     shortcut(QKeySequence::Save, [this] { saveAs(); });
     shortcut(QKeySequence::Find, [this] { searchPanel(true); });
@@ -244,6 +227,10 @@ void Window::buildHeader(QVBoxLayout *box) {
     names->addWidget(subtitle);
     line->addLayout(names, 1);
     button(line, "folder-open", "Открыть файл (Ctrl+O)", [this] { select(); }, false, "Открыть");
+    printButton = button(
+        line, "printer", "Печать (Ctrl+P) · Выбрать несколько файлов (Ctrl+Shift+P)",
+        [this] { printFiles(); }, false, "Печать");
+    printButton->setObjectName("printButton");
     save = button(
         line, "file-down", "Сохранить PDF как… (Ctrl+S)", [this] { saveAs(); }, false, "Сохранить PDF");
     save->setEnabled(false);
@@ -422,24 +409,30 @@ void Window::select() {
     if (!name.isEmpty())
         open(name);
 }
-static QString allowedDrop(const QMimeData *data, const Options &options) {
-    const auto urls = data->urls();
-    if (urls.size() != 1 || !urls.first().isLocalFile())
-        return {};
-    const auto name = urls.first().toLocalFile();
-    const auto type = formatOf(name);
-    return type && options.enabled.contains(type->ext) ? name : QString();
+static QStringList allowedDrop(const QMimeData *data, const Options &options) {
+    QStringList names;
+    for (const auto &url : data->urls()) {
+        auto name = url.toLocalFile();
+        auto type = formatOf(name);
+        if (!url.isLocalFile() || !type || !options.enabled.contains(type->ext))
+            return {};
+        names << name;
+    }
+    return names;
 }
 void Window::dragEnterEvent(QDragEnterEvent *e) {
     if (!allowedDrop(e->mimeData(), options).isEmpty())
         e->acceptProposedAction();
 }
 void Window::dropEvent(QDropEvent *e) {
-    const auto name = allowedDrop(e->mimeData(), options);
-    if (!name.isEmpty()) {
-        open(name);
-        e->acceptProposedAction();
-    }
+    auto names = allowedDrop(e->mimeData(), options);
+    if (names.isEmpty())
+        return;
+    e->acceptProposedAction();
+    if (names.size() == 1)
+        open(names.first());
+    else
+        QTimer::singleShot(0, this, [this, names] { printFiles(names); });
 }
 static bool copyDirect(const QString &source, const QString &dest) {
     QFile file(source);
@@ -560,6 +553,20 @@ void Window::settings() {
         return layout;
     };
     auto display = tab("Просмотр");
+    auto themeRow = new QHBoxLayout;
+    themeRow->addWidget(label("Тема оформления", "section"));
+    auto theme = new QComboBox;
+    theme->setObjectName("theme");
+    theme->setAccessibleName("Тема оформления");
+    theme->addItems({"Системная", "Светлая", "Тёмная"});
+    const auto oldTheme = preferredTheme();
+    theme->setCurrentIndex(int(oldTheme));
+    theme->setMinimumWidth(210);
+    themeRow->addStretch();
+    themeRow->addWidget(theme);
+    display->addLayout(themeRow);
+    connect(theme, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg,
+            [](int index) { applyTheme(Theme(index)); });
     display->addWidget(label("Масштаб при открытии", "section"));
     auto scaleRow = new QHBoxLayout;
     auto zoomType = new QComboBox;
@@ -790,8 +797,12 @@ void Window::settings() {
         }
         dlg.accept();
     });
-    if (dlg.exec() != QDialog::Accepted)
+    if (dlg.exec() != QDialog::Accepted) {
+        if (theme->currentIndex() != int(oldTheme))
+            applyTheme(oldTheme);
         return;
+    }
+    QSettings().setValue("view/theme", theme->currentIndex());
     bool rerender = options.compatibleWord != word->isChecked();
     const auto oldTypes = options.enabled;
     const auto oldQuick = options.quick;
@@ -859,7 +870,7 @@ void Window::showError(QString message) {
     subtitle->setText("Ошибка открытия");
 }
 
-bool Window::confirmOpen(bool fast) {
+bool Window::confirmOpen(bool fast, QWidget *parent) {
     if (!isVisible())
         show();
     QMessageBox prompt(QMessageBox::Question, "Открыть документ?",
@@ -868,7 +879,7 @@ bool Window::confirmOpen(bool fast) {
                             : "Для печатного вида Red использует LibreOffice, установленный на этом "
                               "компьютере. Обработка выполняется локально.\n\n"
                               "Открывайте только файлы из доверенных источников.",
-                       QMessageBox::Open | QMessageBox::Cancel, this);
+                       QMessageBox::Open | QMessageBox::Cancel, parent ? parent : this);
     prompt.setDefaultButton(QMessageBox::Cancel);
     if (!fast) {
         auto skip = new QCheckBox("Больше не спрашивать");
@@ -896,14 +907,11 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
         else if (action != Action::Auto && action != Action::Quick)
             requested.quick.removeAll(type->ext);
         const bool fast = requested.fast(*type);
-        const bool officeImport =
-            type->route == Route::Slides || type->ext == "rtf" || type->ext == "odt" || type->ext == "ods";
-        if (!requested.skipWarnings && requested.enabled.contains(type->ext) &&
-            ((legacy(name) && !requested.legacyTrusted) || type->ext == "ppt" || (officeImport && !fast))) {
-            if ((fast || !requested.skipOfficeWarning) && !confirmOpen(fast))
-                return;
+        if (requested.enabled.contains(type->ext) && requested.needsWarning(*type, fast) &&
+            !confirmOpen(fast))
+            return;
+        if (legacy(name))
             requested.legacyTrusted = true;
-        }
     }
     lastQuick = type && requested.fast(*type);
     retry->hide();
@@ -913,6 +921,7 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
     int id = ++serial;
     startupExternal = startup && requested.destination != Destination::Internal;
     preferences->setEnabled(false);
+    printButton->setEnabled(false);
     toast->hide();
     reader->showPdf({});
     result = {};
@@ -949,6 +958,7 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
         if (id != serial)
             return;
         preferences->setEnabled(true);
+        printButton->setEnabled(true);
         auto loaded = job->result();
         result = loaded.result;
         if (!result.error.isEmpty()) {

@@ -5,10 +5,17 @@ GenericName=Document Viewer
 GenericName[ru]=Просмотр документов
 Comment=Read Word, Excel and PDF files with Rusty Office Red
 Comment[ru]=Просмотр документов Word, Excel и PDF в Rusty Office Red
-Exec=rusty-office-red %f
+Exec=rusty-office-red %F
+Actions=Print;
 TryExec=rusty-office-red
 Icon=rusty-office-red
 StartupNotify=true
 Terminal=false
 Categories=Office;Viewer;
 MimeType=application/pdf;application/msword;application/vnd.ms-excel;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.wordprocessingml.template;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.ms-word.document.macroEnabled.12;application/vnd.ms-word.template.macroEnabled.12;
+
+[Desktop Action Print]
+Name=Print with Red
+Name[ru]=Печать с помощью Red
+Icon=document-print
+Exec=rusty-office-red --print %F

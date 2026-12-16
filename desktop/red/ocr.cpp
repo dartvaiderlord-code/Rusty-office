@@ -1,3 +1,4 @@
+#include "theme.h"
 #include "reader.h"
 #include <QtConcurrent>
 
@@ -97,7 +98,7 @@ void Reader::buildOcrPanel() {
     row->addWidget(ocr.copy);
     connect(ocr.copy, &QPushButton::clicked, this, &Reader::copyOcr);
     auto dismiss = new QToolButton;
-    dismiss->setIcon(QIcon(":/red/icons/x.svg"));
+    dismiss->setIcon(icon("x"));
     dismiss->setFocusPolicy(Qt::NoFocus);
     dismiss->setToolTip("Снять выделение (Esc)");
     dismiss->setAccessibleName(dismiss->toolTip());

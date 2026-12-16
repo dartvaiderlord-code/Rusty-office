@@ -19,6 +19,15 @@ struct Options {
         return type.quickOnly() ||
                (!type.direct() && destination == Destination::Internal && quick.contains(type.ext));
     }
+    bool needsWarning(const Format &type, bool fast) const {
+        if (skipWarnings || (!fast && skipOfficeWarning))
+            return false;
+        const auto &ext = type.ext;
+        if (ext == "doc" || ext == "xls")
+            return !legacyTrusted;
+        return ext == "ppt" ||
+               (!fast && (type.route == Route::Slides || ext == "rtf" || ext == "odt" || ext == "ods"));
+    }
     static Options load();
     void save() const;
 };

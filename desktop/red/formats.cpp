@@ -94,7 +94,7 @@ bool updateTypes(const QStringList &enabled) {
         for (auto &line : lines)
             if (line.startsWith("MimeType="))
                 line = mime;
-        lines << marker << "";
+        lines.insert(lines.indexOf("[Desktop Entry]") + 1, marker);
         QSaveFile file(path);
         auto data = lines.join('\n');
         if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())

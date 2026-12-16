@@ -1,6 +1,6 @@
 # Built natively on ALT p10 from the files staged by red-rpm.sh.
 Name: rusty-office-red
-Version: 0.5.0
+Version: 0.6.0
 Release: alt1
 Summary: Red viewer for office documents, PDF and DjVu
 License: NOASSERTION
@@ -11,6 +11,7 @@ ExclusiveArch: x86_64
 AutoReqProv: no
 Requires: glibc-core >= 2.32, glibc-pthread >= 2.32, libgcc1, libstdc++6
 Requires: libqt5-core >= 5.15, libqt5-gui, libqt5-widgets, libqt5-svg, libqt5-xcbqpa
+Requires: libcups, libcairo, libpoppler8-glib, glib2, libgio
 Requires: libpoppler1-qt5, fontconfig, fonts-ttf-liberation, qt5-translations
 Requires: /usr/bin/libreoffice, libzip5, freexl, libgsf, libdjvu, wv, catdoc, desktop-file-utils
 Requires: tesseract, tesseract-langpack-ru, tesseract-langpack-en
@@ -22,7 +23,7 @@ Requires: tesseract, tesseract-langpack-ru, tesseract-langpack-en
 %description
 Rusty Office Red opens documents, spreadsheets, PDF and DjVu files. It uses
 a private copy of Rusty Office alpha.7 and the system LibreOffice for
-spreadsheet rendering and legacy import. Includes a Qt PDF reader.
+spreadsheet rendering and legacy import. Includes a Qt PDF reader and CUPS batch printing.
 
 %prep
 %setup -q -n red
