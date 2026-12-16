@@ -11,6 +11,7 @@ struct ViewPrefs {
     int zoom = 100; // 0 fits the width, -1 fits a whole page.
     Layout layout = Layout::Standard;
     QKeySequence key = Qt::Key_F8;
+    bool ocr = false;
     static ViewPrefs load();
     void save() const;
     static bool valid(const QKeySequence &key);
@@ -34,7 +35,6 @@ private:
     friend class RedTest;
     Reader *reader = new Reader;
     QuickView *quickView = new QuickView;
-    QToolButton *switcher;
     QPushButton *retry;
     QLabel *formatNote;
     QWidget *pageTools;
@@ -52,7 +52,7 @@ private:
     QSpinBox *number = new QSpinBox;
     QToolButton *preferences, *width, *whole, *zoom, *sidebar, *save, *external, *fullscreen;
     QStackedWidget *central = new QStackedWidget;
-    QWidget *landing, *book, *tools, *searchBox, *footer;
+    QWidget *landing, *book, *header, *tools, *searchBox, *footer;
     Options options = Options::load();
     ViewPrefs view = ViewPrefs::load();
     Layout layoutMode = Layout::Standard;

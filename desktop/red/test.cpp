@@ -91,6 +91,12 @@ public:
         };
         REQUIRE(win.layoutMode == Layout::Standard && win.panels->isVisible() && win.footer->isVisible());
         REQUIRE(reader->percent() == 100);
+        qInfo() << "Standard header and footer" << win.panels->height() << win.footer->height();
+        REQUIRE(win.panels->height() < 100 && win.footer->height() < 32);
+        for (auto action : win.panels->findChildren<QToolButton *>()) {
+            REQUIRE(!action->toolTip().contains("Копировать"));
+            REQUIRE(!action->toolTip().contains("F6"));
+        }
         const auto first = locate("Квадратное", 0, 0.12), last = locate("уравнение", 8, 0.87);
         clipboard->setText("sentinel");
         drag(first, last);
@@ -235,7 +241,6 @@ public:
         REQUIRE(win.grab().save("red-table.png"));
         win.quickView->find("Итого");
         REQUIRE(grid->currentIndex().row() == 3);
-        REQUIRE(win.switcher->isVisible());
         QTest::keyClick(grid, Qt::Key_F6);
         wait();
         REQUIRE(win.result.office && !win.result.preview);
@@ -258,7 +263,7 @@ public:
         win.options.destination = Destination::System;
         win.open(pathPdf);
         wait();
-        REQUIRE(win.result.directFile == pathPdf && win.result.pdf.isEmpty() && !win.switcher->isVisible());
+        REQUIRE(win.result.directFile == pathPdf && win.result.pdf.isEmpty());
         REQUIRE(win.grab().save("red-pdf.png"));
         win.options.destination = Destination::Internal;
         win.open(input, false, false, Window::Action::Quick);
@@ -303,6 +308,7 @@ public:
         QPainter paint(&image);
         paint.setFont(QFont("Liberation Sans", 36));
         paint.drawText(QRect(55, 30, 800, 200), Qt::AlignVCenter, "Red   ·   DjVu");
+        paint.drawText(QRect(55, 260, 800, 140), Qt::AlignVCenter, "Проверка 2026");
         paint.end();
         REQUIRE(image.save(root + "/scan.ppm"));
         const auto djvu = root + "/scan.djvu";
@@ -311,6 +317,108 @@ public:
         wait();
         REQUIRE(win.reader->pageCount() == 1 && !win.save->isEnabled());
         REQUIRE(win.grab().save("red-djvu.png"));
+        REQUIRE(!win.options.skipWarnings && !reader->ocr.enabled);
+        auto settingsForOcr = [&](bool enabled) {
+            QTimer::singleShot(100, [&] {
+                auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                REQUIRE(dlg);
+                dlg->findChild<QTabWidget *>()->setCurrentIndex(3);
+                auto ocr = dlg->findChild<QCheckBox *>("ocrOnSelection");
+                auto skip = dlg->findChild<QCheckBox *>("skipOpenWarnings");
+                REQUIRE(ocr && skip && ocr->isChecked() != enabled && skip->isChecked() != enabled);
+                ocr->click();
+                skip->click();
+                if (enabled)
+                    REQUIRE(dlg->grab().save("red-compatibility.png"));
+                dlg->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Save)->click();
+            });
+            win.settings();
+            QApplication::setActiveWindow(&win);
+            REQUIRE(reader->ocr.enabled == enabled && ViewPrefs::load().ocr == enabled);
+            REQUIRE(win.options.skipWarnings == enabled && Options::load().skipWarnings == enabled);
+        };
+        auto at = [&](double x, double y) {
+            const auto page = reader->boxes[0];
+            return page.topLeft() + QPoint(qRound(x * page.width()), qRound(y * page.height())) -
+                   QPoint(reader->horizontalScrollBar()->value(), reader->verticalScrollBar()->value());
+        };
+        auto awaitOcr = [&](const QString &expected) {
+            for (int i = 0; i < 650 && reader->ocr.process; ++i)
+                QTest::qWait(25);
+            REQUIRE(!reader->ocr.process);
+            const auto recognized = reader->ocr.preview->toPlainText();
+            qInfo() << "OCR" << recognized;
+            if (recognized != expected)
+                qFatal("OCR error: %s", qPrintable(win.toast->text()));
+            REQUIRE(reader->ocr.panel->isVisible());
+        };
+        const auto scanLeft = at(0.03, 0.21), right = at(0.8, 0.30);
+        REQUIRE(reader->ocrPageAt(scanLeft) == -1);
+        settingsForOcr(true);
+        clipboard->setText("sentinel");
+        drag(scanLeft, right);
+        awaitOcr("Проверка 2026");
+        REQUIRE(clipboard->text() == "sentinel");
+        QTest::mouseClick(viewport, Qt::RightButton, {}, right);
+        checkText("Проверка 2026");
+        QTest::keyClick(reader, Qt::Key_Escape);
+        REQUIRE(!reader->hasSelection() && !reader->ocr.panel->isVisible());
+
+        const QString scanned = root + "/Скан.pdf";
+        {
+            QPdfWriter writer(scanned);
+            writer.setResolution(72);
+            writer.setPageSize(QPageSize(QPageSize::A4));
+            writer.setPageMargins(QMarginsF(0, 0, 0, 0));
+            QPainter pdfPainter(&writer);
+            pdfPainter.setFont(QFont("Liberation Sans", 18, QFont::Bold));
+            pdfPainter.drawText(50, 66, "Архив документов");
+            QImage scan(1400, 620, QImage::Format_RGB32);
+            scan.fill(Qt::white);
+            QPainter ink(&scan);
+            QFont font("Liberation Sans");
+            font.setPixelSize(60);
+            ink.setFont(font);
+            ink.drawText(65, 110, "Проверка 2026");
+            ink.drawText(65, 240, "Document reader");
+            ink.drawText(65, 602, "Номер записи 184");
+            ink.end();
+            pdfPainter.drawImage(QRect(50, 96, 490, 217), scan);
+        }
+        QFile sample(scanned);
+        REQUIRE(sample.open(QIODevice::ReadOnly));
+        REQUIRE(writePrivate("test-ocr.pdf", sample.readAll()));
+        win.open(scanned);
+        wait();
+        REQUIRE(reader->layers.object(0) && !reader->layers.object(0)->text.contains("2026"));
+        drag(locate("Архив", 0, 0.1), locate("Архив", 4, 0.9));
+        REQUIRE(!reader->hasOcrArea());
+        QTest::keyClick(reader, Qt::Key_C, Qt::ControlModifier);
+        checkText("Архив");
+        const auto topLeft = at(0.094, 0.122), bottomRight = at(0.63, 0.241);
+        drag(bottomRight, topLeft);
+        awaitOcr("Проверка 2026\nDocument reader");
+        REQUIRE(clipboard->text() == "Архив");
+        REQUIRE(!win.toast->isVisible());
+        REQUIRE(win.grab().save("red-ocr.png"));
+        QTest::keyClick(reader, Qt::Key_C, Qt::ControlModifier);
+        checkText("Проверка 2026\nDocument reader");
+        reader->setZoom(125);
+        REQUIRE(reader->ocr.panel->isVisible());
+        drag(at(0.095, 0.207), at(0.62, 0.207));
+        QTest::mouseClick(viewport, Qt::RightButton, {}, at(0.45, 0.207));
+        awaitOcr("Document reader");
+        checkText("Document reader");
+        drag(at(0.095, 0.41), at(0.53, 0.48));
+        for (int i = 0; i < 650 && reader->ocr.process; ++i)
+            QTest::qWait(25);
+        REQUIRE(!reader->hasOcrArea() && clipboard->text() == "Document reader");
+        drag(at(0.094, 0.122), at(0.63, 0.241));
+        reader->copy();
+        win.open(djvu);
+        wait();
+        REQUIRE(!reader->hasOcrArea() && clipboard->text() == "Document reader");
+        settingsForOcr(false);
         REQUIRE(original.open(QIODevice::ReadOnly));
         REQUIRE(original.readAll() == bytes);
         original.close();
@@ -368,6 +476,23 @@ public:
             auto old = path.left(path.size() - 1);
             REQUIRE(QFile::exists(old));
             REQUIRE(!convert(old, Options{}).error.isEmpty());
+            if (!excel) {
+                QTimer::singleShot(60, [&] {
+                    auto dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    REQUIRE(dialog && dialog->text().contains("установленный на этом компьютере"));
+                    REQUIRE(dialog->text().contains("локально"));
+                    REQUIRE(dialog->grab().save("red-warning.png"));
+                    dialog->button(QMessageBox::Cancel)->click();
+                });
+                const auto before = win.input;
+                win.open(old, false, false, Window::Action::Print);
+                REQUIRE(win.input == before);
+                win.options.skipWarnings = true;
+                win.open(old);
+                wait();
+                REQUIRE(win.result.preview && win.result.preview->text.contains("Квадратное"));
+                win.options.skipWarnings = false;
+            }
             Options trusted;
             trusted.legacyTrusted = true;
             auto direct = convert(old, trusted);
@@ -440,6 +565,21 @@ public:
             REQUIRE(converted.pdf.startsWith("%PDF-"));
             REQUIRE(Pdf::load(converted.pdf)->sizes.size() > 0);
         }
+        // Older consent for DOC/XLS must not suppress the PPTX print warning.
+        win.options = allTypes;
+        REQUIRE(win.options.legacyTrusted && !win.options.skipWarnings);
+        const auto oldInput = win.input;
+        QTimer::singleShot(60, [&] {
+            auto dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            REQUIRE(dialog && dialog->text().contains("LibreOffice"));
+            dialog->button(QMessageBox::Cancel)->click();
+        });
+        win.open(root + "/slides.pptx");
+        REQUIRE(win.input == oldInput);
+        win.options.skipWarnings = true;
+        win.open(root + "/slides.pptx");
+        wait();
+        REQUIRE(win.result.pdf.startsWith("%PDF-"));
         auto denied = allTypes;
         denied.enabled.removeAll("xlsx");
         REQUIRE(!convert(book, denied).error.isEmpty());

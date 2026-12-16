@@ -83,7 +83,7 @@ void setup(QApplication &app) {
     app.setApplicationDisplayName("Red");
     app.setOrganizationName("Rusty Office");
     app.setDesktopFileName("rusty-office-red");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.4.0");
     app.setWindowIcon(QIcon(":/red/red.svg"));
     app.setStyle("Fusion");
     app.setPalette(app.style()->standardPalette());
@@ -156,6 +156,7 @@ Window::Window() {
     buildSearch(box);
     buildBody(box);
     initDisplay();
+    reader->setOcrEnabled(view.ocr);
     connect(reader, &Reader::pageChanged, this, [this](int n) {
         QSignalBlocker guard(number);
         number->setValue(n + 1);
@@ -216,7 +217,7 @@ Window::Window() {
             floatPanels(false);
         else if (result.preview && !isFullScreen())
             quickView->clearSelection();
-        else if (reader->hasSelection())
+        else if (reader->hasSelection() || reader->hasOcrArea())
             reader->clearSelection();
         else if (isFullScreen())
             fullscreenMode(false);
@@ -227,7 +228,8 @@ void Window::shortcut(const QKeySequence &key, std::function<void()> fn) {
     connect(new QShortcut(key, this), &QShortcut::activated, this, fn);
 }
 void Window::buildHeader(QVBoxLayout *box) {
-    auto line = bar(box, "header", 9);
+    auto line = bar(box, "header", 5);
+    header = line->parentWidget();
     auto logo = label("");
     logo->setPixmap(windowIcon().pixmap(35));
     line->addWidget(logo);
@@ -242,8 +244,6 @@ void Window::buildHeader(QVBoxLayout *box) {
     names->addWidget(subtitle);
     line->addLayout(names, 1);
     button(line, "folder-open", "Открыть файл (Ctrl+O)", [this] { select(); }, false, "Открыть");
-    switcher = button(line, "zap", "Переключить вид (F6)", [this] { changeView(); }, false, "Быстрый вид");
-    switcher->hide();
     save = button(
         line, "file-down", "Сохранить PDF как… (Ctrl+S)", [this] { saveAs(); }, false, "Сохранить PDF");
     save->setEnabled(false);
@@ -253,7 +253,7 @@ void Window::buildHeader(QVBoxLayout *box) {
     preferences = button(line, "settings", "Настройки (Ctrl+,)", [this] { settings(); });
 }
 void Window::buildTools(QVBoxLayout *box) {
-    auto line = bar(box, "tools");
+    auto line = bar(box, "tools", 2);
     tools = line->parentWidget();
     pageTools = new QWidget;
     auto nav = new QHBoxLayout(pageTools);
@@ -294,12 +294,6 @@ void Window::buildTools(QVBoxLayout *box) {
     width = button(line, "move-horizontal", "По ширине", [this] { reader->setMode(Reader::Width); }, true);
     whole = button(line, "scan", "Страница целиком", [this] { reader->setMode(Reader::Whole); }, true);
     line->addStretch();
-    button(line, "copy", "Копировать выделение (Ctrl+C или правая кнопка мыши) либо текст страницы", [this] {
-        if (result.preview)
-            quickView->copy();
-        else
-            reader->copy();
-    });
     button(line, "search", "Поиск по тексту (Ctrl+F)", [this] { searchPanel(!searchBox->isVisible()); });
     readingButton = button(line, "book-open", "Режим чтения", [this] { toggleReading(); });
     fullscreen = button(line, "expand", "Полный экран (F11)", [this] { fullscreenMode(!isFullScreen()); });
@@ -370,12 +364,14 @@ void Window::buildBody(QVBoxLayout *box) {
     body->addWidget(reader, 1);
     body->addWidget(quickView, 1);
     quickView->hide();
-    auto line = bar(box, "footer", 3);
+    auto line = bar(box, "footer", 1);
     footer = line->parentWidget();
     status = label("");
     line->addWidget(status, 1);
-    button(line, "refresh-cw", "Обновить (F5)",
-           [this] { open(input, false, true, result.preview ? Action::Quick : Action::Print); });
+    auto refresh = button(line, "refresh-cw", "Обновить (F5)", [this] {
+        open(input, false, true, result.preview ? Action::Quick : Action::Print);
+    });
+    refresh->setIconSize(QSize(16, 16));
     footer->hide();
 }
 void Window::fullscreenMode(bool enabled) {
@@ -472,7 +468,7 @@ void Window::updateFormatNote() {
 void Window::changeView() {
     const auto type = formatOf(input);
     if (!type || type->direct() || type->quickOnly() || !preferences->isEnabled() ||
-        (!switcher->isVisible() && central->currentWidget() != book && !retry->isVisible()))
+        (central->currentWidget() != book && !retry->isVisible()))
         return;
     open(input, false, false, lastQuick ? Action::Print : Action::Quick);
 }
@@ -717,13 +713,30 @@ void Window::settings() {
     box->addWidget(label("Импорт и вёрстка", "section"));
     auto word = new QCheckBox("Использовать LibreOffice для DOCX и DOC");
     word->setChecked(options.compatibleWord);
-    auto trust = new QCheckBox("Разрешать импорт DOC и XLS без запроса");
-    trust->setChecked(options.legacyTrusted);
     box->addWidget(word);
+    auto skip = new QCheckBox("Открывать документы без предупреждения");
+    skip->setObjectName("skipOpenWarnings");
+    skip->setChecked(options.skipWarnings);
+    box->addWidget(skip);
+    // Keep older DOC/XLS consent scoped to those two formats until the user changes it.
+    auto trust = new QCheckBox("Не спрашивать только для DOC и XLS");
+    trust->setChecked(options.legacyTrusted);
+    trust->setEnabled(!skip->isChecked());
+    connect(skip, &QCheckBox::toggled, trust, &QCheckBox::setDisabled);
     box->addWidget(trust);
-    box->addWidget(
-        hintLabel("Печатный вид через LibreOffice и старые форматы предназначены для доверенных файлов. "
-                  "В быстром виде формулы не пересчитываются, макросы не запускаются."));
+    trust->setVisible(options.legacyTrusted);
+    box->addWidget(hintLabel("Red использует LibreOffice на этом компьютере. Отключайте предупреждение, "
+                             "только если доверяете источникам документов."));
+    box->addSpacing(8);
+    box->addWidget(label("Распознавание текста", "section"));
+    auto ocr = new QCheckBox("Распознавать текст при выделении на изображении (OCR, демо)");
+    ocr->setObjectName("ocrOnSelection");
+    ocr->setChecked(view.ocr);
+    box->addWidget(ocr);
+    box->addWidget(hintLabel("В печатном виде, PDF или DjVu обведите текст левой кнопкой мыши. "
+                             "Red распознает русский и английский текст на этом компьютере. "
+                             "Проверьте результат перед копированием. Для перемещения страницы "
+                             "используйте среднюю кнопку мыши."));
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
     buttons->button(QDialogButtonBox::Save)->setObjectName("primary");
     box->addStretch();
@@ -755,8 +768,12 @@ void Window::settings() {
     const auto oldTypes = options.enabled;
     const auto oldQuick = options.quick;
     bool remove = options.useCache && memory->isChecked();
-    options = {Destination(picker->currentIndex()), path->text(), !memory->isChecked(), word->isChecked(),
-               trust->isChecked()};
+    options = {Destination(picker->currentIndex()),
+               path->text(),
+               !memory->isChecked(),
+               word->isChecked(),
+               trust->isChecked(),
+               skip->isChecked()};
     options.enabled.clear();
     options.quick.clear();
     for (int i = 0; i < allowed.size(); ++i) {
@@ -773,7 +790,8 @@ void Window::settings() {
 
     const auto oldView = view;
     view = {zoomType->currentIndex() ? 1 - zoomType->currentIndex() : percent->value(),
-            Layout(modes->checkedId()), key->keySequence()};
+            Layout(modes->checkedId()), key->keySequence(), ocr->isChecked()};
+    reader->setOcrEnabled(view.ocr);
     view.save();
     updateKey();
     if (central->currentWidget() == book) {
@@ -826,16 +844,17 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
         const bool fast = requested.fast(*type);
         const bool officeImport =
             type->route == Route::Slides || type->ext == "rtf" || type->ext == "odt" || type->ext == "ods";
-        if (requested.enabled.contains(type->ext) &&
+        if (!requested.skipWarnings && requested.enabled.contains(type->ext) &&
             ((legacy(name) && !requested.legacyTrusted) || type->ext == "ppt" || (officeImport && !fast))) {
             if (!isVisible())
                 show();
             if (QMessageBox::question(
                     this, "Открыть документ?",
-                    fast ? "Red извлечёт данные из файла старого формата. Продолжайте только для "
-                           "документа из доверенного источника."
-                         : "Для печатного вида Red передаст копию файла в LibreOffice. Продолжайте "
-                           "только для документа из доверенного источника.",
+                    fast ? "Red прочитает документ старого формата на этом компьютере. "
+                           "Открывайте только файлы из доверенных источников."
+                         : "Для печатного вида Red использует LibreOffice, установленный на этом "
+                           "компьютере. Обработка выполняется локально.\n\n"
+                           "Открывайте только файлы из доверенных источников.",
                     QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Open)
                 return;
             requested.legacyTrusted = true;
@@ -843,7 +862,6 @@ void Window::open(QString name, bool startup, bool refresh, Action action) {
     }
     lastQuick = type && requested.fast(*type);
     retry->hide();
-    switcher->hide();
     quickView->bind({}, 100);
     quickView->hide();
     input = QFileInfo(name).absoluteFilePath();
@@ -973,12 +991,6 @@ void Window::showPdf(PdfPtr data) {
                           : type->label + "   ·   " + type->ext.toUpper() + "   ·   Только чтение");
     save->setEnabled(!djvu && !type->quickOnly());
     external->setEnabled(!djvu && !type->quickOnly());
-    switcher->setVisible(!type->direct() && !type->quickOnly());
-    switcher->setIcon(icon(fast ? "printer" : "zap"));
-    switcher->setText(fast ? "Печатный вид" : "Быстрый вид");
-    switcher->setToolTip(
-        (fast ? QString("Показать оформление в PDF") : QString("Показать текст или ячейки без PDF")) +
-        " (F6)");
     pageTools->setVisible(!fast);
     width->setVisible(!fast);
     whole->setVisible(!fast);

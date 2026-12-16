@@ -36,6 +36,8 @@ public:
     void selectAll();
     bool hasSelection() const;
     void clearSelection();
+    void setOcrEnabled(bool enabled);
+    bool hasOcrArea() const { return ocr.page >= 0; }
     int currentPage() const { return current; }
     int pageCount() const { return boxes.size(); }
     int percent() const { return qRound(scale * 75); }
@@ -49,6 +51,7 @@ signals:
     void zoomChanged(int percent, int mode);
     void searchStatus(QString status);
     void feedback(QString text);
+    void ocrStarted();
     void copied();
     void toggleReading();
     void preferences();
@@ -81,6 +84,25 @@ private:
     QCache<int, TextLayer> layers{16 * 1024};
     TextPosition anchor, focus;
     bool selecting = false;
+    struct {
+        bool enabled = false, drawing = false, copyPending = false;
+        int page = -1;
+        QPointF start;
+        QRectF area; // page coordinates, independent of scrolling and zoom
+        QProcess *process = nullptr;
+        QFrame *panel = nullptr;
+        QLabel *title = nullptr;
+        QPlainTextEdit *preview = nullptr;
+        QPushButton *copy = nullptr;
+    } ocr;
+    void resetOcr();
+    void extendOcr(QPoint point);
+    void recognize();
+    void positionOcr();
+    void copyOcr();
+    void buildOcrPanel();
+    Qt::CursorShape cursorAt(QPoint point) const;
+    int ocrPageAt(QPoint point) const;
     QTimer autoScroll;
     QPoint pointer;
     TextPosition position(QPoint point, bool requireHit = false) const;

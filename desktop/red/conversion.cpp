@@ -16,6 +16,7 @@ Options Options::load() {
     o.useCache = settings.value("cache", false).toBool();
     o.compatibleWord = settings.value("compatibleWord", false).toBool();
     o.legacyTrusted = settings.value("legacyTrusted", false).toBool();
+    o.skipWarnings = settings.value("skipOpenWarnings", false).toBool();
     o.enabled = settings.value("formats/enabled", defaults()).toStringList();
     o.quick = settings.value("formats/quick", defaults(true)).toStringList();
     if (o.enabled.isEmpty())
@@ -29,6 +30,7 @@ void Options::save() const {
     settings.setValue("cache", useCache);
     settings.setValue("compatibleWord", compatibleWord);
     settings.setValue("legacyTrusted", legacyTrusted);
+    settings.setValue("skipOpenWarnings", skipWarnings);
     settings.setValue("formats/enabled", enabled);
     settings.setValue("formats/quick", quick);
 }
@@ -269,7 +271,7 @@ Result convert(const QString &path, const Options &options, bool refresh) {
         if (!options.enabled.contains(ext))
             throw QString("Формат %1 отключён. Включите его в настройках на вкладке «Форматы».")
                 .arg(ext.toUpper());
-        if (legacy(path) && !options.legacyTrusted)
+        if (legacy(path) && !options.legacyTrusted && !options.skipWarnings)
             throw QString("Для DOC и XLS необходимо подтвердить импорт.");
         if (type->direct()) {
             QFileInfo info(path);

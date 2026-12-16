@@ -7,7 +7,8 @@ QMainWindow, QDialog, #landing { background:#f6f7fa; }
 #rule {background:#dce1e8;}
 #navigation {background:#fbfcfe; border:0; border-right:1px solid #d8dee8;}
 #footer {background:white; border-top:1px solid #dbe1e9;}
-#footer QLabel {color:#536171; font-size:13px;}
+#footer QLabel {color:#536171; font-size:12px;}
+#footer QToolButton {padding:2px 6px;}
 QToolButton, QPushButton {border:1px solid transparent; border-radius:6px; padding:6px; background:transparent;}
 QToolButton:hover {background:#edf0f5;}
 QToolButton:checked, QToolButton:pressed {background:#fce6e6;color:#ae1830;}
@@ -40,7 +41,7 @@ QProgressBar {background:#e5e9f1; border:none; border-radius:2px;}
 QProgressBar::chunk {background:#c42940; border-radius:2px;}
 QTabWidget::pane {background:white; border:1px solid #dfe3e9; border-radius:8px;}
 QTabBar::tab {color:#647282; border:0; padding:9px 15px; border-bottom:2px solid transparent;}
-QTabBar::tab:selected {font-weight:bold; color:#b52036; border-bottom:2px solid #c42940;}
+QTabBar::tab:selected {color:#b52036; border-bottom:2px solid #c42940;}
 QTabBar::tab:hover {background:#fce6e6;}
 QPushButton[layoutChoice="true"] {padding:10px 6px;}
 QPushButton[layoutChoice="true"]:checked {color:#a32236;background:#fff0f2;border-color:#ce4254;}
@@ -68,3 +69,8 @@ QTableView#grid::item:focus {border:1px solid #c42940;}
 QCheckBox::indicator:disabled {background:#e8ebef; border-color:#dce1e8;}
 QTabBar#sheets {background:white;}
 QTabBar#sheets::tab:selected {background:#fff0f2;}
+#ocrPanel {background:white; border:1px solid #afbdce; border-radius:8px;}
+#ocrTitle {color:#355575; font-weight:bold; font-size:13px;}
+#ocrPanel QPushButton {padding:4px 11px; color:#a51d32;}
+#ocrPanel QToolButton {padding:4px;}
+#ocrPanel QPlainTextEdit {border:0; border-top:1px solid #e1e6ed; background:white; selection-background-color:#b52036; selection-color:white;}

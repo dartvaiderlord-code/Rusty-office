@@ -148,6 +148,7 @@ void Reader::contextMenuEvent(QContextMenuEvent *event) {
     menu.exec(event->globalPos());
 }
 Reader::~Reader() {
+    resetOcr();
     if (searching)
         searching->store(false);
 }
@@ -221,6 +222,7 @@ void Reader::arrange(bool preserve) {
     auto box = boxes[current];
     h->setValue(preserve ? qRound(box.left() + box.width() * dx - width / 2.) : 0);
     v->setValue(preserve ? qRound(box.top() + box.height() * dy - height / 2.) : 0);
+    positionOcr();
     emit zoomChanged(percent(), mode);
     viewport()->update();
     schedule();
@@ -273,6 +275,7 @@ void Reader::scrollContentsBy(int, int) {
     int page = pageAt(verticalScrollBar()->value() + viewport()->height() / 2);
     if (!layingOut && page != current)
         activate(page);
+    positionOcr();
     viewport()->update();
     schedule();
 }

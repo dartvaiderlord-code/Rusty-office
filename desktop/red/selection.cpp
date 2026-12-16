@@ -37,9 +37,11 @@ TextPosition Reader::position(QPoint point, bool requireHit) const {
 }
 
 bool Reader::hasSelection() const {
-    return anchor.page >= 0 && focus.page >= 0 && (anchor < focus || focus < anchor);
+    return (hasOcrArea() && !ocr.drawing) ||
+           (anchor.page >= 0 && focus.page >= 0 && (anchor < focus || focus < anchor));
 }
 void Reader::clearSelection() {
+    resetOcr();
     autoScroll.stop();
     selecting = false;
     anchor = focus = {};
@@ -48,12 +50,25 @@ void Reader::clearSelection() {
 void Reader::selectAll() {
     if (!pdf)
         return;
+    clearSelection();
     anchor = {0, 0};
     focus = {boxes.size() - 1, INT_MAX};
     viewport()->update();
 }
 
 void Reader::paintSelection(QPainter &p, int page) {
+    if (hasOcrArea()) {
+        if (page == ocr.page && !ocr.area.isEmpty()) {
+            p.save();
+            p.translate(boxes[page].topLeft());
+            p.scale(scale, scale);
+            p.setPen(QPen(QColor("#2567b0"), 0));
+            p.setBrush(QColor(54, 137, 239, 52));
+            p.drawRect(ocr.area);
+            p.restore();
+        }
+        return;
+    }
     if (!hasSelection())
         return;
     const auto first = qMin(anchor, focus), last = qMax(anchor, focus);
@@ -103,6 +118,10 @@ void Reader::putText(const QString &text) {
 }
 
 void Reader::copy() {
+    if (hasOcrArea()) {
+        copyOcr();
+        return;
+    }
     if (!hasSelection()) {
         copyPage();
         return;
@@ -166,6 +185,7 @@ void Reader::mousePressEvent(QMouseEvent *e) {
     if (e->button() == Qt::LeftButton) {
         const auto pos = position(e->pos(), true);
         if (pos.page >= 0) {
+            resetOcr();
             if (anchor.page < 0 || !(e->modifiers() & Qt::ShiftModifier))
                 anchor = pos;
             focus = pos;
@@ -176,6 +196,15 @@ void Reader::mousePressEvent(QMouseEvent *e) {
             return;
         }
         clearSelection();
+        int page = ocrPageAt(e->pos());
+        if (page >= 0) {
+            ocr.page = page;
+            ocr.drawing = true;
+            const QPoint offset(horizontalScrollBar()->value(), verticalScrollBar()->value());
+            ocr.start = QPointF(e->pos() + offset - boxes[page].topLeft()) / scale;
+            viewport()->setCursor(Qt::CrossCursor);
+            return;
+        }
     }
     origin = e->pos();
     scroll = {horizontalScrollBar()->value(), verticalScrollBar()->value()};
@@ -200,20 +229,30 @@ void Reader::mouseDoubleClickEvent(QMouseEvent *e) {
     viewport()->update();
 }
 void Reader::mouseMoveEvent(QMouseEvent *e) {
-    if (selecting)
+    if (ocr.drawing)
+        extendOcr(e->pos());
+    else if (selecting)
         extendSelection(e->pos());
     else if (moving) {
         auto to = scroll + origin - e->pos();
         horizontalScrollBar()->setValue(to.x());
         verticalScrollBar()->setValue(to.y());
     } else
-        viewport()->setCursor(position(e->pos(), true).page >= 0 ? Qt::IBeamCursor : Qt::OpenHandCursor);
+        viewport()->setCursor(cursorAt(e->pos()));
 }
 void Reader::mouseReleaseEvent(QMouseEvent *e) {
+    if (ocr.drawing && e->button() == Qt::LeftButton) {
+        extendOcr(e->pos());
+        ocr.drawing = false;
+        if (ocr.area.isEmpty())
+            clearSelection();
+        else
+            recognize();
+    }
     if (selecting)
         extendSelection(e->pos());
     selecting = moving = false;
     autoScroll.stop();
-    viewport()->setCursor(position(e->pos(), true).page >= 0 ? Qt::IBeamCursor : Qt::OpenHandCursor);
+    viewport()->setCursor(cursorAt(e->pos()));
 }
 } // namespace Red

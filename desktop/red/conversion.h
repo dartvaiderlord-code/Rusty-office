@@ -11,6 +11,7 @@ struct Options {
     bool useCache = false;
     bool compatibleWord = false;
     bool legacyTrusted = false;
+    bool skipWarnings = false;
     QStringList enabled = defaults();
     QStringList quick = defaults(true);
     bool fast(const Format &type) const {

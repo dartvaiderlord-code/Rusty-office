@@ -8,6 +8,7 @@ ViewPrefs ViewPrefs::load() {
     if (zoom == 0 || zoom == -1 || (zoom >= 15 && zoom <= 400))
         value.zoom = zoom;
     value.layout = Layout(qBound(0, settings.value("view/layout", 0).toInt(), 2));
+    value.ocr = settings.value("view/ocr", false).toBool();
     auto key =
         QKeySequence::fromString(settings.value("view/readingKey").toString(), QKeySequence::PortableText);
     if (valid(key))
@@ -17,6 +18,7 @@ ViewPrefs ViewPrefs::load() {
 void ViewPrefs::save() const {
     QSettings settings;
     settings.setValue("view/zoom", zoom);
+    settings.setValue("view/ocr", ocr);
     settings.setValue("view/layout", int(layout));
     settings.setValue("view/readingKey", key.toString(QKeySequence::PortableText));
 }
@@ -45,6 +47,7 @@ void Window::initDisplay() {
     toast->setTextFormat(Qt::PlainText);
     toast->setAttribute(Qt::WA_TransparentForMouseEvents);
     toast->hide();
+    connect(reader, &Reader::ocrStarted, toast, &QWidget::hide);
     toastTimer.setSingleShot(true);
     connect(&toastTimer, &QTimer::timeout, toast, &QWidget::hide);
     edge = new QWidget(root);
@@ -108,6 +111,10 @@ void Window::applyLayout(Layout mode) {
     layoutMode = document ? mode : Layout::Standard;
     const bool compact = layoutMode == Layout::Compact;
     const bool standard = layoutMode == Layout::Standard;
+    const int topPadding = compact ? 9 : 5;
+    const int toolPadding = compact ? 5 : 2;
+    header->layout()->setContentsMargins(15, topPadding, 15, topPadding);
+    tools->layout()->setContentsMargins(15, toolPadding, 15, toolPadding);
     autoHide.stop();
     toast->hide();
     readingShortcut->setEnabled(document);
