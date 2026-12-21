@@ -1,131 +1,138 @@
-name: Office integration
+name: Check the release archive with independent editors
 on:
   push:
     branches: [integration/office-alpha10]
 permissions:
   contents: read
-env:
-  CARGO_TERM_COLOR: never
-  ALT: alt@sha256:5edc92edf6bc866824427f05834ffff3f815974fc1cd9840e0dda2492d11ce30
+  actions: read
 jobs:
-  format:
+  archive:
     runs-on: ubuntu-24.04
+    timeout-minutes: 18
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
       - run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add rustfmt
-          cargo fmt
-          git diff | gzip | base64 | sed 's/^/FMT:/'
-          git diff --exit-code --quiet
-  checks:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
-      - run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add clippy rustfmt
-          cargo fmt
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target/debug
-          key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: office-debug-
-      - run: cargo test --locked --all-targets --no-fail-fast
-      - if: always()
-        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
-      - if: always()
+          sudo apt-get -o Acquire::Retries=2 update -qq
+          sudo apt-get install -y --no-install-recommends fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
+          python3 -m venv checker
+          checker/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: 50764750803
+          COMMIT: 5a9e7740068a27fb8f784f03e35444515c7b83ad
         run: |
-          cargo build --locked
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
-          export CORE_DIR=$PWD/target/debug QMAKE=qmake
-          python3 scripts/fetch_poi.py target/legacy-poi --legacy
-          cargo test --locked --test legacy -- --ignored --nocapture
-      - if: always()
-        run: pwsh -NoLogo -NoProfile -File scripts/check_desktop_office.ps1 -Binary target/debug/rusty-office -CheckCommands
-      - if: always()
-        run: sh scripts/validate_ooxml.sh target/debug/rusty-office
-      - if: always()
-        run: cargo test --locked --test rendering -- --ignored
-      - if: always()
-        run: CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh blue
-      - if: always()
-        run: |
-          python3 -m venv target/interop
-          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
-          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
-          RUSTY_TEST_CHARTS=$PWD/target/chart-fixture.xlsx RUSTY_TEST_OFFICE=1 CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh green
-      - if: always()
-        run: |
-          python3 -m venv target/interop
-          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
-          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
-          target/interop/bin/python scripts/interop.py target/debug/rusty-office
-          target/interop/bin/python scripts/check_edits.py target/debug/rusty-office
-          target/interop/bin/python scripts/check_formulas.py target/debug/rusty-office
-          python3 scripts/fetch_poi.py target/poi
-          target/interop/bin/python scripts/check_office_features.py target/debug/rusty-office target/poi
-          target/interop/bin/python scripts/check_templates.py target/debug/rusty-office target/poi
-          target/interop/bin/python scripts/interop.py target/debug/rusty-office target/poi --compare
-          cc -std=c11 -Wall -Werror -Iinclude tests/c_api.c -Ltarget/debug -lrusty_office -o target/c_api
-          LD_LIBRARY_PATH=target/debug target/c_api
-  package:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
-      - run: |
-          rustup update stable --no-self-update
-          rustup default stable
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target/optimized
-          key: office-alt-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: office-alt-
-      - run: |
-          sh packaging/alt104.sh
-          python3 packaging/bundle.py target/core
-      - uses: actions/cache/restore@v4
-        id: p10
-        with:
-          path: target/qt-p10.tar.zst
-          key: p10-image-${{ hashFiles('packaging/p10.Dockerfile', 'packaging/fetch_rpms.py') }}
-      - run: |
-          if [ -f target/qt-p10.tar.zst ]; then
-              zstd -dc target/qt-p10.tar.zst | docker load
-          else
-              docker build -t office-build -f packaging/p10.Dockerfile packaging
-          fi
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
-          bash packaging/desktop-ci.sh
-          python3 -m venv target/fixtures
-          target/fixtures/bin/python -m pip install openpyxl==3.1.5
-          PYTHON=target/fixtures/bin/python bash packaging/artifacts.sh
-          target/optimized/release/rusty-office info target/artifacts/example-charts.xlsx
-          target/optimized/release/rusty-office info target/artifacts/example-review.docx
-          dotnet run --project scripts/validate-ooxml -c Release -- target/artifacts/*.docx target/artifacts/*.xlsx
-      - uses: actions/upload-artifact@v4
-        with:
-          name: office-beta1
-          path: target/artifacts/*
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .head_sha)" = 50431c2a6f2a42ba4597df04cc4d81710d9f44fb
+          for n in {1..70}; do
+            result=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.name=="package") | .conclusion')
+            if test "$result" = "success"; then break; fi
+            if test "$result" = "failure" || test "$result" = "cancelled"; then exit 1; fi
+            sleep 12
+          done
+          gh run download "$RUN" --name office-beta1 --dir archive
+          cd archive
+          sha256sum --check SHA256SUMS.txt
+          test "$(unzip -z Rusty-office-0.9.0-beta.1.zip | tail -1)" = "$COMMIT"
+          tar xf Rusty-office-0.9.0-beta.1-linux-x86_64.tar.gz
+          ../checker/bin/python - <<'PY'
+          from pathlib import Path
+          import tempfile, subprocess, json, glob
+          from docx import Document
+          from openpyxl import load_workbook, Workbook
+          from openpyxl.worksheet.datavalidation import DataValidation
+          from openpyxl.formatting.rule import ColorScaleRule
+          from zipfile import ZipFile
+          from xml.etree import ElementTree as ET
+          
+          cli = Path(glob.glob('Rusty-office-*-linux-x86_64/rusty-office')[0]).absolute()
+          def run(op,*args,body=None):
+              cmd=[cli,op,*args]
+              if body is not None: cmd.append('-')
+              return subprocess.run(cmd, input=json.dumps(body).encode() if body else None, check=True, stdout=subprocess.PIPE).stdout
+          
+          def pdf(file):
+              args=['libreoffice','-env:UserInstallation='+Path('profile').resolve().as_uri(),'--headless','--nologo','--norestore','--convert-to','pdf',file]
+              subprocess.run(args,check=True,timeout=80)
+              name=Path(file).with_suffix('.pdf')
+              assert name.is_file()
+              text=subprocess.check_output(['pdftotext','-layout',name,'-']).decode()
+              print(name,repr(text[:500]))
+              return text
+          
+          def as_new(source,dest,template):
+              run('make-template',source,template)
+              run('from-template',template,dest)
+          
+          d=Document()
+          p=d.add_paragraph()
+          p.add_run('Order ').bold=True
+          p.add_run('310')
+          d.add_table(1,1).cell(0,0).text='Product'
+          d.sections[0].header.paragraphs[0].text='Original header'
+          d.save('in.docx')
+          as_new('in.docx','letter.docx','form.dotx')
+          run('edit','letter.docx','formatted.docx',body={'op':'word','edits':[
+              {'op':'patch_text','paragraph':0,'from':'Order 310','text':'Order 311'},
+              {'op':'patch_format','paragraph':0,'from':'Order 311','spans':[{'start':6,'end':9,'font':{'italic':True}}]},
+              {'op':'patch_cell_format','table':0,'row':0,'column':0,'from':'Product','spans':[{'start':0,'end':7,'font':{'underline':True}}]}]})
+          run('edit','formatted.docx','out.docx',body={'op':'word','edits':[{'op':'patch_link','paragraph':0,'from':'Order 311','start':6,'end':9,'url':'https://example.org/order?id=311&lang=ru'}]})
+          run('edit','out.docx','review.docx',body={'op':'word','edits':[{'op':'patch_comment','paragraph':0,'from':'Order 311','start':0,'end':5,'id':2,'text':'Please verify','author':'Review'}]})
+          d=Document('review.docx')
+          assert d.comments.get(2).text == 'Please verify'
+          assert d.paragraphs[0].runs[0].bold and d.tables[0].cell(0,0).paragraphs[0].runs[0].underline
+          h=d.paragraphs[0].hyperlinks[0]
+          assert h.runs[0].italic and h.address.endswith('?id=311&lang=ru') and h.text=='311'
+          t=pdf('review.docx')
+          assert all(x in t for x in ['Original header','Order 311','Product'])
+          b=Workbook()
+          tab=b.active
+          tab.title='Sales'
+          for r in [['Region','Cost'],['North',198],['South',123],['North',213],['Visible','=SUBTOTAL(9,B2:B4)'],['Total','=SUM(B2:B4)']]:
+              tab.append(r)
+          tab.column_dimensions['A'].width=24
+          tab.column_dimensions['B'].width=20
+          v=DataValidation(type='list',formula1='"North,South"',allow_blank=True)
+          tab.add_data_validation(v)
+          v.add('A2:A4')
+          tab.conditional_formatting.add('B2:B4',ColorScaleRule(start_type='min',start_color='FFF2F2',end_type='max',end_color='67DE77'))
+          b.save('in.xlsx')
+          as_new('in.xlsx','sheet.xlsx','form.xltx')
+          run('edit','sheet.xlsx','calc.xlsx',body={'op':'excel','edits':[{'sheet':'Sales','at':'B2','values':[[200]]}]})
+          run('edit','calc.xlsx','sorted.xlsx',body={'op':'sort_range','sheet':'Sales','range':'A1:B4','column':2,'header':True,'descending':True})
+          run('edit','sorted.xlsx','report.xlsx',body={'op':'change_layout','sheet':'Sales','changes':[{'action':'auto_filter','range':'A1:B4','filters':[{'column':1,'values':['North']}]}]})
+          s=load_workbook('report.xlsx',data_only=True).active
+          print('Totals',s['B5'].value,s['B6'].value)
+          assert s['B5'].value==413 and s['B6'].value==536 and s.row_dimensions[4].hidden and s['B2'].value==213
+          assert len(s.data_validations.dataValidation)==len(s.conditional_formatting)==1
+          t=pdf('report.xlsx')
+          assert '413' in t and '536' in t and 'South' not in t and 'North' in t
+          print('Word and spreadsheet template edits, hyperlinks, filters, totals, validation and PDF output passed')
+          run('edit','example-charts.xlsx','ledger.xlsx',body={'op':'sort_range','sheet':'Реестр','range':'A1:D7','column':3,'header':True,'descending':False})
+          ledger=load_workbook('ledger.xlsx')
+          register=ledger['Реестр']
+          assert len(ledger.active._charts)==3 and register['A2'].value==212 and register['A7'].value==210
+          assert register.auto_filter.ref=='A1:D7' and len(register.data_validations.dataValidation)==1
+          letter=Document('example-review.docx')
+          assert len(letter.comments)==1 and next(iter(letter.comments)).author=='Анна'
+          print('Release examples: annotations, sort, charts and data validation OK')
+          tracked = 'example-tracked.docx'
+          edits = json.loads(run('query',tracked,body={'op':'review_changes'}))['result']
+          assert [e['text'] for e in edits]==['июнь','июль'],edits
+          for accept, month in [(True, 'июль'),(False, 'июнь')]:
+              local = f'order-{month}.docx'
+              run('edit',tracked,local,body={'op':'review_decision','accept':accept})
+              assert month in Document(local).paragraphs[1].text
+              assert month in pdf(local)
+          book = load_workbook('example-column.xlsx')
+          bar, = book['Заказы']._charts
+          assert [n.v for n in bar.series[0].val.numRef.numCache.pt]==[30,24]
+          assert 'Заказы по месяцам' in ' '.join(pdf('example-column.xlsx').split())
+          pivot = load_workbook('example-pivot.xlsx')['Отчёт']
+          assert len(pivot._pivots)==1 and pivot['B4'].value == 54, list(pivot.values)
+          run('edit','example-pivot.xlsx','new.xlsx',body={'op':'excel','edits':[{'sheet':'Заказы','at':'B2','values':[[10]]}]})
+          run('edit','new.xlsx','refreshed.xlsx',body={'op':'refresh_pivot','sheet':'Отчёт'})
+          pivot = load_workbook('refreshed.xlsx')['Отчёт']
+          assert len(pivot._pivots)==1 and pivot['B4'].value==34, list(pivot.values)
+          assert '34' in pdf('refreshed.xlsx')
+          print('Updated release samples: revision decisions, chart series and live pivot cache refresh passed')
+          PY
