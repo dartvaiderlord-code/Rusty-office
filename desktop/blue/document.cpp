@@ -1,5 +1,6 @@
 #include "document.h"
 #include "equation.h"
+#include "wordstyles.h"
 #include "office.h"
 
 // Keep page settings in the document so they participate in native Qt undo.
@@ -236,9 +237,9 @@ Array WordDraft::encodedPictures() const {
     return result;
 }
 
-WordData readWord(Engine &engine, const QString &path) {
+WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
     WordData data;
-    data.info = engine.open(path, "docx");
+    data.info = engine.open(path, "docx", asTemplate);
     if (path.isEmpty())
         return data;
     if (data.info["comments"].toInt() > 0)
@@ -262,6 +263,7 @@ WordData readWord(Engine &engine, const QString &path) {
     data.info["page"] = page;
     auto lists = numbering(zip.part("word/numbering.xml", 4 << 20));
     InlinePictures pictures(zip, data.images);
+    const WordStyles styles(zip);
     int count = data.info["paragraphs"].toInt(), p = 0, t = 0;
     Array paragraphs;
     QXmlStreamReader stream(zip.part("word/document.xml", 64 << 20));
@@ -271,44 +273,35 @@ WordData readWord(Engine &engine, const QString &path) {
             continue;
         if (stream.name() == "tbl") {
             auto rows = engine.request({{"op", "table"}, {"index", t++}});
-            data.blocks.append(Obj{{"table", rows}});
-            stream.skipCurrentElement();
+            auto details = styles.table(stream, rows.toArray());
+            data.blocks.append(Obj{{"table", rows}, {"cells", details}});
         } else if (stream.name() == "p" && p < count) {
             if (p % 10000 == 0)
                 paragraphs = engine.request({{"op", "paragraphs"}, {"start", p}, {"count", 10000}}).toArray();
             auto para = paragraphs.at(p++ % 10000).toObject();
-            const auto ns = stream.namespaceUri().toString();
-            int depth = 1, offset = 0;
             Array placements;
-            while (depth && !stream.atEnd()) {
-                stream.readNext();
-                if (stream.isEndElement())
-                    --depth;
-                if (!stream.isStartElement())
-                    continue;
-                ++depth;
-                auto attrs = stream.attributes();
-                if (stream.namespaceUri() == ns && stream.name() == "drawing") {
-                    pictures.read(stream, offset, placements);
-                    --depth;
-                    continue;
+            auto layout = styles.read(stream, para["text"].toString(), [&](QXmlStreamReader &xml, int at) {
+                pictures.read(xml, at, placements);
+            });
+            if (!layout.isEmpty()) {
+                auto props = layout["format"].toObject();
+                auto format = para["format"].toObject();
+                for (auto it = props.begin(); it != props.end(); ++it)
+                    format.insert(it.key(), it.value());
+                para["format"] = format;
+                if (props.contains("align"))
+                    para["alignment"] = props.value("align");
+                if (props.contains("page_break_before"))
+                    para["page_break_before"] = props.value("page_break_before");
+                if (props.contains("list") && props["list"] != "0")
+                    para["numbered"] = lists.value(props.value("list").toString());
+                if (para["equations"].toArray().isEmpty()) {
+                    para["text"] = layout.value("text");
+                    para["runs"] = layout.value("runs");
+                    if (!placements.isEmpty())
+                        para["pictures"] = placements;
                 }
-                if (stream.namespaceUri() == ns && stream.name() == "t") {
-                    offset += stream.readElementText(QXmlStreamReader::SkipChildElements).size();
-                    --depth;
-                    continue;
-                }
-                if (stream.namespaceUri() == ns && ((stream.name() == "tab" && !attrs.hasAttribute("w:val")) ||
-                                                     stream.name() == "br" || stream.name() == "cr"))
-                    ++offset;
-                if (stream.name() == "numId")
-                    para["numbered"] = lists.value(attrs.value("w:val").toString());
-                if (stream.name() == "spacing" && attrs.value("w:lineRule") == "auto")
-                    para["spacing"] = attrs.value("w:line").toInt() / 240.;
             }
-            if (!placements.isEmpty() && offset == para["text"].toString().size() &&
-                para["equations"].toArray().isEmpty())
-                para["pictures"] = placements;
             data.blocks.append(para);
         }
     }
@@ -329,8 +322,23 @@ QTextTableFormat tableStyle() {
     return style;
 }
 
+const QMap<QString, QColor> &wordHighlights() {
+    static const QMap<QString, QColor> palette{
+        {"black", "#000000"}, {"blue", "#0000ff"}, {"cyan", "#00ffff"}, {"green", "#00ff00"},
+        {"magenta", "#ff00ff"}, {"red", "#ff0000"}, {"yellow", "#ffff00"}, {"white", "#ffffff"},
+        {"darkBlue", "#000080"}, {"darkCyan", "#008080"}, {"darkGreen", "#008000"},
+        {"darkMagenta", "#800080"}, {"darkRed", "#800000"}, {"darkYellow", "#808000"},
+        {"darkGray", "#808080"}, {"lightGray", "#c0c0c0"}};
+    return palette;
+}
+
 QTextCharFormat character(Obj run) {
     QTextCharFormat f;
+    if (!run.value("href").toString().isEmpty()) {
+        f.setAnchor(true);
+        f.setAnchorHref(run.value("href").toString());
+        f.setProperty(paragraph::LinkId, run.value("link_id").toString());
+    }
     if (run["family"].isString())
         f.setFontFamily(run["family"].toString());
     if (run["points"].isDouble())
@@ -351,8 +359,9 @@ QTextCharFormat character(Obj run) {
         f.setFontCapitalization(QFont::AllUppercase);
     else if (run["small_caps"].toBool())
         f.setFontCapitalization(QFont::SmallCaps);
-    if (run["highlight"] == "yellow")
-        f.setBackground(Qt::yellow);
+    const auto highlight = wordHighlights().value(run["highlight"].toString());
+    if (highlight.isValid())
+        f.setBackground(highlight);
     return f;
 }
 
@@ -380,8 +389,40 @@ void displayWord(QTextDocument *doc, const WordData &data) {
             auto table = c.insertTable(rows.size(), rows.first().toArray().size(), style);
             for (int i = 0; i < rows.size(); ++i) {
                 auto cells = rows.at(i).toArray();
-                for (int j = 0; j < cells.size(); ++j)
-                    table->cellAt(i, j).firstCursorPosition().insertText(cells.at(j).toString());
+                auto details = block["cells"].toArray().at(i).toArray();
+                for (int j = 0; j < cells.size() && j < table->columns(); ++j) {
+                    auto cell = table->cellAt(i, j);
+                    auto properties = details.at(j).toObject();
+                    QColor fill("#" + properties["fill"].toString());
+                    if (fill.isValid()) {
+                        auto cellStyle = cell.format();
+                        cellStyle.setBackground(fill);
+                        cell.setFormat(cellStyle);
+                    }
+                    auto cursor = cell.firstCursorPosition();
+                    const auto format = properties["format"].toObject();
+                    auto align = format.value("align").toString();
+                    auto fmt = cursor.blockFormat();
+                    if (align == "center")
+                        fmt.setAlignment(Qt::AlignHCenter);
+                    else if (align == "right")
+                        fmt.setAlignment(Qt::AlignRight);
+                    else if (align == "justify")
+                        fmt.setAlignment(Qt::AlignJustify);
+                    if (format.contains("before_pt"))
+                        fmt.setTopMargin(format.value("before_pt").toDouble() / .75);
+                    if (format.contains("after_pt"))
+                        fmt.setBottomMargin(format.value("after_pt").toDouble() / .75);
+                    cursor.setBlockFormat(fmt);
+                    const auto runs = properties["runs"].toArray();
+                    if (runs.isEmpty())
+                        cursor.insertText(cells.at(j).toString());
+                    else
+                        for (auto entry : runs) {
+                            auto run = entry.toObject();
+                            cursor.insertText(run["text"].toString(), character(run));
+                        }
+                }
             }
             c.setPosition(table->lastPosition() + 1);
             list = nullptr;
@@ -405,7 +446,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
         fmt.setRightMargin(format["right_pt"].toDouble() * 4 / 3);
         auto align = block["alignment"].toString();
         if (align == "center")
-            fmt.setAlignment(Qt::AlignCenter);
+            fmt.setAlignment(Qt::AlignHCenter);
         if (align == "right")
             fmt.setAlignment(Qt::AlignRight);
         if (align == "justify")
@@ -485,8 +526,11 @@ Obj fontInfo(QTextCharFormat fmt) {
         font["all_caps"] = true;
     if (fmt.fontCapitalization() == QFont::SmallCaps)
         font["small_caps"] = true;
-    if (fmt.background().style() != Qt::NoBrush && fmt.background().color() == QColor(Qt::yellow))
-        font["highlight"] = "yellow";
+    if (fmt.background().style() != Qt::NoBrush) {
+        const auto name = wordHighlights().key(fmt.background().color());
+        if (!name.isEmpty())
+            font["highlight"] = name;
+    }
     return font;
 }
 
@@ -505,7 +549,7 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
     edits.prepend(Obj{{"op", "page_setup"}, {"setup", setup}});
     if (numbers)
         edits.append(Obj{{"op", "page_numbers"}, {"total", true}, {"prefix", "Стр. "}, {"align", "right"}});
-    int index = 0;
+    int index = 0, tableIndex = 0;
     auto root = doc->rootFrame();
     for (auto it = root->begin(); !it.atEnd(); ++it) {
         if (auto table = qobject_cast<QTextTable *>(it.currentFrame())) {
@@ -518,14 +562,20 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
                     range.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
                     if (range.selectedText().contains(QChar::ObjectReplacementCharacter))
                         throw QString("Перенесите рисунки и уравнения за пределы таблицы перед сохранением.");
-                    cells.append(range.selectedText().replace(QChar::ParagraphSeparator, '\n'));
+                    const auto text = range.selectedText();
+                    if (!text.contains(QChar::ParagraphSeparator) && !text.contains(QChar::LineSeparator))
+                        draft.formatCell(cell.firstCursorPosition().block(), tableIndex, i, j);
+                    cells.append(QString(text).replace(QChar::ParagraphSeparator, '\n'));
                 }
                 rows.append(cells);
             }
             edits.append(Obj{{"op", "table"}, {"rows", rows}});
+            ++tableIndex;
             continue;
         }
         auto block = it.currentBlock();
+        if (!patchLinks({}, wordLinks(block), index, block.text(), draft.links))
+            throw QString("Разместите ссылки в обычных абзацах без рисунков и уравнений.");
         auto fmt = block.blockFormat();
         auto align = fmt.alignment();
         QString side = align & Qt::AlignHCenter   ? "center"
@@ -629,107 +679,4 @@ int paragraph::level(const QString &style) {
     static const QRegularExpression heading("^(?:Heading|Заголовок) *([1-9])$",
                                             QRegularExpression::CaseInsensitiveOption);
     return heading.match(style).captured(1).toInt();
-}
-
-WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
-    for (auto it = doc->rootFrame()->begin(); !it.atEnd(); ++it) {
-        Block b;
-        if (auto table = qobject_cast<QTextTable *>(it.currentFrame())) {
-            b.columns = table->columns();
-            b.format = table->formatIndex();
-            b.index = table->format().property(paragraph::Source).toInt() - 1;
-            for (int i = 0; i < table->rows(); ++i)
-                for (int j = 0; j < b.columns; ++j) {
-                    auto cell = table->cellAt(i, j);
-                    auto range = cell.firstCursorPosition();
-                    range.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
-                    b.pieces.append(range.selectedText());
-                    // A plain cell text patch cannot carry new character or
-                    // paragraph formatting. Record run boundaries by format.
-                    for (auto block = range.document()->findBlock(cell.firstPosition());
-                         block.isValid() && block.position() <= cell.lastPosition(); block = block.next()) {
-                        b.formats.append(-1);
-                        b.formats.append(block.blockFormatIndex());
-                        int previous = -1;
-                        for (auto f = block.begin(); !f.atEnd(); ++f) {
-                            int format = f.fragment().charFormatIndex();
-                            if (previous != format)
-                                b.formats.append(format);
-                            previous = format;
-                        }
-                    }
-                }
-        } else {
-            auto block = it.currentBlock();
-            auto fmt = block.blockFormat();
-            b.index = fmt.intProperty(paragraph::Source) - 1;
-            b.format = block.blockFormatIndex();
-            b.defaultFont = block.charFormatIndex();
-            if (auto list = block.textList())
-                b.list = list->formatIndex();
-            for (auto f = block.begin(); !f.atEnd(); ++f) {
-                auto fragment = f.fragment();
-                // Inserting into the middle of a run can split Qt's storage
-                // without changing formatting. Compare visible spans only.
-                int format = fragment.charFormatIndex();
-                if (!b.formats.isEmpty() && b.formats.last() == format)
-                    b.pieces.last().append(fragment.text());
-                else {
-                    b.pieces.append(fragment.text());
-                    b.formats.append(format);
-                }
-            }
-        }
-        blocks.append(std::move(b));
-    }
-}
-
-std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
-    if (setup != next.setup || blocks.size() != next.blocks.size())
-        return {};
-    Array edits;
-    for (int i = 0; i < blocks.size(); ++i) {
-        const auto &a = blocks.at(i);
-        const auto &b = next.blocks.at(i);
-        if (a.index != b.index || a.format != b.format || a.list != b.list || a.columns != b.columns)
-            return {};
-        if (a.columns) {
-            if (a.pieces.size() != b.pieces.size() || a.formats != b.formats)
-                return {};
-            for (int j = 0; j < a.pieces.size(); ++j) {
-                const auto &from = a.pieces.at(j);
-                const auto &text = b.pieces.at(j);
-                if (from != text) {
-                    if (a.index < 0 || from.contains(QChar::ParagraphSeparator) ||
-                        text.contains(QChar::ParagraphSeparator))
-                        return {};
-                    edits.append(Obj{{"op", "patch_cell"}, {"table", a.index}, {"row", j / a.columns},
-                                     {"column", j % a.columns}, {"from", from}, {"text", text}});
-                }
-            }
-            continue;
-        }
-        // Removing the entire text from one formatted run leaves no fragment.
-        const bool erased = b.formats.isEmpty() && a.formats.size() == 1;
-        const bool filled = a.formats.isEmpty() && b.formats.size() == 1 &&
-                            b.formats.first() == a.defaultFont;
-        if (a.formats != b.formats && !erased && !filled)
-            return {};
-        if (a.pieces == b.pieces)
-            continue;
-        auto from = a.pieces.join(QString());
-        auto text = b.pieces.join(QString());
-        if (a.index < 0 || from.contains(QChar::ObjectReplacementCharacter) ||
-            text.contains(QChar::ObjectReplacementCharacter) || text.contains(QChar::LineSeparator))
-            return {};
-        Obj patch{{"op", "patch_text"}, {"paragraph", a.index}, {"from", from}, {"text", text}};
-        if (a.pieces.size() > 1) {
-            Array fragments;
-            for (int j = 0; j < a.pieces.size(); ++j)
-                fragments.append(Array{a.pieces.at(j), b.pieces.at(j)});
-            patch["fragments"] = fragments;
-        }
-        edits.append(patch);
-    }
-    return edits;
 }

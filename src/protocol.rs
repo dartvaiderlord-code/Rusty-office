@@ -150,6 +150,8 @@ impl Session {
                     info["footer"] = json!(doc.footer_text());
                 } else {
                     info["sheets"] = json!(self.workbook()?.sheet_names());
+                    info["requires_excel_recalc"] =
+                        json!(excel::requires_excel_recalc(self.bytes())?);
                 }
                 info
             }
@@ -215,7 +217,7 @@ impl Session {
                 at,
                 rows,
                 columns,
-            } => excel::range(self.workbook()?, &sheet, &at, rows, columns)?,
+            } => self.sheet_range(&sheet, &at, rows, columns)?,
             Request::Undo { revision } => {
                 self.check(revision)?;
                 self.undo()?;
@@ -255,6 +257,12 @@ impl Session {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FileRequest {
     NewWord,
+    FromTemplate {
+        path: PathBuf,
+    },
+    SaveTemplate {
+        path: PathBuf,
+    },
     ConfigureRendering {
         settings: crate::render::Settings,
     },
@@ -298,6 +306,8 @@ pub fn file_command(session: &mut Option<Session>, req: FileRequest) -> Result<V
         FileRequest::ConfigureRendering { settings } => {
             active(session)?.configure_rendering(settings)?
         }
+        FileRequest::FromTemplate { path } => *session = Some(Session::from_template(path)?),
+        FileRequest::SaveTemplate { path } => active(session)?.as_template()?.save(path)?,
         FileRequest::NewWord => *session = Some(Session::new_word()?),
         FileRequest::NewExcel { sheets } => *session = Some(Session::new_excel(&sheets)?),
         FileRequest::ImportLegacy { path } => *session = Some(Session::import_legacy(path)?),

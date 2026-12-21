@@ -126,9 +126,49 @@ impl Align {
     }
 }
 
+/// A non-empty half-open range of Unicode scalar offsets in a Word paragraph.
+/// Only the supplied font properties are overwritten.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormatSpan {
+    pub start: usize,
+    pub end: usize,
+    pub font: Font,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Insert, retarget or remove a hyperlink after text and formatting.
+    PatchLink {
+        paragraph: usize,
+        from: String,
+        start: usize,
+        end: usize,
+        url: Option<String>,
+        expected_url: Option<String>,
+    },
+    /// Apply direct formatting to the original XML after guarded text edits.
+    PatchFormat {
+        paragraph: usize,
+        from: String,
+        #[serde(default)]
+        spans: Vec<FormatSpan>,
+        format: Option<ParagraphFormat>,
+        style: Option<String>,
+        page_break: Option<bool>,
+    },
+    PatchCellFormat {
+        table: usize,
+        row: usize,
+        column: usize,
+        from: String,
+        #[serde(default)]
+        spans: Vec<FormatSpan>,
+        format: Option<ParagraphFormat>,
+        style: Option<String>,
+        page_break: Option<bool>,
+    },
     /// Guarded replacement in the original XML, indexed like the paragraphs query.
     PatchText {
         paragraph: usize,
@@ -329,13 +369,17 @@ fn decorate(
 
 pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
     if edits.iter().any(is_patch) {
-        return Err(invalid("text patches require a package session"));
+        return Err(invalid("Word patches require a package session"));
     }
     let mut results = Vec::with_capacity(edits.len());
     for edit in edits {
         let mut result = Value::Null;
         match edit {
-            Edit::PatchText { .. } | Edit::PatchCell { .. } => unreachable!(),
+            Edit::PatchText { .. }
+            | Edit::PatchCell { .. }
+            | Edit::PatchFormat { .. }
+            | Edit::PatchCellFormat { .. }
+            | Edit::PatchLink { .. } => unreachable!(),
             Edit::Paragraph {
                 text,
                 style,

@@ -189,6 +189,63 @@ def check_refusal(path, output, request, diagnostic):
     print(path.name, "edit declined:", diagnostic)
 
 
+def check_matrix(source, edited, report):
+    # The matrix workbook has scalar formulas, single-cell CSEs and
+    # multi-row output ranges. A write to Z100 touches none of their inputs.
+    assert report["coverage"] == "partial" and report["requires_excel_recalc"]
+    assert report["caches_invalidated"] == 0
+    assert json.loads(cli("info", edited))["result"]["requires_excel_recalc"]
+    key = "xl/worksheets/sheet1.xml"
+    before, after = parts(source), parts(edited)
+    assert before.keys() == after.keys()
+    for name in before.keys() - {key, "xl/workbook.xml"}:
+        assert before[name] == after[name], name
+    original = ET.fromstring(before[key])
+    saved = ET.fromstring(after[key])
+    formulas = [f for f in original.findall(".//{*}f") if f.get("t") == "array"]
+    assert len(formulas) == 32
+    assert len(saved.findall(".//{*}f")) == len(original.findall(".//{*}f"))
+    cells = {c.get("r"): c for c in saved.findall(".//{*}c")}
+    for cell in original.findall(".//{*}c"):
+        check = cells[cell.get("r")]
+        assert cell.get("t") == check.get("t") and cell.findtext("{*}v") == check.findtext("{*}v")
+        formula = cell.find("{*}f")
+        if formula is not None:
+            current = check.find("{*}f")
+            assert current is not None and current.attrib == formula.attrib and current.text == formula.text
+    calc = ET.fromstring(after["xl/workbook.xml"]).find("{*}calcPr")
+    assert calc.get("fullCalcOnLoad") == calc.get("forceFullCalc") == "1"
+    assert calc.get("calcCompleted") == "0"
+    assert openpyxl.load_workbook(edited, data_only=True).active["H114"].value == -3
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "updated.xlsx"
+        body = {"op": "excel", "edits": [
+            {"sheet": "Sheet1", "at": "B" + str(row), "values": [[2]]}
+            for row in (102, 106, 110, 114, 118)]}
+        report = json.loads(cli("edit", edited, target, request=body))["result"]
+        assert report["requires_excel_recalc"] and report["caches_invalidated"] == 0
+        assert report["caches_updated"] == 37
+        values = openpyxl.load_workbook(target, data_only=True).active
+        assert values["B114"].value == 2 and values["Z100"].value == "Rusty-office"
+        expected = {
+            "H102": 3, "I102": 4, "H103": 4, "I103": 6,
+            "H106": 2, "I106": 2, "H107": 2, "I107": 3,
+            "H110": 2, "H114": 1.5, "I114": -1, "H115": -1, "I115": 1,
+            "H118": 6, "I118": 10, "H119": 8, "I119": 13,
+        }
+        for address, result in expected.items():
+            assert abs(values[address].value - result) < 1e-10, (address, values[address].value)
+        assert values["J114"].value == values["I116"].value == "#N/A"
+        assert openpyxl.load_workbook(target).active["H114"].value.text == "=MINVERSE(B114:C115)"
+        uncertain = Path(tmp) / "uncertain.xlsx"
+        body = {"op": "excel", "edits": [{"sheet": "Sheet1", "at": "B114", "values": [["text"]]}]}
+        report = json.loads(cli("edit", target, uncertain, request=body))["result"]
+        assert report["requires_excel_recalc"] and report["caches_invalidated"] > 0
+        values = openpyxl.load_workbook(uncertain, data_only=True).active
+        assert values["H114"].value is None and values["I115"].value is None
+    print("CSE, MMULT, MINVERSE, MDETERM, TRANSPOSE, addition, invalidation and recalc flags OK")
+
+
 def corpus(root, folder):
     failures = []
     for path in sorted(folder.glob("*")):
@@ -212,12 +269,9 @@ def corpus(root, folder):
                 assert info["read_only"]
                 check_refusal(path, output, request, "read-only")
                 continue
+            report = json.loads(cli("edit", path, output, request=request))["result"]
             if path.name == "MatrixFormulaEvalTestData.xlsx":
-                # Known unsupported array publication. Detect regressions in the
-                # refusal path and revisit the fixture when support lands.
-                check_refusal(path, output, request, "Calculation deferred")
-                continue
-            cli("edit", path, output, request=request)
+                check_matrix(path, output, report)
             assert json.loads(cli("info", output))["result"]["format"] == info["format"]
             old, new = parts(path), parts(output)
             if path.suffix == ".docx":
@@ -348,6 +402,10 @@ def backup(root):
 with tempfile.TemporaryDirectory() as tmp:
     if len(sys.argv) > 2:
         corpus(Path(tmp), Path(sys.argv[2]))
+        if sys.argv[3:] == ["--compare"]:
+            project = Path(__file__).with_name("validate-ooxml")
+            subprocess.run(["dotnet", "run", "--project", project, "-c", "Release", "--",
+                            "--compare", sys.argv[2], tmp], check=True)
     else:
         word(Path(tmp))
         word_spacing(Path(tmp))

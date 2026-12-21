@@ -1,3 +1,4 @@
+#include "../common/template_test.h"
 #include "../common/ribbon_test.h"
 #include <QTest>
 #include <zip.h>
@@ -35,7 +36,7 @@ class BlueTest {
  <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>
  </a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
  <w:r><w:t>End</w:t></w:r></w:p>
- <w:p><w:r><w:t>Report</w:t></w:r></w:p><w:sectPr/></w:body></w:document>)xml";
+ <w:p><w:pPr><w:pStyle w:val="Statement"/></w:pPr><w:r><w:t>Report</w:t></w:r></w:p><w:sectPr/></w:body></w:document>)xml";
         int start = xml.indexOf("<w:r><w:drawing>");
         int end = xml.indexOf("</w:drawing></w:r>") + int(strlen("</w:drawing></w:r>"));
         auto linked = xml.mid(start, end - start);
@@ -47,14 +48,23 @@ class BlueTest {
               <Default Extension="xml" ContentType="application/xml"/>
               <Default Extension="png" ContentType="image/png"/>
               <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+              <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
               </Types>)xml"},
             {"_rels/.rels", R"xml(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
               <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
               </Relationships>)xml"},
             {"word/_rels/document.xml.rels", R"xml(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
               <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/tile.png"/>
+              <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
               <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" TargetMode="External" Target="https://example.invalid/tile.png"/>
               </Relationships>)xml"},
+            {"word/styles.xml", R"xml(<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:style w:type="paragraph" w:styleId="Base"><w:name w:val="Base"/>
+                <w:rPr><w:b/><w:color w:val="228844"/></w:rPr>
+              </w:style>
+              <w:style w:type="paragraph" w:styleId="Statement"><w:name w:val="Statement"/>
+                <w:basedOn w:val="Base"/><w:pPr><w:jc w:val="center"/></w:pPr><w:rPr><w:sz w:val="30"/></w:rPr>
+              </w:style></w:styles>)xml"},
             {"word/document.xml", xml}, {"word/media/tile.png", png}};
         auto zip = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_EXCL, nullptr);
         REQUIRE(zip);
@@ -82,13 +92,14 @@ public:
                 box->button(QMessageBox::Yes)->click();
                 return;
             }
-            qFatal("Unexpected dialog: %s", qPrintable(box->text()));
+            qFatal("Unexpected dialog for %s: %s", qPrintable(win.path), qPrintable(box->text()));
         });
         dialogs.start(40);
         auto file = tmp.filePath("Протокол.docx");
         win.start({});
         win.resize(1240, 820);
         checkRibbonGeometry(win);
+        checkTemplate(win);
         QTest::qWait(100);
         QTest::keyClicks(win.paper, "Alpha");
         REQUIRE(win.edit->toPlainText() == "Alpha");
@@ -149,7 +160,10 @@ public:
         QTextCharFormat newFont;
         newFont.setFontWeight(QFont::Bold);
         cell.mergeCharFormat(newFont);
-        REQUIRE(win.needsCopy());
+        REQUIRE(!win.needsCopy());
+        changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 1);
+        REQUIRE(changes->first().toObject()["op"] == "patch_cell_format");
         win.history(false);
         cell = win.edit->document()->find("Карандаши");
         cell.insertText("Ручки");
@@ -159,9 +173,172 @@ public:
         REQUIRE(readWord(engine, copy).info["footer"] == "Отдел снабжения");
         auto rows = engine.request({{"op", "table"}, {"index", 0}}).toArray();
         REQUIRE(rows.at(2).toArray().at(0) == "Ручки");
+        // Combine text, run and paragraph edits without losing embedded parts.
+        auto title = win.edit->document()->find("встрече");
+        REQUIRE(!title.isNull());
+        QTextCharFormat accent;
+        accent.setFontItalic(true);
+        accent.setBackground(wordHighlights()["cyan"]);
+        title.mergeCharFormat(accent);
+        QTextBlockFormat props;
+        props.setProperty(paragraph::KeepNext, true);
+        props.setBottomMargin(16.);
+        props.setAlignment(Qt::AlignRight);
+        title.mergeBlockFormat(props);
+        cell = win.edit->document()->find("Ручки");
+        REQUIRE(!cell.isNull());
+        cell.mergeCharFormat(newFont);
+        auto copy2 = tmp.filePath("Оформление.docx");
+        REQUIRE(win.saveFile(copy2) && win.source);
+        REQUIRE(win.openFile(copy2));
+        auto styled = win.edit->document()->find("встрече");
+        REQUIRE(!styled.isNull() && styled.charFormat().fontItalic());
+        REQUIRE(styled.charFormat().background().color() == QColor(Qt::cyan));
+        REQUIRE(styled.blockFormat().boolProperty(paragraph::KeepNext));
+        REQUIRE(styled.blockFormat().alignment() & Qt::AlignRight);
+        REQUIRE(qAbs(styled.blockFormat().bottomMargin() - 16.) < .1);
+        REQUIRE(win.edit->document()->find("Ручки").charFormat().font().bold());
+        REQUIRE(win.metadata["footer"] == "Отдел снабжения");
+        REQUIRE(win.metadata["comment_entries"].toArray().first().toObject()["author"] == "Анна");
         REQUIRE(readWord(engine, original).info["tables"].toInt() == 1);
         REQUIRE(engine.request({{"op", "table"}, {"index", 0}}).toArray().at(2).toArray().at(0)
                 == "Карандаши");
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText("📦 Груз");
+        auto cargo = tmp.filePath("Заказ.docx");
+        REQUIRE(win.saveFile(cargo) && win.openFile(cargo));
+        auto cargoText = win.edit->document()->find("Груз");
+        REQUIRE(!cargoText.isNull());
+        cargoText.mergeCharFormat(accent);
+        changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 1);
+        auto span = changes->first().toObject()["spans"].toArray().first().toObject();
+        REQUIRE(span["start"].toInt() == 2 && span["end"].toInt() == 6);
+        auto cargoCopy = tmp.filePath("Заказ с пометкой.docx");
+        REQUIRE(win.saveFile(cargoCopy) && win.source && win.openFile(cargoCopy));
+        REQUIRE(win.edit->document()->find("Груз").charFormat().fontItalic());
+        REQUIRE(!win.edit->document()->find("📦").charFormat().fontItalic());
+        // Trigger the actual menu commands with Qt's offscreen file dialog.
+        auto templatePath = tmp.filePath("Бланк.dotx");
+        auto templateAction = [&](const QString &label) {
+            QAction *command = nullptr;
+            for (auto action : win.files->actions())
+                if (action->text() == label)
+                    command = action;
+            REQUIRE(command && command->isEnabled());
+            QTimer::singleShot(100, &win, [&] {
+                auto dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                REQUIRE(dialog);
+                dialog->setDirectory(tmp.path());
+                dialog->selectFile(QFileInfo(templatePath).fileName());
+                if (auto input = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                    input->setText(templatePath);
+                REQUIRE(QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection));
+            });
+            command->trigger();
+        };
+        auto pending = win.edit->document()->find("Груз");
+        pending.mergeCharFormat(newFont);
+        REQUIRE(win.modified);
+        templateAction("Сохранить как шаблон…");
+        REQUIRE(win.modified && win.path == cargoCopy);
+        QFile pattern(templatePath);
+        REQUIRE(pattern.open(QIODevice::ReadOnly));
+        const auto patternBytes = pattern.readAll();
+        REQUIRE(!patternBytes.isEmpty());
+        pattern.close();
+        win.history(false);
+        REQUIRE(!win.modified);
+        templateAction("Создать по шаблону…");
+        REQUIRE(win.path.isEmpty() && win.metadata["format"] == "docx");
+        auto instance = win.edit->document()->find("Груз");
+        REQUIRE(!instance.isNull() && instance.charFormat().font().bold() && instance.charFormat().fontItalic());
+        instance.insertText("Товар", instance.charFormat());
+        REQUIRE(win.source && !win.needsCopy());
+        auto generated = tmp.filePath("Новый заказ.docx");
+        REQUIRE(win.saveFile(generated) && win.source && win.openFile(generated));
+        REQUIRE(win.edit->toPlainText() == "📦 Товар");
+        REQUIRE(pattern.open(QIODevice::ReadOnly) && pattern.readAll() == patternBytes);
+        pattern.close();
+        // Create via the actual shortcut, edit via the ribbon, then remove
+        // the link. A URL may be inspected or changed but never opened.
+        REQUIRE(wordLinkUrl("file:///tmp/x").isEmpty());
+        REQUIRE(wordLinkUrl("https://user:pass@example.org/").isEmpty());
+        REQUIRE(wordLinkUrl("mailto:a@b.test?subject=abc%0D%0A").isEmpty());
+        REQUIRE(wordLinkUrl("http://example.org") == "http://example.org");
+        QToolButton *linkButton = nullptr;
+        for (auto button : win.findChildren<QToolButton *>())
+            if (button->text() == "Ссылка")
+                linkButton = button;
+        REQUIRE(linkButton);
+        auto editLink = [&](QString expected, QString next, bool shortcut = false) {
+            win.activateWindow();
+            win.paper->focusEditor();
+            QTest::qWait(70);
+            QTimer::singleShot(40, &win, [=] {
+                auto dialog = QApplication::activeModalWidget();
+                REQUIRE(dialog && dialog->objectName() == "hyperlinkEditor");
+                auto address = dialog->findChild<QLineEdit *>("address");
+                REQUIRE(address && address->text() == expected);
+                if (next.isEmpty()) {
+                    auto remove = dialog->findChild<QPushButton *>("unlink");
+                    REQUIRE(remove);
+                    remove->click();
+                } else {
+                    auto buttons = dialog->findChild<QDialogButtonBox *>();
+                    REQUIRE(buttons);
+                    auto ok = buttons->button(QDialogButtonBox::Ok);
+                    address->setText("file:///tmp/x");
+                    REQUIRE(!ok->isEnabled());
+                    address->setText(next);
+                    REQUIRE(ok->isEnabled());
+                    ok->click();
+                }
+            });
+            if (shortcut)
+                QTest::keyClick(win.paper, Qt::Key_K, Qt::ControlModifier);
+            else
+                linkButton->click();
+            REQUIRE(win.modified);
+        };
+        const QString website = "https://example.org/catalog?a=1&b=2";
+        const QString mail = "mailto:support@example.org?subject=Order";
+        auto product = win.edit->document()->find("Товар");
+        REQUIRE(!product.isNull());
+        win.edit->setTextCursor(product);
+        editLink({}, website, true);
+        REQUIRE(win.edit->textCursor().charFormat().anchorHref() == website);
+        changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->last().toObject()["op"] == "patch_link");
+        REQUIRE(changes->last().toObject()["start"].toInt() == 2);
+        REQUIRE(changes->last().toObject()["end"].toInt() == 7);
+        auto linkFile = tmp.filePath("Сайт.docx");
+        REQUIRE(win.saveFile(linkFile) && win.source && win.openFile(linkFile));
+        product = win.edit->document()->find("Товар");
+        REQUIRE(product.charFormat().anchorHref() == website && product.charFormat().fontItalic());
+        product.setPosition(product.selectionStart() + 1);
+        win.edit->setTextCursor(product);
+        editLink(website, mail);
+        auto mailFile = tmp.filePath("Почта.docx");
+        REQUIRE(win.saveFile(mailFile) && win.source && win.openFile(mailFile));
+        product = win.edit->document()->find("Товар");
+        REQUIRE(product.charFormat().anchorHref() == mail && product.charFormat().font().bold());
+        win.edit->setTextCursor(product);
+        editLink(mail, {});
+        win.history(false);
+        REQUIRE(win.edit->document()->find("Товар").charFormat().anchorHref() == mail);
+        win.history(true);
+        auto noLink = tmp.filePath("Без ссылки.docx");
+        REQUIRE(win.saveFile(noLink) && win.source && win.openFile(noLink));
+        product = win.edit->document()->find("Товар");
+        REQUIRE(!product.isNull() && !product.charFormat().isAnchor() && product.charFormat().fontItalic());
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText("Мой сайт");
+        win.edit->setTextCursor(win.edit->document()->find("сайт"));
+        editLink({}, website);
+        auto freshLink = tmp.filePath("Новая ссылка.docx");
+        REQUIRE(win.saveFile(freshLink) && win.openFile(freshLink));
+        REQUIRE(win.edit->document()->find("сайт").charFormat().anchorHref() == website);
         auto picture = tmp.filePath("Image.docx");
         auto bytes = pictureSample(picture);
         REQUIRE(win.openFile(picture));
@@ -174,14 +351,31 @@ public:
         REQUIRE(image.width() == 96 && image.height() == 72);
         auto resource = win.edit->document()->resource(QTextDocument::ImageResource, QUrl(image.name()));
         REQUIRE(resource.value<QImage>().size() == QSize(4, 3));
+        auto report = win.edit->document()->find("Report");
+        REQUIRE(!report.isNull() && report.charFormat().font().bold());
+        REQUIRE(report.charFormat().foreground().color() == QColor("#228844"));
+        REQUIRE(report.charFormat().fontPointSize() == 15.);
+        REQUIRE(report.blockFormat().alignment() & Qt::AlignHCenter);
+        auto endRun = win.edit->document()->find("End");
+        REQUIRE(!endRun.isNull());
+        endRun.mergeCharFormat(accent);
         win.edit->moveCursor(QTextCursor::End);
         win.edit->insertPlainText(" 2026");
         auto imageCopy = tmp.filePath("Image-copy.docx");
         REQUIRE(win.saveFile(imageCopy) && win.source);
         REQUIRE(win.openFile(imageCopy));
         REQUIRE(win.edit->toPlainText().contains("Report 2026"));
+        REQUIRE(win.edit->document()->find("End").charFormat().fontItalic());
+        auto beforePicture = win.edit->document()->find("Start");
+        REQUIRE(!beforePicture.isNull());
+        beforePicture.insertText("Begin", beforePicture.charFormat());
+        auto changedImage = tmp.filePath("Image-note.docx");
+        REQUIRE(win.saveFile(changedImage) && win.source);
+        REQUIRE(win.openFile(changedImage));
+        REQUIRE(win.edit->document()->begin().text() ==
+                QString("Begin") + QChar(QChar::ObjectReplacementCharacter) + "End");
         Engine verify;
-        verify.open(imageCopy, "docx");
+        verify.open(changedImage, "docx");
         Package roundTrip(verify.output("original"));
         REQUIRE(roundTrip.part("word/media/tile.png") == bytes);
         REQUIRE(roundTrip.part("word/_rels/document.xml.rels").contains("example.invalid"));
@@ -197,7 +391,7 @@ public:
         REQUIRE(win.openFile(rebuilt));
         REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
         REQUIRE(win.edit->document()->begin().text() ==
-                QString("Start") + QChar(QChar::ObjectReplacementCharacter) + "End");
+                QString("Begin") + QChar(QChar::ObjectReplacementCharacter) + "End");
         REQUIRE(win.edit->document()->lastBlock().text() ==
                 QString("Report 2026") + QChar(QChar::ObjectReplacementCharacter));
         REQUIRE(win.openFile({}));
@@ -265,7 +459,15 @@ public:
         REQUIRE(grid->rows() == 2 && grid->columns() == 2);
         win.history(false);
         REQUIRE(grid->columns() == 3);
-        REQUIRE(win.saveFile(tmp.filePath("Строки.docx")));
+        auto firstCell = grid->cellAt(0, 0).firstCursorPosition();
+        firstCell.insertText("Число ", QTextCharFormat());
+        firstCell.insertText("123", accent);
+        auto tableFile = tmp.filePath("Строки.docx");
+        REQUIRE(win.saveFile(tableFile) && win.openFile(tableFile));
+        auto marked = win.edit->document()->find("123");
+        REQUIRE(!marked.isNull() && marked.currentTable() && marked.charFormat().fontItalic());
+        REQUIRE(marked.charFormat().background().color() == QColor(Qt::cyan));
+        REQUIRE(!win.edit->document()->find("Число").charFormat().fontItalic());
         REQUIRE(win.openFile({}));
         auto data = new QMimeData;
         data->setHtml("<p><b>Копия</b> <i>текста</i><img src='file:///missing.png' /></p>");

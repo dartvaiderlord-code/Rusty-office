@@ -113,6 +113,10 @@ class TextEditor : public QTextEdit {
     }
 
     void keyPressEvent(QKeyEvent *event) override {
+        if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_K && editLink) {
+            editLink();
+            return;
+        }
         if (event->modifiers() == Qt::ControlModifier &&
             (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)) {
             pageBreak(true);
@@ -202,6 +206,7 @@ class TextEditor : public QTextEdit {
 
 public:
     std::function<void(QTextCursor)> editEquation;
+    std::function<void()> editLink;
     bool paginated = QSettings().value("view/pages", true).toBool();
     int pageHeight = 1123;
     void layoutPages() {
@@ -452,11 +457,11 @@ class Blue : public OfficeWindow {
     bool needsCopy() const override {
         return modified && (imported || (source && !source->changes(WordSnapshot(edit->document()))));
     }
-    void loadDocument(const QString &name) override {
+    void loadDocument(const QString &name, bool asTemplate) override {
         WordData data;
         worker.run([&](Engine &current) {
             Engine next;
-            data = readWord(next, name);
+            data = readWord(next, name, asTemplate);
             current = std::move(next);
         });
         hash = data.hash;
@@ -464,19 +469,22 @@ class Blue : public OfficeWindow {
         picturePixels = 0;
         for (const auto &image : data.images)
             picturePixels += qint64(image.width()) * image.height();
-        imported = !name.isEmpty();
+        // A template instance is a new, untitled document. It still has
+        // a source package for lossless edits, but no original to replace.
+        imported = !name.isEmpty() && !asTemplate;
         edit->setReadOnly(metadata["read_only"].toBool());
         displayWord(edit->document(), data);
         source.reset();
-        if (imported && !edit->isReadOnly())
+        if (!name.isEmpty() && !edit->isReadOnly())
             source.emplace(edit->document());
         edit->moveCursor(QTextCursor::Start);
         rebuildOutline();
         showComments();
-        warning->setVisible(imported);
+        warning->setVisible(!name.isEmpty());
         warning->setText(edit->isReadOnly() ? "Документ защищён от изменений."
+                         : asTemplate ? "Документ создан по шаблону. В редакторе видны не все объекты."
                                             : "Видны не все объекты. Правки сохраняются в копию. "
-                                              "Простые исправления текста сохраняют исходную разметку.");
+                                              "При точечных правках текста и оформления сохраняется исходная разметка.");
         updatePage();
         paper->verticalScrollBar()->setValue(paper->verticalScrollBar()->minimum());
         paper->focusEditor();
@@ -793,8 +801,12 @@ class Blue : public OfficeWindow {
     void build(Engine &engine, const WordDraft &draft) {
         engine.open({}, "docx");
         engine.request({{"op", "word"}, {"edits", draft.edits}});
+        if (!draft.cellFormats.isEmpty())
+            engine.request({{"op", "word"}, {"edits", draft.cellFormats}});
         if (!draft.pictures.isEmpty())
             engine.request({{"op", "insert_pictures"}, {"pictures", draft.encodedPictures()}});
+        if (!draft.links.isEmpty())
+            engine.request({{"op", "word"}, {"edits", draft.links}});
     }
     void patch(Engine &engine, Engine &current, const Array &edits) {
         engine.openBytes(current.output("original"));
@@ -845,9 +857,9 @@ class Blue : public OfficeWindow {
                 source = std::move(now);
             else {
                 if (metadata["format"] != "docx")
-                    throw QString("В шаблонах и документах с макросами можно сохранить только простые "
-                                  "изменения текста. Структура и оформление должны остаться прежними.");
-                if (QFileInfo(name) == QFileInfo(path))
+                    throw QString("В шаблоне или документе с макросами можно сохранить точечные "
+                                  "правки текста и оформления. Сохраните исходную структуру документа.");
+                if (!path.isEmpty() && QFileInfo(name) == QFileInfo(path))
                     throw QString("Эти правки требуют упрощённой копии. Выберите «Сохранить как» и новое имя.");
                 if (QMessageBox::warning(this, "Упрощённая копия",
                                          "Blue не может сохранить эти правки в исходной разметке. "
@@ -877,6 +889,22 @@ class Blue : public OfficeWindow {
         edit->document()->setModified(false);
     }
     // Page count and raster/PDF export must use exactly the same projection.
+    void templateSnapshot(const std::function<void(Engine &)> &use) override {
+        // An imported template must not silently lose objects or macros
+        // through a simplified conversion.
+        if (source && modified) {
+            const auto changes = source->changes(WordSnapshot(edit->document()));
+            if (!changes)
+                throw QString("Сначала сохраните структурные изменения в отдельный документ.");
+            worker.run([&](Engine &current) {
+                Engine next;
+                patch(next, current, *changes);
+                use(next);
+            });
+        } else {
+            withOutput(use);
+        }
+    }
     void withOutput(const std::function<void(Engine &)> &use) {
         if (!modified) {
             worker.run(use);
@@ -1018,6 +1046,95 @@ class Blue : public OfficeWindow {
         else
             c.createList(type);
         edit->setTextCursor(c);
+    }
+    void hyperlink() {
+        if (edit->isReadOnly())
+            return;
+        auto cursor = edit->textCursor();
+        const auto block = cursor.block();
+        if (cursor.currentTable() || cursor.hasComplexSelection() ||
+            cursor.document()->findBlock(cursor.selectionStart()) !=
+                cursor.document()->findBlock(cursor.selectionEnd()) ||
+            block.text().contains(QChar::ObjectReplacementCharacter) ||
+            block.text().contains(QChar::LineSeparator)) {
+            message("Выберите фрагмент одного абзаца без таблиц, уравнений и рисунков.");
+            return;
+        }
+        const int start = cursor.selectionStart() - block.position();
+        const int end = cursor.selectionEnd() - block.position();
+        WordLink current;
+        for (const auto &link : wordLinks(block)) {
+            if (start >= link.end || (start < end ? end <= link.start : start < link.start))
+                continue;
+            if (start < link.start || end > link.end) {
+                message("Выберите одну ссылку целиком либо текст без ссылок.");
+                return;
+            }
+            current = link;
+            cursor.setPosition(block.position() + link.start);
+            cursor.setPosition(block.position() + link.end, QTextCursor::KeepAnchor);
+            break;
+        }
+        if (cursor.selectedText().trimmed().isEmpty()) {
+            message("Выделите текст или установите курсор внутри ссылки и нажмите Ctrl+K.");
+            return;
+        }
+        const bool insert = current.url.isEmpty();
+        QDialog dialog(this);
+        dialog.setObjectName("hyperlinkEditor");
+        dialog.setWindowTitle(insert ? "Вставить ссылку" : "Изменить ссылку");
+        auto form = new QFormLayout(&dialog);
+        auto preview = new QLabel;
+        preview->setTextFormat(Qt::PlainText);
+        preview->setText(preview->fontMetrics().elidedText(cursor.selectedText(), Qt::ElideRight, 390));
+        form->addRow("Текст", preview);
+        auto address = new QLineEdit(insert ? wordLinkUrl(cursor.selectedText()) : current.url);
+        address->setObjectName("address");
+        address->setMinimumWidth(390);
+        address->setPlaceholderText("https://example.org");
+        address->selectAll();
+        form->addRow("Адрес", address);
+        form->addRow(new QLabel("Допустимы адреса http://, https:// и mailto:."));
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto apply = buttons->button(QDialogButtonBox::Ok);
+        apply->setText(insert ? "Вставить" : "Применить");
+        apply->setDefault(true);
+        auto validate = [=] { apply->setEnabled(!wordLinkUrl(address->text().trimmed()).isEmpty()); };
+        connect(address, &QLineEdit::textChanged, &dialog, validate);
+        validate();
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        bool remove = false;
+        if (!insert) {
+            auto unlink = buttons->addButton("Удалить ссылку", QDialogButtonBox::ResetRole);
+            unlink->setObjectName("unlink");
+            connect(unlink, &QPushButton::clicked, &dialog, [&] {
+                remove = true;
+                dialog.accept();
+            });
+        }
+        form->addRow(buttons);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        const auto url = remove ? QString() : wordLinkUrl(address->text().trimmed());
+        if ((!remove && url.isEmpty()) || current.url == url)
+            return;
+        QTextCharFormat patch;
+        patch.setAnchor(!remove);
+        patch.setAnchorHref(url);
+        patch.setProperty(paragraph::LinkId,
+                          insert ? QUuid::createUuid().toString() : remove ? QString() : current.id);
+        const QColor linkColor("#0563c1");
+        if (insert) {
+            patch.setFontUnderline(true);
+            patch.setForeground(linkColor);
+        } else if (remove && cursor.charFormat().foreground().color() == linkColor) {
+            patch.setForeground(QBrush(Qt::NoBrush));
+            patch.setFontUnderline(false);
+        }
+        cursor.mergeCharFormat(patch);
+        edit->setTextCursor(cursor);
+        paper->focusEditor();
     }
     void equation(QTextCursor cursor) {
         if (edit->isReadOnly())
@@ -1299,29 +1416,48 @@ class Blue : public OfficeWindow {
                 }
             },
             false, false, "#c53746");
-        button(r, "eraser", "Очистить оформление", [this] {
+        auto clearFormat = button(r, "eraser", "Очистить оформление", [this] {
             if (!edit->isReadOnly()) {
                 auto cursor = edit->textCursor();
-                if (cursor.selectedText().contains(QChar::ObjectReplacementCharacter)) {
-                    int from = cursor.selectionStart(), end = cursor.selectionEnd();
-                    cursor.beginEditBlock();
-                    while (from < end) {
-                        if (cursor.document()->characterAt(from) == QChar::ObjectReplacementCharacter) {
-                            ++from;
-                            continue;
+                if (cursor.hasSelection() && !cursor.hasComplexSelection()) {
+                    // Clearing direct font properties must not unlink text
+                    // or turn pictures and equations into replacement glyphs.
+                    struct Range {
+                        int start, end;
+                        QTextCharFormat keep;
+                    };
+                    QVector<Range> ranges;
+                    const int start = cursor.selectionStart(), end = cursor.selectionEnd();
+                    for (auto block = cursor.document()->findBlock(start);
+                         block.isValid() && block.position() < end; block = block.next()) {
+                        for (auto it = block.begin(); !it.atEnd(); ++it) {
+                            auto fragment = it.fragment();
+                            const int from = qMax(start, fragment.position());
+                            const int to = qMin(end, fragment.position() + fragment.length());
+                            const auto original = fragment.charFormat();
+                            if (from >= to || original.objectType() != QTextFormat::NoObject)
+                                continue;
+                            QTextCharFormat keep;
+                            if (original.isAnchor()) {
+                                keep.setAnchor(true);
+                                keep.setAnchorHref(original.anchorHref());
+                                keep.setProperty(paragraph::LinkId, original.property(paragraph::LinkId));
+                            }
+                            ranges.append(Range{from, to, keep});
                         }
-                        cursor.setPosition(from);
-                        while (from < end &&
-                               cursor.document()->characterAt(from) != QChar::ObjectReplacementCharacter)
-                            ++from;
-                        cursor.setPosition(from, QTextCursor::KeepAnchor);
-                        cursor.setCharFormat({});
+                    }
+                    cursor.beginEditBlock();
+                    for (const auto &range : ranges) {
+                        cursor.setPosition(range.start);
+                        cursor.setPosition(range.end, QTextCursor::KeepAnchor);
+                        cursor.setCharFormat(range.keep);
                     }
                     cursor.endEditBlock();
                 } else
                     edit->setCurrentCharFormat({});
             }
         });
+        shortcut(QKeySequence("Ctrl+Space"), [clearFormat] { clearFormat->click(); });
         shortcut(QKeySequence::Bold, [this] { bold->click(); });
         shortcut(QKeySequence::Italic, [this] { italic->click(); });
         shortcut(QKeySequence::Underline, [this] { underline->click(); });
@@ -1404,6 +1540,10 @@ class Blue : public OfficeWindow {
         button(group(home, "Правка"), "search", "Найти", [this] { showFind(); }, true);
         button(group(home, "Экспорт"), "file-down", "PDF", [this] { exportPdf(); }, true);
         auto insert = tab("Вставка");
+        edit->editLink = [this] { attempt([this] { hyperlink(); }); };
+        shortcut(QKeySequence("Ctrl+K"), [this] { hyperlink(); });
+        auto link = button(group(insert, "Ссылки"), "blue-link", "Ссылка", [this] { hyperlink(); }, true);
+        link->setToolTip("Ссылка (Ctrl+K)");
         edit->editEquation = [this](QTextCursor cursor) { attempt([&] { equation(cursor); }); };
         auto newEquation = [this] { equation(edit->textCursor()); };
         button(group(insert, "Математика"), "sigma", "Уравнение", newEquation, true);
@@ -1435,8 +1575,8 @@ class Blue : public OfficeWindow {
             group(layout, "Абзац"), "pilcrow", "Отступы и интервалы", [this] { paragraphSettings(); }, true);
         auto scripts = row();
         group(layout, "Текст")->addLayout(scripts);
-        auto script = [&](QString label, QTextCharFormat::VerticalAlignment value) {
-            button(
+        auto script = [&](QString label, QTextCharFormat::VerticalAlignment value, QString key) {
+            auto toggle = button(
                 scripts, "type", label,
                 [this, value] {
                     QTextCharFormat fmt;
@@ -1446,19 +1586,34 @@ class Blue : public OfficeWindow {
                     apply(fmt);
                 },
                 true);
+            shortcut(QKeySequence(key), [toggle] { toggle->click(); });
         };
-        script("Верхний индекс", QTextCharFormat::AlignSuperScript);
-        script("Нижний индекс", QTextCharFormat::AlignSubScript);
-        button(
-            scripts, "paint-bucket", "Выделить цветом",
-            [this] {
-                QTextCharFormat fmt;
-                fmt.setBackground(edit->currentCharFormat().background().color() == QColor(Qt::yellow)
-                                      ? QBrush(Qt::NoBrush)
-                                      : QBrush(Qt::yellow));
-                apply(fmt);
-            },
-            true);
+        script("Верхний индекс", QTextCharFormat::AlignSuperScript, "Ctrl+Shift+=");
+        script("Нижний индекс", QTextCharFormat::AlignSubScript, "Ctrl+=");
+        auto highlight = button(scripts, "paint-bucket", "Выделить цветом", [] {}, true);
+        auto palette = new QMenu(highlight);
+        highlight->setMenu(palette);
+        highlight->setPopupMode(QToolButton::InstantPopup);
+        auto mark = [this](QBrush fill) {
+            QTextCharFormat fmt;
+            fmt.setBackground(fill);
+            apply(fmt);
+        };
+        palette->addAction("Без цвета", this, [mark] { mark(QBrush(Qt::NoBrush)); });
+        const QList<QPair<QString, QString>> shades{
+            {"yellow", "Жёлтый"}, {"green", "Зелёный"}, {"cyan", "Бирюзовый"},
+            {"magenta", "Пурпурный"}, {"red", "Красный"}, {"blue", "Синий"},
+            {"darkBlue", "Тёмно-синий"}, {"darkCyan", "Тёмно-бирюзовый"},
+            {"darkGreen", "Тёмно-зелёный"}, {"darkMagenta", "Тёмно-пурпурный"},
+            {"darkRed", "Тёмно-красный"}, {"darkYellow", "Тёмно-жёлтый"},
+            {"darkGray", "Тёмно-серый"}, {"lightGray", "Светло-серый"},
+            {"black", "Чёрный"}, {"white", "Белый"}};
+        for (const auto &shade : shades) {
+            const auto color = wordHighlights().value(shade.first);
+            QPixmap sample(16, 16);
+            sample.fill(color);
+            palette->addAction(QIcon(sample), shade.second, this, [mark, color] { mark(QBrush(color)); });
+        }
         auto review = tab("Рецензирование");
         commentsButton = button(group(review, "Сохранённый документ"), "text-quote", "Примечания",
                                 [this] { showComments(); }, true, true);

@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.1.0-alpha.9");
+    app.setApplicationVersion("0.1.0-alpha.10");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -135,6 +135,13 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     body = column(nullptr, 0);
     layout->addLayout(body, 1);
     fileAction("file-plus-2", "Создать", QKeySequence::New, [this] { openFile({}); });
+    fileAction("book-open", "Создать по шаблону…", {}, [this, blue] {
+        auto filter = blue ? "Шаблоны Word (*.dotx *.dotm *.DOTX *.DOTM)"
+                           : "Шаблоны Excel (*.xltx *.xltm *.XLTX *.XLTM)";
+        auto name = QFileDialog::getOpenFileName(this, "Создать по шаблону", {}, filter);
+        if (!name.isEmpty())
+            openFile(name, true);
+    });
     fileAction("folder-open", "Открыть…", QKeySequence::Open, [this] { chooseFile(); });
     recent->setTitle("Недавние");
     recent->setIcon(glyph("file-clock"));
@@ -149,6 +156,15 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     files->addSeparator();
     fileAction("save", "Сохранить", QKeySequence::Save, [this] { save(); });
     fileAction("save-all", "Сохранить как…", QKeySequence("Ctrl+Shift+S"), [this] { save(true); });
+    fileAction("file-check-2", "Сохранить как шаблон…", {}, [this, blue] {
+        if (extension.startsWith("dot") || extension.startsWith("xlt")) {
+            save(true);
+            return;
+        }
+        auto name = destination((blue ? QString("dot") : QString("xlt")) + extension.right(1));
+        if (!name.isEmpty())
+            saveTemplate(name);
+    });
     shortcut(QKeySequence("F12"), [this] { save(true); });
     shortcut(QKeySequence::Undo, [this] { undoButton->click(); });
     shortcut(QKeySequence("Ctrl+Y"), [this] { redoButton->click(); });
@@ -182,7 +198,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office alpha.9 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office alpha.10 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
@@ -406,7 +422,7 @@ void OfficeWindow::chooseFile() {
     if (!name.isEmpty())
         openFile(name);
 }
-bool OfficeWindow::openFile(QString name) {
+bool OfficeWindow::openFile(QString name, bool asTemplate) {
     bool legacy = Engine::requiresImport(name);
     if (legacy && QMessageBox::question(
                       this, "Импорт документа",
@@ -420,15 +436,20 @@ bool OfficeWindow::openFile(QString name) {
     return attempt([&] {
         if (!name.isEmpty())
             name = QFileInfo(name).absoluteFilePath();
-        loadDocument(name);
+        loadDocument(name, asTemplate);
         statusBar()->clearMessage();
-        path = name;
+        path = asTemplate ? QString() : name;
         converted = legacy;
         extension = name.isEmpty() || legacy ? (edition == "Blue" ? "docx" : "xlsx")
                                              : QFileInfo(name).suffix().toLower();
+        if (asTemplate)
+            extension = (edition == "Blue" ? QString("doc") : QString("xls")) + extension.right(1);
         dirty(false);
         remember();
-        if (converted)
+        if (asTemplate)
+            message(extension.endsWith('m') ? "Создана копия по шаблону. Макросы сохранены, но не запускаются."
+                                            : "Создана копия по шаблону. Исходный файл не изменён.");
+        else if (converted)
             message("Импортировано. При сохранении выберите новый файл " + extension.toUpper() + ".");
         else if (extension.endsWith('m'))
             message("Макросы не выполняются. При сохранении они остаются в файле.");
@@ -457,18 +478,30 @@ bool OfficeWindow::save(bool as) {
         auto name = path;
         bool copy = needsCopy() || extension.startsWith("dot") || extension.startsWith("xlt");
         if (as || path.isEmpty() || converted || copy)
-            name = destination(extension, copy && !converted
+            name = destination(extension, copy && !converted && !path.isEmpty()
                                               ? QFileInfo(path).completeBaseName() + " — копия" : QString());
         if (!name.isEmpty())
             done = saveFile(name);
     });
     return done;
 }
+bool OfficeWindow::saveTemplate(const QString &name) {
+    if (worker.busy() || !commitPending())
+        return false;
+    return attempt([&] {
+        templateSnapshot([&](Engine &doc) {
+            doc.file({{"op", "save_template"}, {"path", name}});
+        });
+        message("Шаблон сохранён. Текущий документ остаётся открытым.");
+    });
+}
+
 bool OfficeWindow::saveFile(QString name) {
     return attempt([&] {
         if (!name.endsWith("." + extension, Qt::CaseInsensitive))
             throw QString("Ожидается расширение .") + extension;
-        if ((needsCopy() || converted || extension.startsWith("dot") || extension.startsWith("xlt")) &&
+        if (!path.isEmpty() &&
+            (needsCopy() || converted || extension.startsWith("dot") || extension.startsWith("xlt")) &&
             QFileInfo(name) == QFileInfo(path))
             throw QString("Выберите другое имя, чтобы сохранить оригинал.");
         storeDocument(name);
