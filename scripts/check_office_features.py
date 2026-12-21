@@ -112,3 +112,24 @@ if __name__ == "__main__":
             data = request(cli, filename, dict(op="compatibility"))
             assert data["features"][key] == count and data["skipped_parts"] == 0, data
         print("Compatibility inventory for DOCX and XLSX OK")
+
+        if len(sys.argv) > 2:
+            corpus = Path(sys.argv[2])
+            cases = {
+                "SimpleMacro.docm": "vba",
+                "SimpleMacro.xlsm": "vba",
+                "WordWithAttachments.docx": "embedded",
+                "ExcelPivotTableSample.xlsx": "pivots",
+                "WithChart.xlsx": "charts",
+                "WithTable.xlsx": "tables",
+                "WithConditionalFormatting.xlsx": "conditional",
+                "MatrixFormulaEvalTestData.xlsx": "special_formulas",
+                "TestShiftRowSharedFormula.xlsx": "special_formulas",
+                "sheetProtection_allLocked.xlsx": "protected_sheets",
+            }
+            for name, key in cases.items():
+                sample = request(cli, corpus / name, dict(op="compatibility"))
+                print("POI inventory", name, sample)
+                assert sample["features"].get(key, 0) > 0 and not sample["skipped_parts"], (name, sample)
+            assert request(cli, corpus / "SampleSS.strict.xlsx", dict(op="compatibility"))["strict"]
+            print("External Office feature inventory OK")

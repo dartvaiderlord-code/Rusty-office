@@ -522,8 +522,16 @@ impl Parts {
         });
         if !caches.next().is_some_and(|n| {
             n.attribute("cacheId") == Some(&id) && n.attribute((rel, "id")) == Some(&key)
-        }) || caches.next().is_some() || sheets(zip)?.values().filter(|s| s.eq_ignore_ascii_case(path)).count() != 1 {
-            return Err(invalid("pivot cache or worksheet is shared or disconnected"));
+        }) || caches.next().is_some()
+            || sheets(zip)?
+                .values()
+                .filter(|s| s.eq_ignore_ascii_case(path))
+                .count()
+                != 1
+        {
+            return Err(invalid(
+                "pivot cache or worksheet is shared or disconnected",
+            ));
         }
         let mut owners = vec![
             (path, RELS),
@@ -543,15 +551,26 @@ impl Parts {
             for node in doc.root_element().children().filter(|n| {
                 n.has_tag_name("Relationship") && n.attribute("TargetMode") != Some("External")
             }) {
-                let target = node.attribute("Target").ok_or_else(|| invalid("missing relationship target"))?;
+                let target = node
+                    .attribute("Target")
+                    .ok_or_else(|| invalid("missing relationship target"))?;
                 let part = charts::resolve(dir, target)?;
-                if ![path, &self.table, &self.cache, &self.records].iter().any(|p| p.eq_ignore_ascii_case(&part)) {
+                if ![path, &self.table, &self.cache, &self.records]
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&part))
+                {
                     continue;
                 }
-                let index = owners.iter().position(|&(p, from)| p == part && from == file)
-                    .ok_or_else(||invalid("cannot refresh a shared pivot cache or worksheet"))?;
-                if file == RELS && part == self.cache && (node.attribute("Id") != Some(&key)
-                    || node.attribute("Type") != Some(format!("{rel}/pivotCacheDefinition").as_str())) {
+                let index = owners
+                    .iter()
+                    .position(|&(p, from)| p == part && from == file)
+                    .ok_or_else(|| invalid("cannot refresh a shared pivot cache or worksheet"))?;
+                if file == RELS
+                    && part == self.cache
+                    && (node.attribute("Id") != Some(&key)
+                        || node.attribute("Type")
+                            != Some(format!("{rel}/pivotCacheDefinition").as_str()))
+                {
                     return Err(invalid("pivot cache relationship changed"));
                 }
                 owners.swap_remove(index);
@@ -804,9 +823,14 @@ impl crate::Session {
             // Formulas on other sheets may depend on the materialized totals.
             let model = Box::new(open(self.format, data.clone())?);
             let (model, bytes, calculation) = apply(self.format, &data, model, &[])?;
-            if calculation.requires_excel_recalc || !calculation.unknown_functions.is_empty()
+            if calculation.requires_excel_recalc
+                || !calculation.unknown_functions.is_empty()
                 || calculation.external_links_used > 0
-                || !matches!(calculation.coverage, formualizer::workbook::SourceCalculationCoverage::Complete) {
+                || !matches!(
+                    calculation.coverage,
+                    formualizer::workbook::SourceCalculationCoverage::Complete
+                )
+            {
                 return Err(invalid("pivot refresh requires a complete calculation"));
             }
             self.commit(crate::Model::Excel(model), bytes.into())?;

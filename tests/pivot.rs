@@ -153,20 +153,31 @@ fn pivot_refuses_protected_sources_duplicate_sheets_and_invalid_fields() -> Resu
 fn refresh_recalculates_cross_sheet_formula_caches() -> Result<()> {
     let mut doc = source(false)?;
     request(&mut doc, create("Report", "sum", None))?;
-    request(&mut doc, json!({"op":"excel","edits":[
-        {"sheet":"Продажи & заказы","at":"F2","values":[[{"formula":"=Report!B4*2"}]]},
-        {"sheet":"Продажи & заказы","at":"D3","values":[[9]]}
-    ]}))?;
+    request(
+        &mut doc,
+        json!({"op":"excel","edits":[
+            {"sheet":"Продажи & заказы","at":"F2","values":[[{"formula":"=Report!B4*2"}]]},
+            {"sheet":"Продажи & заказы","at":"D3","values":[[9]]}
+        ]}),
+    )?;
     let old = doc.snapshot();
-    assert!(request(&mut doc, json!({"op":"refresh_pivot","sheet":"Report","revision":0})).is_err());
+    assert!(
+        request(
+            &mut doc,
+            json!({"op":"refresh_pivot","sheet":"Report","revision":0})
+        )
+        .is_err()
+    );
     assert_eq!(doc.bytes(), &*old);
     doc.refresh_pivot("Report")?;
-    let xml=part(&doc,"xl/worksheets/sheet1.xml")?;
-    let parsed=roxmltree::Document::parse(&xml)?;
-    let value=parsed.descendants().find(|n|n.has_tag_name("c") && n.attribute("r")==Some("F2"))
-        .and_then(|n|n.children().find(|child|child.has_tag_name("v")))
-        .and_then(|n|n.text())
-        .and_then(|s|s.parse::<f64>().ok());
+    let xml = part(&doc, "xl/worksheets/sheet1.xml")?;
+    let parsed = roxmltree::Document::parse(&xml)?;
+    let value = parsed
+        .descendants()
+        .find(|n| n.has_tag_name("c") && n.attribute("r") == Some("F2"))
+        .and_then(|n| n.children().find(|child| child.has_tag_name("v")))
+        .and_then(|n| n.text())
+        .and_then(|s| s.parse::<f64>().ok());
     assert_eq!(value, Some(38.));
     doc.undo()?;
     assert_eq!(doc.bytes(), &*old);

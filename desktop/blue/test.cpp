@@ -931,5 +931,9 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     configureApp(app, "Blue");
     Blue window;
-    BlueTest::run(window, app.arguments().at(1));
+    try {
+        BlueTest::run(window, app.arguments().at(1));
+    } catch (const QString &error) {
+        qFatal("Blue test failed: %s", qPrintable(error));
+    }
 }

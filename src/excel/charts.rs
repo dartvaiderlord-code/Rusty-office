@@ -511,7 +511,9 @@ fn drop_override(manifest: &mut String, path: &str, mime: &str) -> Result<()> {
     let mut entries = types.root_element().children().filter(|n| {
         n.has_tag_name((TYPES, "Override")) && n.attribute("PartName") == Some(name.as_str())
     });
-    let entry = entries.next().ok_or_else(|| invalid("missing chart content type"))?;
+    let entry = entries
+        .next()
+        .ok_or_else(|| invalid("missing chart content type"))?;
     if entries.next().is_some() || entry.attribute("ContentType") != Some(mime) {
         return Err(invalid("ambiguous chart content type"));
     }
@@ -553,13 +555,16 @@ fn chart_dependencies(
         };
         if !link.has_tag_name((REL, "Relationship"))
             || !seen.insert(prefix)
-            || link.attribute("TargetMode").is_some_and(|mode| mode != "Internal")
+            || link
+                .attribute("TargetMode")
+                .is_some_and(|mode| mode != "Internal")
         {
             return Err(invalid("ambiguous chart style"));
         }
         let target = resolve(
             "xl/charts",
-            link.attribute("Target").ok_or_else(|| invalid("missing chart style target"))?,
+            link.attribute("Target")
+                .ok_or_else(|| invalid("missing chart style target"))?,
         )?;
         let number = target
             .strip_prefix("xl/charts/")

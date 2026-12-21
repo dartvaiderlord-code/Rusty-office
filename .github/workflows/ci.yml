@@ -49,6 +49,7 @@ jobs:
           python3 scripts/fetch_poi.py target/legacy-poi --legacy
           cargo test --locked --test legacy -- --ignored
           target/interop/bin/python scripts/fetch_poi.py target/poi
+          target/interop/bin/python scripts/check_office_features.py target/release/rusty-office target/poi
           target/interop/bin/python scripts/check_templates.py target/release/rusty-office target/poi
           target/interop/bin/python scripts/interop.py target/release/rusty-office target/poi --compare
   android:

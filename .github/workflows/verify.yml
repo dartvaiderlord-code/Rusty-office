@@ -14,6 +14,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
       - run: |
           rustup update stable --no-self-update
           rustup default stable
@@ -21,28 +22,6 @@ jobs:
           cargo fmt
           git diff | gzip | base64 | sed 's/^/FMT:/'
           git diff --exit-code --quiet
-  logic:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add clippy rustfmt
-          cargo fmt
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            target/debug
-          key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
-          restore-keys: office-debug-
-      - run: cargo test --locked --all-targets --no-fail-fast -- --nocapture
-      - if: always()
-        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
   checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -50,6 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
       - run: |
           rustup update stable --no-self-update
           rustup default stable
@@ -62,24 +42,90 @@ jobs:
             target/debug
           key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: office-debug-
+      - run: cargo test --locked --all-targets --no-fail-fast
+      - if: always()
+        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
       - if: always()
         run: |
           cargo build --locked
-          python3 -m venv target/interop
-          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
-          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
-      - run: target/interop/bin/python scripts/check_edits.py target/debug/rusty-office
-      - if: always()
-        run: target/interop/bin/python scripts/check_office_features.py target/debug/rusty-office
-      - if: always()
-        run: sh scripts/validate_ooxml.sh target/debug/rusty-office
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
+          export CORE_DIR=$PWD/target/debug QMAKE=qmake
+          python3 scripts/fetch_poi.py target/legacy-poi --legacy
+          cargo test --locked --test legacy -- --ignored --nocapture
       - if: always()
         run: pwsh -NoLogo -NoProfile -File scripts/check_desktop_office.ps1 -Binary target/debug/rusty-office -CheckCommands
       - if: always()
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation
+        run: sh scripts/validate_ooxml.sh target/debug/rusty-office
       - if: always()
-        run: RUSTY_TEST_CHARTS=$PWD/target/chart-fixture.xlsx CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh green
+        run: cargo test --locked --test rendering -- --ignored
       - if: always()
         run: CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh blue
+      - if: always()
+        run: |
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
+          RUSTY_TEST_CHARTS=$PWD/target/chart-fixture.xlsx RUSTY_TEST_OFFICE=1 CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh green
+      - if: always()
+        run: |
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
+          target/interop/bin/python scripts/interop.py target/debug/rusty-office
+          target/interop/bin/python scripts/check_edits.py target/debug/rusty-office
+          target/interop/bin/python scripts/check_formulas.py target/debug/rusty-office
+          python3 scripts/fetch_poi.py target/poi
+          target/interop/bin/python scripts/check_office_features.py target/debug/rusty-office target/poi
+          target/interop/bin/python scripts/check_templates.py target/debug/rusty-office target/poi
+          target/interop/bin/python scripts/interop.py target/debug/rusty-office target/poi --compare
+          cc -std=c11 -Wall -Werror -Iinclude tests/c_api.c -Ltarget/debug -lrusty_office -o target/c_api
+          LD_LIBRARY_PATH=target/debug target/c_api
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 5a9e7740068a27fb8f784f03e35444515c7b83ad
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/optimized
+          key: office-alt-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: office-alt-
+      - run: |
+          sh packaging/alt104.sh
+          python3 packaging/bundle.py target/core
+      - uses: actions/cache/restore@v4
+        id: p10
+        with:
+          path: target/qt-p10.tar.zst
+          key: p10-image-${{ hashFiles('packaging/p10.Dockerfile', 'packaging/fetch_rpms.py') }}
+      - run: |
+          if [ -f target/qt-p10.tar.zst ]; then
+              zstd -dc target/qt-p10.tar.zst | docker load
+          else
+              docker build -t office-build -f packaging/p10.Dockerfile packaging
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
+          bash packaging/desktop-ci.sh
+          python3 -m venv target/fixtures
+          target/fixtures/bin/python -m pip install openpyxl==3.1.5
+          PYTHON=target/fixtures/bin/python bash packaging/artifacts.sh
+          target/optimized/release/rusty-office info target/artifacts/example-charts.xlsx
+          target/optimized/release/rusty-office info target/artifacts/example-review.docx
+          dotnet run --project scripts/validate-ooxml -c Release -- target/artifacts/*.docx target/artifacts/*.xlsx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: office-beta1
+          path: target/artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

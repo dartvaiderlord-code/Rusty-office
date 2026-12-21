@@ -336,8 +336,11 @@ struct Shared {
 }
 
 fn formula_address(node: Node<'_, '_>) -> Result<Address> {
-    let cell = node.parent().filter(|n| element(*n, "c"))
-        .and_then(|n| n.attribute("r")).ok_or_else(|| invalid("missing formula address"))?;
+    let cell = node
+        .parent()
+        .filter(|n| element(*n, "c"))
+        .and_then(|n| n.attribute("r"))
+        .ok_or_else(|| invalid("missing formula address"))?;
     Address::parse(cell)
 }
 
@@ -351,8 +354,11 @@ fn groups(root: Node<'_, '_>) -> Result<HashMap<u32, Shared>> {
             Some("shared") => {}
             _ => return Err(invalid("array or data table formula")),
         }
-        if node.attributes().any(|a| a.namespace().is_some() || !matches!(a.name(), "si" | "t" | "ref"))
-            || node.children().count() > 1 || node.children().any(|n| !n.is_text())
+        if node
+            .attributes()
+            .any(|a| a.namespace().is_some() || !matches!(a.name(), "si" | "t" | "ref"))
+            || node.children().count() > 1
+            || node.children().any(|n| !n.is_text())
             || node.parent().and_then(|n| n.default_namespace()) != node.tag_name().namespace()
         {
             return Err(invalid("unsupported shared formula markup"));
@@ -362,9 +368,23 @@ fn groups(root: Node<'_, '_>) -> Result<HashMap<u32, Shared>> {
             let (first, last) = area.split_once(':').unwrap_or((area, area));
             let origin = formula_address(node)?;
             let last = Address::parse(last)?;
-            let formula = node.text().ok_or_else(|| invalid("empty shared formula"))?.to_owned();
-            if origin != Address::parse(first)? || origin.column > last.column || origin.row > last.row
-                || groups.insert(id, Shared { origin, last, formula }).is_some()
+            let formula = node
+                .text()
+                .ok_or_else(|| invalid("empty shared formula"))?
+                .to_owned();
+            if origin != Address::parse(first)?
+                || origin.column > last.column
+                || origin.row > last.row
+                || groups
+                    .insert(
+                        id,
+                        Shared {
+                            origin,
+                            last,
+                            formula,
+                        },
+                    )
+                    .is_some()
             {
                 return Err(invalid("ambiguous shared formula group"));
             }
@@ -625,7 +645,8 @@ impl Shift {
                 let new = self.formula(location, Some(target))?;
                 replace(node, "location", &new, &mut edits)?;
             }
-            if tag == "cfvo" && node.attribute("type") == Some("formula")
+            if tag == "cfvo"
+                && node.attribute("type") == Some("formula")
                 && let Some(formula) = node.attribute("val")
             {
                 let new = self.formula(formula, Some(target))?;
@@ -638,7 +659,9 @@ impl Shift {
                 continue;
             }
             if tag == "f" && node.attribute("t") == Some("shared") {
-                let base = shared.get(&number(node, "si")?).ok_or_else(|| invalid("missing shared formula master"))?;
+                let base = shared
+                    .get(&number(node, "si")?)
+                    .ok_or_else(|| invalid("missing shared formula master"))?;
                 let cell = formula_address(node)?;
                 if !(base.origin.row..=base.last.row).contains(&cell.row)
                     || !(base.origin.column..=base.last.column).contains(&cell.column)
@@ -646,7 +669,8 @@ impl Shift {
                     return Err(invalid("shared formula outside its master range"));
                 }
                 if target || base.formula.contains('!') {
-                    let old = layout::clipboard::references::translate(&base.formula, base.origin, cell)?;
+                    let old =
+                        layout::clipboard::references::translate(&base.formula, base.origin, cell)?;
                     let new = self.formula(&old, Some(target))?;
                     let replacement = format!("<f>{}</f>", quick_xml::escape::partial_escape(&new));
                     expanded += replacement.len();
@@ -824,10 +848,19 @@ mod tests {
     #[test]
     fn shared_followers_survive_deletion_of_the_origin() -> Result<()> {
         let xml = r#"<worksheet><sheetData><row r="3"><c r="B3"><f t="shared" si="1" ref="B3:B5">A3+$D$2</f></c></row><row r="5"><c r="B5"><f t="shared" si="1"/></c></row></sheetData></worksheet>"#;
-        let delete = Shift { delete: true, ..rows() };
-        assert_eq!(delete.rewrite(xml, true, false)?,
-            r#"<worksheet><sheetData><row r="3"><c r="B3"><f>A3+$D$2</f></c></row></sheetData></worksheet>"#);
-        assert!(delete.rewrite(&xml.replace("shared", "array"), true, false).is_err());
+        let delete = Shift {
+            delete: true,
+            ..rows()
+        };
+        assert_eq!(
+            delete.rewrite(xml, true, false)?,
+            r#"<worksheet><sheetData><row r="3"><c r="B3"><f>A3+$D$2</f></c></row></sheetData></worksheet>"#
+        );
+        assert!(
+            delete
+                .rewrite(&xml.replace("shared", "array"), true, false)
+                .is_err()
+        );
         Ok(())
     }
 

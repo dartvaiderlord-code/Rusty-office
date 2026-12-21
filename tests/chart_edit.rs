@@ -186,8 +186,14 @@ fn styled_book(color_target: &str) -> Result<Session> {
         ("[Content_Types].xml", types.as_str()),
         (CHART_RELS, first.as_str()),
         (SECOND_RELS, shared),
-        (STYLE, r#"<cs:chartStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="201"/>"#),
-        (COLORS, r#"<cs:colorStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="10" meth="cycle"/>"#),
+        (
+            STYLE,
+            r#"<cs:chartStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="201"/>"#,
+        ),
+        (
+            COLORS,
+            r#"<cs:colorStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="10" meth="cycle"/>"#,
+        ),
     ] {
         out.start_file(name, SimpleFileOptions::default())?;
         out.write_all(value.as_bytes())?;
@@ -203,7 +209,10 @@ fn excel_style_parts_survive_replacement_and_shared_ownership() -> Result<()> {
     let color = part(&doc, COLORS)?;
     let first = part(&doc, CHART_RELS)?;
     let second = part(&doc, SECOND_RELS)?;
-    apply(&mut doc, json!({"action":"replace","index":0,"kind":"pie","range":"A1:B3"}))?;
+    apply(
+        &mut doc,
+        json!({"action":"replace","index":0,"kind":"pie","range":"A1:B3"}),
+    )?;
     assert_eq!(part(&doc, STYLE)?, style);
     assert_eq!(part(&doc, COLORS)?, color);
     assert_eq!(part(&doc, CHART_RELS)?, first);
