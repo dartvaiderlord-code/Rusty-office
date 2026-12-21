@@ -9,22 +9,37 @@ enum Property {
     Style,
     KeepNext,
     KeepTogether,
-    WidowControl
+    WidowControl,
+    LinkId
 };
 int level(const QString &style);
 } // namespace paragraph
+
+// Offsets are local to the QTextBlock and in UTF-16 until sent to Rust.
+struct WordLink {
+    int start = 0, end = 0;
+    QString url, id;
+};
+using WordLinks = QMap<int, WordLink>;
+QString wordLinkUrl(const QString &input);
+WordLinks wordLinks(const QTextBlock &block);
+bool patchLinks(const WordLinks &before, const WordLinks &after, int paragraph,
+                const QString &text, Array &edits);
 
 // Qt creates empty paragraphs around tables. Track OOXML indices separately,
 // never infer them from the document's block numbers or the visible text.
 struct WordSnapshot {
     struct Block {
         int index = -1;
-        int format = -1;
-        int defaultFont = -1;
-        int list = -1;
-        int columns = 0;
+        int row = -1, column = -1;
+        int table = -1, list = -1;
+        QTextCharFormat cell;
+        bool multiple = false;
+        QTextBlockFormat paragraph;
+        QTextCharFormat defaultFont;
         QStringList pieces;
-        QVector<int> formats;
+        QVector<QTextCharFormat> formats;
+        WordLinks links;
     };
     Obj setup;
     QVector<Block> blocks;
@@ -39,7 +54,7 @@ struct WordData {
     QVector<QImage> images;
 };
 
-WordData readWord(Engine &engine, const QString &path);
+WordData readWord(Engine &engine, const QString &path, bool asTemplate = false);
 void displayWord(QTextDocument *document, const WordData &data);
 struct WordDraft {
     struct Picture {
@@ -47,7 +62,8 @@ struct WordDraft {
         QSize extent;
         QImage image;
     };
-    Array edits;
+    Array edits, cellFormats, links;
+    void formatCell(const QTextBlock &block, int table, int row, int column);
     QVector<Picture> pictures;
     Array encodedPictures() const;
 };
@@ -58,5 +74,6 @@ QTextTableFormat tableStyle();
 Obj documentPage(QTextDocument *document);
 void setDocumentPage(QTextDocument *document, const Obj &setup);
 
+const QMap<QString, QColor> &wordHighlights();
 Obj fontInfo(QTextCharFormat fmt);
 QTextCharFormat character(Obj run);

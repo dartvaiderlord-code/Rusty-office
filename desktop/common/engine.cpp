@@ -56,7 +56,7 @@ bool Engine::requiresImport(const QString &path) {
     return suffix == "doc" || suffix == "xls" || suffix == "xlsb";
 }
 
-Obj Engine::open(const QString &path, const QString &format) {
+Obj Engine::open(const QString &path, const QString &format, bool asTemplate) {
     bool word = format == "docx";
     if (path.isEmpty())
         return file(word ? Obj{{"op", "new_word"}}
@@ -64,6 +64,15 @@ Obj Engine::open(const QString &path, const QString &format) {
     auto suffix = QFileInfo(path).suffix().toLower();
     if (!extensions(word).contains(suffix))
         throw QString("Выберите документ %1.").arg(word ? "Word" : "Excel");
+    if (asTemplate) {
+        const auto prefix = word ? QString("dot") : QString("xlt");
+        if (suffix != prefix + 'x' && suffix != prefix + 'm')
+            throw QString("Выберите шаблон документа.");
+        auto result = file({{"op", "from_template"}, {"path", path}});
+        if (result["format"].toString() != format.left(3) + suffix.right(1))
+            throw QString("Тип нового документа не соответствует шаблону.");
+        return result;
+    }
     bool convert = requiresImport(path);
     auto result = file({{"op", convert ? "import_legacy" : "open"}, {"path", path}});
     if (result["format"].toString() != (convert ? format : suffix))

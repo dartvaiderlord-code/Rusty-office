@@ -30,4 +30,28 @@ JSON
 {"op":"rename_sheet","sheet":"Заказы","name":"Итоги месяца"}
 JSON
 
-dotnet run --project scripts/validate-ooxml -c Release -- "$work"/*.docx "$work"/*.xlsx "$@"
+"$office" edit "$work/patched.docx" "$work/styled.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"patch_format","paragraph":1,"from":"Сроки поставок на июль","spans":[{"start":2,"end":10,"font":{"bold":true,"italic":true,"family":"Arial","points":13.5,"color":"134573","highlight":"yellow","underline":true}}],"format":{"align":"center","before_pt":2,"left_pt":10,"keep_next":true,"line_spacing":1.25},"page_break":true},
+    {"op":"patch_cell_format","table":0,"row":2,"column":0,"from":"Бумага & ручки","spans":[{"start":0,"end":6,"font":{"strike":true}}]}
+]}
+JSON
+
+"$office" edit "$work/styled.docx" "$work/linked.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"patch_link","paragraph":1,"from":"Сроки поставок на июль","start":6,"end":14,"url":"https://example.org/doc?id=3&year=2026"}
+]}
+JSON
+
+"$office" edit "$work/layout.xlsx" "$work/filtered.xlsx" - >/dev/null <<'JSON'
+{"op":"change_layout","sheet":"Заказы","changes":[{"action":"auto_filter","range":"A1:D3","filters":[{"column":1,"values":["Январь"],"blank":false}]}]}
+JSON
+"$office" edit "$work/filtered.xlsx" "$work/cleared.xlsx" - >/dev/null <<'JSON'
+{"op":"change_layout","sheet":"Заказы","changes":[{"action":"auto_filter","range":null,"filters":[]}]}
+JSON
+"$office" make-template "$work/styled.docx" "$work/styled.dotx"
+"$office" from-template "$work/styled.dotx" "$work/letter.docx"
+"$office" make-template "$work/filtered.xlsx" "$work/filtered.xltx"
+"$office" from-template "$work/filtered.xltx" "$work/report.xlsx"
+
+dotnet run --project scripts/validate-ooxml -c Release -- "$work"/*.docx "$work"/*.xlsx "$work"/*.dotx "$work"/*.xltx "$@"

@@ -8,6 +8,7 @@ pub mod paper;
 pub mod protocol;
 pub mod recovery;
 pub mod render;
+mod templates;
 pub mod word;
 
 use recovery::Recovery;
@@ -182,10 +183,13 @@ impl Session {
         let mut session = Self::from_bytes(book.save_to_buffer()?)?;
         // A newly authored workbook may have placeholder caches from the writer.
         // Materialize the first calculation, keeping opened files byte-exact.
-        let result = session.workbook()?.to_preserved_xlsx_bytes()?;
-        if session.format == Format::Xlsx && !session.is_read_only() {
-            package::check_size(result.bytes.len())?;
-            session.data = result.bytes.into();
+        if session.format == Format::Xlsx
+            && !session.is_read_only()
+            && let Some(Model::Excel(book)) = &session.model
+        {
+            let bytes = book.authored_bytes(&session.data)?;
+            package::check_size(bytes.len())?;
+            session.data = bytes.into();
         }
         Ok(session)
     }
@@ -332,7 +336,7 @@ impl Session {
     ) -> Result<T> {
         if self.format.is_word() && self.strict {
             return Err(invalid(
-                "Strict Word editing supports appending plain paragraphs and patching text only",
+                "Strict Word editing supports appending plain paragraphs and patching selected text and formatting",
             ));
         }
         let Model::Word(mut doc) = self.begin()? else {
@@ -426,8 +430,17 @@ impl Session {
         if self.format.is_word() || self.read_only {
             return Err(invalid("expected editable workbook"));
         }
-        let data: Arc<[u8]> = excel::layout::apply(&self.data, sheet, changes)?.into();
+        let mut data: Arc<[u8]> = excel::layout::apply(&self.data, sheet, changes)?.into();
         let model = Model::load(self.format, self.strict, data.clone())?;
+        if changes
+            .iter()
+            .any(|change| matches!(change, excel::layout::Change::AutoFilter { .. }))
+        {
+            self.ensure_model()?;
+            if let (Some(Model::Excel(before)), Model::Excel(book)) = (&self.model, &model) {
+                data = book.filter_caches(before, data)?;
+            }
+        }
         self.commit(model, data)
     }
     pub fn undo(&mut self) -> Result<()> {

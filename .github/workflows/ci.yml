@@ -1,7 +1,7 @@
 name: Core
 on:
   push:
-    branches-ignore: [integration/office-alpha8]
+    branches-ignore: ["integration/office-alpha*"]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -22,6 +22,9 @@ jobs:
       - run: cargo clippy --locked --all-targets --no-deps -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --locked --release
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/check_desktop_office.ps1 -Binary target/release/rusty-office.exe -CheckCommands
       - if: runner.os == 'Linux'
         run: |
           cc -std=c11 -Wall -Werror -Iinclude tests/c_api.c -Ltarget/release -lrusty_office -o target/c_api
@@ -44,7 +47,8 @@ jobs:
           python3 scripts/fetch_poi.py target/legacy-poi --legacy
           cargo test --locked --test legacy -- --ignored
           target/interop/bin/python scripts/fetch_poi.py target/poi
-          target/interop/bin/python scripts/interop.py target/release/rusty-office target/poi
+          target/interop/bin/python scripts/check_templates.py target/release/rusty-office target/poi
+          target/interop/bin/python scripts/interop.py target/release/rusty-office target/poi --compare
   android:
     runs-on: ubuntu-latest
     steps:

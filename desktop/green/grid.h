@@ -27,6 +27,9 @@ class Grid : public QTableView {
     int sectionStart(QHeaderView *header, int index) const;
     void updateHeaders();
     void paintPanes(QPainter &painter);
+    void paintFilters(QPainter &painter);
+    QToolButton *listButton = nullptr;
+    void updateValidationList();
     QRect selectionBlock() const;
     QRect viewportBox(const QRect &cells) const;
     QRect handleBox() const;
@@ -57,6 +60,7 @@ protected:
 
 public:
     Grid();
+    bool showValidationList();
     void setPanes(const Obj &pane, const QList<QRect> &spans);
     QRect visualRect(const QModelIndex &idx) const override;
     QModelIndex indexAt(const QPoint &point) const override;
@@ -64,6 +68,10 @@ public:
     QString origin, shown;
     std::function<void(QString)> startFormula;
     std::function<void(QRect, QRect)> fill;
+    QRect filterArea;
+    QSet<int> filteredColumns;
+    std::function<void(int)> filterRequested;
+    QRect filterButtonRect(int column) const;
     void bind(QLineEdit *editor);
     void updateFormula(bool pending);
     bool editing() const { return state() == EditingState; }

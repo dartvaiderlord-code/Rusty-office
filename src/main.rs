@@ -8,6 +8,8 @@ use std::io::{self, Read, Write};
 const HELP: &str = r#"rusty-office
   new-word OUTPUT.docx [REQUEST.json]
   new-excel OUTPUT.xlsx [SHEET ...]
+  from-template TEMPLATE OUTPUT
+  make-template FILE OUTPUT
   import-legacy FILE OUTPUT   (trusted DOC, XLS or XLSB via local LibreOffice)
   info FILE
   query FILE REQUEST.json [RENDER.json]
@@ -54,12 +56,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Session::new_excel(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>())?
                 .save(out)?;
         }
-        ["import-legacy", file, out] => {
+        [
+            op @ ("import-legacy" | "from-template" | "make-template"),
+            file,
+            out,
+        ] => {
             let path = std::path::absolute(out)?;
             if path.try_exists()? {
                 return Err("choose a new output file for the converted document".into());
             }
-            let session = Session::import_legacy(file)?;
+            let session = match *op {
+                "from-template" => Session::from_template(file)?,
+                "make-template" => Session::open(file)?.as_template()?,
+                _ => Session::import_legacy(file)?,
+            };
             if !path
                 .extension()
                 .is_some_and(|s| s.eq_ignore_ascii_case(session.format().extension()))

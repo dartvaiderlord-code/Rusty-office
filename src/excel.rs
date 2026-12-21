@@ -1,5 +1,8 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
+mod arrays;
 mod compat;
+mod visibility;
+pub(crate) use arrays::requires_excel_recalc;
 pub mod layout;
 use crate::{Format, Result, invalid, package};
 use formualizer::{LiteralValue as Literal, Workbook, XlsxRecalculateOptions};
@@ -35,6 +38,10 @@ pub struct Edit {
 pub struct Calculation {
     pub formulas: usize,
     pub errors: usize,
+    /// Unavailable formula caches must be recalculated by a compatible host.
+    pub requires_excel_recalc: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_reason: Option<String>,
     pub unknown_functions: BTreeMap<String, usize>,
     pub external_links_used: usize,
     pub caches_updated: usize,
@@ -120,7 +127,9 @@ fn workbook_type(bytes: &[u8], format: Format) -> Result<Vec<u8>> {
 pub(crate) struct Book {
     pub(crate) workbook: Workbook,
     projection: compat::Projection,
+    visibility: Option<visibility::Projection>,
     editable_sheets: HashSet<String>,
+    array_views: HashMap<String, arrays::View>,
 }
 pub(crate) fn open(format: Format, data: Arc<[u8]>) -> Result<Book> {
     let data = if format == Format::Xlsx {
@@ -129,11 +138,34 @@ pub(crate) fn open(format: Format, data: Arc<[u8]>) -> Result<Book> {
         workbook_type(&data, Format::Xlsx)?.into()
     };
     let (projection, working) = compat::Projection::prepare(data)?;
+    let (mut workbook, visibility) = visibility::Projection::load(working)?;
+    if let Some(view) = &visibility {
+        view.hydrate(&mut workbook)?;
+    }
     Ok(Book {
-        workbook: load(working)?,
+        workbook,
+        visibility,
         projection,
         editable_sheets: HashSet::new(),
+        array_views: HashMap::new(),
     })
+}
+
+impl Book {
+    pub(crate) fn authored_bytes(&self, data: &[u8]) -> Result<Vec<u8>> {
+        if self.visibility.is_some() {
+            visibility::refresh(&self.workbook, None, data)
+        } else {
+            Ok(self.workbook.to_preserved_xlsx_bytes()?.bytes)
+        }
+    }
+
+    pub(crate) fn filter_caches(&self, before: &Self, data: Arc<[u8]>) -> Result<Arc<[u8]>> {
+        if self.visibility.is_some() || before.visibility.is_some() {
+            return Ok(visibility::refresh(&self.workbook, Some(&before.workbook), &data)?.into());
+        }
+        Ok(data)
+    }
 }
 
 pub(crate) fn load(data: Arc<[u8]>) -> Result<Workbook> {
@@ -398,17 +430,36 @@ pub(crate) fn apply(
 ) -> Result<(Box<Book>, Vec<u8>, Calculation)> {
     model.check_access(data, edits)?;
     let book = &mut model.workbook;
+    if let Some(view) = &model.visibility {
+        *book = load(view.private.clone())?;
+    }
     let formulas = stage(book, edits)?;
     book.evaluate_all()?;
-    let mut result = book.to_preserved_xlsx_bytes()?;
+    let mut result = match book.to_preserved_xlsx_bytes() {
+        Ok(result) => result,
+        Err(formualizer::workbook::IoError::CalculationDeferred {
+            reason:
+                formualizer::workbook::CalculationDeferredReason::AffectedArrayCoverageUnverified,
+            context,
+        }) if formulas.is_empty() => {
+            return arrays::preserve(format, data, edits, context);
+        }
+        Err(error) => return Err(error.into()),
+    };
     if !formulas.is_empty() {
         let data = inject(&result.bytes, formulas)?;
-        *book = load(data.into())?;
+        let (next, projected) = visibility::Projection::load(data.into())?;
+        if projected.is_some() {
+            model.visibility = projected;
+        }
+        *book = next;
         result = book.to_preserved_xlsx_bytes()?;
     }
     let report = Calculation {
         formulas: result.formula_cells,
         errors: result.summary.errors,
+        requires_excel_recalc: false,
+        deferred_reason: None,
         unknown_functions: result.summary.unknown_functions,
         external_links_used: result.external_links_used,
         caches_updated: result.cache_cells_changed,
@@ -416,11 +467,20 @@ pub(crate) fn apply(
         coverage: result.coverage,
         diagnostics: result.operation_diagnostics.samples,
     };
-    let bytes = model.projection.restore(result.bytes)?;
+    let bytes = if let Some(view) = &mut model.visibility {
+        view.private = result.bytes.into();
+        let data = view.restore(&view.private)?;
+        view.hydrate(book)?;
+        visibility::refresh(book, None, &data)?
+    } else {
+        result.bytes
+    };
+    let bytes = model.projection.restore(bytes)?;
     let output = if format == Format::Xlsx {
         bytes
     } else {
         workbook_type(&bytes, format)?
     };
+    model.array_views.clear();
     Ok((model, output, report))
 }

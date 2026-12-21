@@ -1,5 +1,6 @@
 //! Targeted edits to SpreadsheetML layout. Refuse ambiguous transformations
 //! rather than rebuilding the workbook and discarding producer extensions.
+pub mod autofilter;
 pub mod clipboard;
 pub mod print;
 pub(crate) mod rename;
@@ -17,6 +18,11 @@ use zip::ZipArchive;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+    AutoFilter {
+        range: Option<String>,
+        #[serde(default)]
+        filters: Vec<autofilter::Filter>,
+    },
     PageSetup {
         setup: print::Setup,
     },
@@ -378,6 +384,15 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             return Err(invalid("protected worksheet"));
         }
         xml = match change {
+            Change::AutoFilter { range, filters } => {
+                if updates.contains_key("xl/workbook.xml") {
+                    return Err(invalid("expected one filter change per transaction"));
+                }
+                let (worksheet, workbook) =
+                    autofilter::apply(&mut zip, sheet, &xml, root, range.as_deref(), filters)?;
+                updates.insert("xl/workbook.xml".to_owned(), workbook);
+                worksheet
+            }
             Change::PageSetup { setup } => print::setup(&xml, setup)?,
             Change::PageBreaks { rows, columns } => print::breaks(&xml, rows, columns)?,
             Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
@@ -447,9 +462,26 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
         .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
     Ok(
         json!({"print":print::inspect(root),"merges":merges,"columns":columns,"rows":rows,"pane":pane,
-        "date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
+        "auto_filter":autofilter::inspect(root),"date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
         "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
     )
+}
+
+/// openpyxl emits an empty workbookProtection element even on a new,
+/// unlocked workbook. Treat only empty or explicitly disabled settings as inert.
+/// Keep refusing credentials, unknown settings and active locks.
+fn workbook_protected(workbook: Node<'_, '_>) -> bool {
+    workbook
+        .children()
+        .filter(|n| n.has_tag_name("workbookProtection"))
+        .any(|n| {
+            n.children().any(|c| c.is_element())
+                || n.attributes().any(|a| {
+                    a.namespace().is_some()
+                        || !matches!(a.name(), "lockStructure" | "lockWindows" | "lockRevision")
+                        || !matches!(a.value(), "0" | "false")
+                })
+        })
 }
 
 /// Add a blank worksheet by extending the three package indexes. Existing
@@ -471,7 +503,7 @@ pub(crate) fn add_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let rel_doc = Document::parse(&rels)?;
     let type_doc = Document::parse(&types)?;
     let workbook = root(&book_doc)?;
-    if child(workbook, "workbookProtection").is_some() {
+    if workbook_protected(workbook) {
         return Err(invalid("expected unprotected workbook"));
     }
     let (main, rel_ns) = match workbook.default_namespace() {

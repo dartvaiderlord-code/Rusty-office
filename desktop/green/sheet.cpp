@@ -65,9 +65,8 @@ QString worksheetPath(const Package &zip, const QString &sheet) {
     return {};
 }
 
-// Resolve only direct formatting exposed by change_layout. Theme and
-// conditional styles are retained in the workbook but aren't evaluated here.
-static QVector<Obj> cellStyles(const QByteArray &xml) {
+// Keep a direct style separate from conditional paint overrides.
+static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colors) {
     QVector<Obj> fonts, styles;
     QVector<QString> fills;
     QHash<int, QString> numberFormats;
@@ -81,7 +80,7 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
         if (!reader.isStartElement())
             continue;
         auto attrs = reader.attributes();
-        auto color = attrs.value("rgb").right(6).toString();
+        auto color = (name == "color" || name == "fgColor") ? colors.resolve(attrs) : QString();
         if (name == "fonts" || name == "fills" || name == "cellXfs" || name == "numFmts")
             section = name.toString();
         if (section == "numFmts" && name == "numFmt") {
@@ -147,11 +146,27 @@ void Sheet::read(Engine &engine, const QString &sheet) {
     name = sheet;
     layout = engine.request({{"op", "layout"}, {"sheet", sheet}}).toObject();
     Package zip(engine.output("original"));
-    formats = cellStyles(zip.part("xl/styles.xml", 16 << 20));
+    auto styles = zip.part("xl/styles.xml", 16 << 20);
+    QByteArray theme;
+    try {
+        theme = zip.part("xl/theme/theme1.xml", 2 << 20);
+    } catch (const QString &) {
+        // An optional theme should not prevent editing a worksheet.
+    }
+    const WorkbookColors palette(theme);
+    formats = cellStyles(styles, palette);
     ids.clear();
+    auto worksheet = zip.part(worksheetPath(zip, sheet), 128 << 20);
+    lists.read(worksheet, zip, name);
+    conditions.read(worksheet, styles, palette);
+    try {
+        conditions.summarize(worksheet, &engine, name);
+    } catch (const QString &) {
+        conditions.summarize({}, nullptr, name);
+    }
     if (formats.size() < 2)
         return;
-    QXmlStreamReader cells(zip.part(worksheetPath(zip, sheet)));
+    QXmlStreamReader cells(worksheet);
     while (!cells.atEnd()) {
         cells.readNext();
         if (!cells.isStartElement() || cells.name() != "c")
@@ -164,6 +179,17 @@ void Sheet::read(Engine &engine, const QString &sheet) {
             ids.insert(key(p.y(), p.x()), id);
     }
 }
+void Sheet::refreshScales(Engine &engine) {
+    if (!conditions.needsSummary())
+        return;
+    try {
+        Package zip(engine.output("original"));
+        conditions.summarize(zip.part(worksheetPath(zip, name), 128 << 20), &engine, name);
+    } catch (const QString &) {
+        conditions.summarize({}, nullptr, name);
+    }
+}
+
 Obj Sheet::format(int r, int c) const { return formats.value(ids.value(key(r, c))); }
 
 Obj Cells::cell(int r, int c) const {
@@ -213,6 +239,23 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
     if (!idx.isValid())
         return {};
     auto fmt = sheet.format(idx.row(), idx.column());
+    if (!sheet.conditions.empty() &&
+        (role == Qt::FontRole || role == Qt::ForegroundRole || role == Qt::BackgroundRole ||
+         role == Qt::DisplayRole)) {
+        auto id = key(idx.row(), idx.column());
+        auto overrides = conditionalCache.object(id);
+        if (!overrides && !worker.busy() && !readError) {
+            auto value = cell(idx.row(), idx.column()).value("value");
+            auto changes = sheet.conditions.evaluate(idx.row(), idx.column(), value, [this](int r, int c) {
+                return cell(r, c).value("value");
+            });
+            overrides = new Obj(std::move(changes));
+            conditionalCache.insert(id, overrides);
+        }
+        if (overrides)
+            for (auto it = overrides->constBegin(); it != overrides->constEnd(); ++it)
+                fmt.insert(it.key(), it.value());
+    }
     if (role == Qt::FontRole) {
         QFont font(fmt["family"].toString("Liberation Sans"));
         font.setStrikeOut(fmt["strike"].toBool());
@@ -222,6 +265,8 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
         font.setUnderline(fmt["underline"].toBool());
         return font;
     }
+    if (role == Qt::BackgroundRole && fmt.contains("_bar"))
+        return ConditionalFormats::bar(fmt);
     if (role == Qt::BackgroundRole && fmt.contains("fill"))
         return QColor("#" + fmt["fill"].toString());
     if (role == Qt::ForegroundRole && fmt.contains("color"))
@@ -251,6 +296,8 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
     }
     if (showFormulas && item["formula"].isString())
         return item["formula"].toString();
+    if (fmt["_hide"].toBool())
+        return QString();
     return display(value, fmt, sheet.layout["date1904"].toBool());
 }
 Qt::ItemFlags Cells::flags(const QModelIndex &idx) const {
@@ -277,6 +324,7 @@ bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
 }
 void Cells::invalidate() {
     cache.clear();
+    conditionalCache.clear();
     readError = false;
     emit dataChanged(index(0, 0), index(Rows - 1, Columns - 1));
 }
