@@ -1,5 +1,8 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
 mod arrays;
+pub mod charts;
+pub mod pivot;
+pub mod structure;
 mod compat;
 mod sort;
 mod visibility;

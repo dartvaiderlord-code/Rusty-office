@@ -7,6 +7,7 @@ mod package;
 pub mod paper;
 pub mod protocol;
 pub mod recovery;
+pub mod review;
 pub mod render;
 mod templates;
 pub mod word;

@@ -13,3 +13,4 @@ HEADERS += validation.h
 HEADERS += sort_dialog.h
 HEADERS += charts.h
 SOURCES += charts.cpp chart_view.cpp
+HEADERS += sheet_actions.h pivot_dialog.h chart_edit.h

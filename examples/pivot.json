@@ -1,0 +1,11 @@
+{
+  "op": "pivot_table",
+  "pivot": {
+    "sheet": "Заказы",
+    "range": "A1:D3",
+    "target": "Отчёт",
+    "row": 1,
+    "value": 2,
+    "function": "sum"
+  }
+}

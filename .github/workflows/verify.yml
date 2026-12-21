@@ -8,9 +8,8 @@ env:
   CARGO_TERM_COLOR: never
   ALT: alt@sha256:5edc92edf6bc866824427f05834ffff3f815974fc1cd9840e0dda2492d11ce30
 jobs:
-  prepare:
+  format:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,22 +17,69 @@ jobs:
       - run: |
           rustup update stable --no-self-update
           rustup default stable
+          rustup component add rustfmt
+          cargo fmt
+          git diff | gzip | base64 | sed 's/^/FMT:/'
+          git diff --exit-code --quiet
+  logic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+          cargo fmt
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: office-debug-
+      - run: cargo test --locked --all-targets --no-fail-fast -- --nocapture
+      - if: always()
+        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+          cargo fmt
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             target/debug
-          key: office-debug-${{ hashFiles('Cargo.lock') }}-preparebeta1
+          key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: office-debug-
-      - run: |
+      - if: always()
+        run: |
           cargo build --locked
-          cargo test --locked --test autofilter --test word_format_preserve
-      - uses: actions/cache@v4
-        with:
-          path: target/qt-p10.tar.zst
-          key: p10-image-${{ hashFiles('packaging/p10.Dockerfile', 'packaging/fetch_rpms.py') }}
-      - run: |
-          if ! test -f target/qt-p10.tar.zst; then
-            docker build -t office-build -f packaging/p10.Dockerfile packaging
-            docker save office-build | zstd -T2 -3 > target/qt-p10.tar.zst
-          fi
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
+      - run: target/interop/bin/python scripts/check_edits.py target/debug/rusty-office
+      - if: always()
+        run: target/interop/bin/python scripts/check_office_features.py target/debug/rusty-office
+      - if: always()
+        run: sh scripts/validate_ooxml.sh target/debug/rusty-office
+      - if: always()
+        run: pwsh -NoLogo -NoProfile -File scripts/check_desktop_office.ps1 -Binary target/debug/rusty-office -CheckCommands
+      - if: always()
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation
+      - if: always()
+        run: RUSTY_TEST_CHARTS=$PWD/target/chart-fixture.xlsx CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh green
+      - if: always()
+        run: CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh blue

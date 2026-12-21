@@ -34,6 +34,7 @@ jobs:
           target/interop/bin/python scripts/interop.py target/release/rusty-office
           target/interop/bin/python scripts/check_formulas.py target/release/rusty-office
           target/interop/bin/python scripts/check_edits.py target/release/rusty-office
+          target/interop/bin/python scripts/check_office_features.py target/release/rusty-office
           sh scripts/validate_ooxml.sh target/release/rusty-office
       - if: runner.os == 'Linux'
         run: |

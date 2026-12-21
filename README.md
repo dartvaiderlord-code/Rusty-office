@@ -1,8 +1,8 @@
 # Rusty-office
 
-**0.1.0-alpha.11 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
+**0.9.0-beta.1 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
 
-[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.1.0-alpha.11/rusty-office-0.1.0-alt0.11.alpha.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v0.1.0-alpha.11)
+[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.0-beta.1/rusty-office-0.9.0-alt0.1.beta.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v0.9.0-beta.1)
 
 - **[Rusty Office Blue](docs/blue.md)** — текстовый редактор DOCX с оформлением текста, списками, таблицами, поиском, предпросмотром и экспортом PDF.
 - **[Rusty Office Green](docs/green.md)** — редактор XLSX с формулами, несколькими листами, стилями и оформлением диапазонов.
@@ -14,7 +14,7 @@
 - **Blue** позволяет добавлять, редактировать и удалять [примечания](docs/word-comments.md). Выделите текст одного абзаца и нажмите Ctrl+Alt+M. На вкладке «Рецензирование» можно перейти к следующему примечанию. Сложные обсуждения с ответами защищены от удаления.
 - **Green** позволяет [сортировать диапазон по столбцу](docs/sort.md) с заголовками или без них. Строки переносятся со стилями и относительными ссылками. На листе с включённым фильтром редактор защищает скрытые данные при заполнении, вставке и замене.
 - **Диаграммы Excel** доступны через «Вид → Диаграммы». Для столбчатой, линейчатой, круговой диаграммы или графика можно посмотреть значения рядов. Изменять сам объект пока нельзя.
-- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.1.0-alpha.11/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.1.0-alpha.11/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
+- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.0-beta.1/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.0-beta.1/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
 
 ## Что изменилось в альфе 10
 
@@ -58,12 +58,12 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ```sh
 apt-get update
-apt-get install ./rusty-office-0.1.0-alt0.11.alpha.x86_64.rpm
+apt-get install ./rusty-office-0.9.0-alt0.1.beta.x86_64.rpm
 ```
 
 Оба редактора появятся в меню «Офис». Команды запуска — `rusty-office-blue` и `rusty-office-green`. Пакет обновляет прежнюю версию `rusty-office`, сохраняя консольную программу, библиотеку и заголовок C. Для удаления используйте `apt-get remove rusty-office`.
 
-## Ядро Rusty-office 0.1.0-alpha.11
+## Ядро Rusty-office 0.9.0-beta.1
 
 Оба редактора используют одну локальную библиотеку Rust. Для редакторов выбран C++17 с Qt 5 Widgets. Интерфейс работает через C ABI, у каждого окна свой рабочий поток. Подключение к сети для редактирования не требуется. [Инструкции по сборке графических приложений и RPM](packaging/README.md).
 
