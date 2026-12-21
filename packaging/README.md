@@ -16,27 +16,35 @@ sh packaging/check-rpm.sh target/rpm/RPMS/x86_64/*.rpm
 
 При передаче `CARGO_TARGET_DIR` укажите соответствующий каталог `release` вторым аргументом `bundle.py`. Пакет собирается из проверенных бинарных файлов. Имя архива и версия в spec должны соответствовать версии в Cargo.toml. Подпись пакета автоматически не создаётся.
 
-## Сборка настольных редакторов alpha.5
+## Сборка настольных редакторов alpha.8
 
-Ветка `gui/blue` содержит текстовый редактор, `gui/green` — табличный. Общий тег `v0.1.0-alpha.5` объединяет обе ветки, для сборки общего RPM нужен этот тег. Архив ядра от исходного тега `v0.1.0-alpha.4` не менялся. CLI и Cargo.toml показывают версию ядра.
-
-В корне checkout подготовьте архив. Для скачивания показан GitHub CLI.
+Общий RPM с Blue и Green собирается из тега `v0.1.0-alpha.8`. Пакет по первому рецепту содержит только ядро. Для поставки с графическими приложениями выполните в корне исходников следующие команды.
 
 ```sh
-mkdir -p target/core
-gh release download v0.1.0-alpha.4 -R dartvaiderlord-code/Rusty-office -p '*linux-x86_64.tar.gz' -D target/core
-echo 'f637c22b16abb299894e668bbb415cc7665e9a465e9b67e93f5227a423bc89e0  target/core/Rusty-office-0.1.0-alpha.4-linux-x86_64.tar.gz' | sha256sum -c -
-tar xzf target/core/Rusty-office-0.1.0-alpha.4-linux-x86_64.tar.gz -C target/core
+sh packaging/alt104.sh
+python3 packaging/bundle.py target/core
 ```
 
 Под Альт p10 x86-64 установите `gcc-c++ make qt5-base-devel qt5-svg-devel libzip-devel fontconfig fonts-ttf-liberation qt5-translations`. Сборка и тестирование выполняются от обычного пользователя.
 
 ```sh
-export CORE_DIR="$PWD/target/core/Rusty-office-0.1.0-alpha.4-linux-x86_64"
+export CORE_DIR="$PWD/target/optimized/release"
 sh desktop/build.sh
 sh desktop/test.sh
 ```
 
-Тесты Qt offscreen работают с временными документами. Снимки окон находятся в `target/desktop/test-blue/blue.png` и `target/desktop/test-green/green.png`. Для разработки вместо архива можно собрать ядро командой `cargo build --locked --release` и не задавать CORE_DIR.
+Тесты Qt offscreen работают с временными документами. Снимки окон находятся в `target/desktop/test-blue/blue.png` и `target/desktop/test-green/green.png`. Для разработки можно собрать ядро командой `cargo build --locked --release` и не задавать CORE_DIR.
 
-В том же дереве с готовыми программами запустите `sh packaging/desktop-rpm.sh` в Debian 13 с пакетами `rpm` и `desktop-file-utils`. Скрипт проверяет контрольную сумму архива, имена запуска и заголовок API. Итоговый файл появится в `target/desktop-rpm/RPMS/x86_64/`. Для проверки установите пакет в тестовую систему p10 с `xorg-xvfb` и `xdotool`, затем запустите `bash packaging/check-desktop.sh` от обычного пользователя. Скрипт использует отдельный дисплей :93.
+В том же дереве с готовыми программами запустите `sh packaging/desktop-rpm.sh` в Debian 13 с пакетами `rpm` и `desktop-file-utils`. Скрипт проверяет коммит сборки и совпадение бинарных файлов архива с локальными, имена запуска и заголовок API. Итоговый файл появится в `target/desktop-rpm/RPMS/x86_64/`. Для проверки установите пакет в тестовую систему p10 с `xorg-xvfb` и `xdotool`, затем запустите `bash packaging/check-desktop.sh` от обычного пользователя. Скрипт использует отдельный дисплей :93.
+
+## Сборка и проверка RPM в контейнере
+
+После сборки ядра и подготовки `target/core` команды ниже собирают оба редактора в p10, запускают тесты Qt, создают RPM, устанавливают его в отдельный контейнер и открывают тестовые документы на дисплее Xvfb. Запустите от обычного пользователя с правом работы с Docker.
+
+```sh
+docker build -t office-build -f packaging/p10.Dockerfile packaging
+bash packaging/desktop-ci.sh
+bash packaging/artifacts.sh
+```
+
+При сборке образа APT выбирает пакеты по подписанному репозиторию Альт. Загрузчик получает RPM по HTTPS и передаёт их APT для установки. Для самих тестов сеть отключена. Результаты для публикации появятся в `target/artifacts`. Запускайте сборку из чистого дерева общего релиза. Ветка редактора содержит только свой интерфейс.

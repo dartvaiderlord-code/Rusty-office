@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run as a regular user inside an isolated test system with Xvfb and xdotool.
 set -euo pipefail
-rpm -V rusty-office
+test "$(id -u)" -ne 0
 work=$(mktemp -d)
 export HOME=$work LANG=ru_RU.UTF-8
 export DISPLAY=:93

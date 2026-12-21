@@ -243,6 +243,10 @@ fn stage(book: &mut Workbook, edits: &[Edit]) -> Result<Formulas> {
 
 // Resolve workbook relationships by ID. Sheet order and sheetId are not file names.
 fn sheets(zip: &mut package::Archive<'_>) -> Result<HashMap<String, String>> {
+    Ok(sheet_index(zip)?.0)
+}
+
+fn sheet_index(zip: &mut package::Archive<'_>) -> Result<(HashMap<String, String>, bool)> {
     let book = package::xml(zip, "xl/workbook.xml", 8 << 20)?;
     let rels = package::xml(zip, "xl/_rels/workbook.xml.rels", 8 << 20)?;
     let doc = roxmltree::Document::parse(&book)?;
@@ -282,7 +286,13 @@ fn sheets(zip: &mut package::Archive<'_>) -> Result<HashMap<String, String>> {
             paths.insert(name.to_owned(), path.clone());
         }
     }
-    Ok(paths)
+    let root = doc.root_element();
+    let date1904 = root.children().any(|n| {
+        n.has_tag_name("workbookPr")
+            && n.tag_name().namespace() == root.tag_name().namespace()
+            && matches!(n.attribute("date1904"), Some("1" | "true"))
+    });
+    Ok((paths, date1904))
 }
 
 /// Insert a formula immediately before the reserved numeric cache. All unrelated

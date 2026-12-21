@@ -1,4 +1,6 @@
 #include <QTest>
+#include <zip.h>
+#include <cstring>
 #define REQUIRE(expr)                                                                                        \
     do {                                                                                                     \
         if (!(expr))                                                                                         \
@@ -6,10 +8,82 @@
     } while (false)
 
 class BlueTest {
+    static QByteArray pictureSample(const QString &path) {
+        QImage tile(4, 3, QImage::Format_RGB32);
+        tile.fill(QColor("#186fac"));
+        QByteArray png;
+        QBuffer output(&png);
+        REQUIRE(output.open(QIODevice::WriteOnly));
+        REQUIRE(tile.save(&output, "PNG"));
+        output.close();
+        // Minimal OPC package independent of the Word writer. The first
+        // picture is inline between two text runs. The second is linked.
+        QByteArray xml = R"xml(<w:document
+ xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+ xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+ xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+ xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"
+ xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+ <w:body><w:p><w:r><w:t>Start</w:t></w:r>
+ <w:r><w:drawing><wp:inline><wp:extent cx="914400" cy="685800"/>
+ <wp:docPr id="1" name="Sample"/>
+ <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">
+ <pic:pic><pic:nvPicPr><pic:cNvPr id="1" name="tile.png"/><pic:cNvPicPr/></pic:nvPicPr>
+ <pic:blipFill><a:blip r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>
+ <pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="914400" cy="685800"/></a:xfrm>
+ <a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>
+ </a:graphicData></a:graphic></wp:inline></w:drawing></w:r>
+ <w:r><w:t>End</w:t></w:r></w:p>
+ <w:p><w:r><w:t>Report</w:t></w:r></w:p><w:sectPr/></w:body></w:document>)xml";
+        int start = xml.indexOf("<w:r><w:drawing>");
+        int end = xml.indexOf("</w:drawing></w:r>") + int(strlen("</w:drawing></w:r>"));
+        auto linked = xml.mid(start, end - start);
+        linked.replace("r:embed=\"rId1\"", "r:link=\"rId2\"").replace("id=\"1\"", "id=\"2\"");
+        xml.insert(end, linked);
+        QMap<QByteArray, QByteArray> parts{
+            {"[Content_Types].xml", R"xml(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+              <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+              <Default Extension="xml" ContentType="application/xml"/>
+              <Default Extension="png" ContentType="image/png"/>
+              <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+              </Types>)xml"},
+            {"_rels/.rels", R"xml(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+              </Relationships>)xml"},
+            {"word/_rels/document.xml.rels", R"xml(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/tile.png"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" TargetMode="External" Target="https://example.invalid/tile.png"/>
+              </Relationships>)xml"},
+            {"word/document.xml", xml}, {"word/media/tile.png", png}};
+        auto zip = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_EXCL, nullptr);
+        REQUIRE(zip);
+        for (auto it = parts.cbegin(); it != parts.cend(); ++it) {
+            auto source = zip_source_buffer(zip, it.value().constData(), it.value().size(), 0);
+            REQUIRE(source && zip_file_add(zip, it.key().constData(), source, 0) >= 0);
+        }
+        REQUIRE(zip_close(zip) == 0);
+        return png;
+    }
+
 public:
     static void run(Blue &win, const QString &examples) {
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
+        // An unexpected modal should fail immediately, including its message
+        // in the CI log, instead of timing out during a save.
+        bool allowSimplified = false;
+        QTimer dialogs;
+        QObject::connect(&dialogs, &QTimer::timeout, &win, [&] {
+            auto box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                return;
+            if (allowSimplified && box->windowTitle() == "Упрощённая копия") {
+                box->button(QMessageBox::Yes)->click();
+                return;
+            }
+            qFatal("Unexpected dialog: %s", qPrintable(box->text()));
+        });
+        dialogs.start(40);
         auto file = tmp.filePath("Протокол.docx");
         win.start({});
         win.resize(1240, 820);
@@ -40,25 +114,325 @@ public:
         Engine engine;
         engine.open({}, "docx");
         engine.request(QJsonDocument::fromJson(input.readAll()).object());
+        auto note = Obj{{"op", "comment"}, {"anchor", "Сроки"}, {"text", "Проверить <даты>"},
+                        {"author", "Анна"}};
+        engine.request({{"op", "word"}, {"edits", Array{note}}});
         auto original = tmp.filePath("Материалы к встрече.docx");
         engine.save(original);
         REQUIRE(win.openFile(original));
         REQUIRE(win.edit->toPlainText().contains("Карандаши"));
+        win.commentsButton->click();
+        REQUIRE(win.commentText->isReadOnly());
+        REQUIRE(win.commentText->toPlainText().contains("Анна"));
+        REQUIRE(win.commentText->toPlainText().contains("Проверить <даты>"));
+        REQUIRE(!win.modified);
         QTest::qWait(300);
         REQUIRE(win.grab().save("blue.png"));
+        win.commentsButton->click();
         win.edit->insertPlainText("Итоги. ");
         auto copy = tmp.filePath("Итоги.docx");
+        REQUIRE(win.source);
+        auto changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 1);
+        REQUIRE(changes->first().toObject()["op"] == "patch_text");
         REQUIRE(win.saveFile(copy));
+        REQUIRE(win.source);
         auto imported = readWord(engine, copy);
         REQUIRE(imported.info["tables"].toInt() == 1);
+        REQUIRE(imported.info["comment_entries"].toArray().first().toObject()["text"] == "Проверить <даты>");
         REQUIRE(imported.info["footer"] == "Отдел снабжения");
         REQUIRE(engine.request({{"op", "text"}}).toString().contains("Итоги."));
+        auto cell = win.edit->document()->find("Карандаши");
+        REQUIRE(!cell.isNull() && cell.currentTable());
+        QTextCharFormat newFont;
+        newFont.setFontWeight(QFont::Bold);
+        cell.mergeCharFormat(newFont);
+        REQUIRE(win.needsCopy());
+        win.history(false);
+        cell = win.edit->document()->find("Карандаши");
+        cell.insertText("Ручки");
+        REQUIRE(!win.needsCopy());
+        REQUIRE(win.saveFile(copy));
+        REQUIRE(win.source);
+        REQUIRE(readWord(engine, copy).info["footer"] == "Отдел снабжения");
+        auto rows = engine.request({{"op", "table"}, {"index", 0}}).toArray();
+        REQUIRE(rows.at(2).toArray().at(0) == "Ручки");
+        REQUIRE(readWord(engine, original).info["tables"].toInt() == 1);
+        REQUIRE(engine.request({{"op", "table"}, {"index", 0}}).toArray().at(2).toArray().at(0)
+                == "Карандаши");
+        auto picture = tmp.filePath("Image.docx");
+        auto bytes = pictureSample(picture);
+        REQUIRE(win.openFile(picture));
+        auto firstBlock = win.edit->document()->begin();
+        REQUIRE(firstBlock.text() == QString("Start") + QChar(QChar::ObjectReplacementCharacter) + "End");
+        auto frag = firstBlock.begin();
+        ++frag;
+        REQUIRE(!frag.atEnd() && frag.fragment().charFormat().isImageFormat());
+        auto image = frag.fragment().charFormat().toImageFormat();
+        REQUIRE(image.width() == 96 && image.height() == 72);
+        auto resource = win.edit->document()->resource(QTextDocument::ImageResource, QUrl(image.name()));
+        REQUIRE(resource.value<QImage>().size() == QSize(4, 3));
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->insertPlainText(" 2026");
+        auto imageCopy = tmp.filePath("Image-copy.docx");
+        REQUIRE(win.saveFile(imageCopy) && win.source);
+        REQUIRE(win.openFile(imageCopy));
+        REQUIRE(win.edit->toPlainText().contains("Report 2026"));
+        Engine verify;
+        verify.open(imageCopy, "docx");
+        Package roundTrip(verify.output("original"));
+        REQUIRE(roundTrip.part("word/media/tile.png") == bytes);
+        REQUIRE(roundTrip.part("word/_rels/document.xml.rels").contains("example.invalid"));
         REQUIRE(win.openFile({}));
         REQUIRE(win.edit->toPlainText().isEmpty());
+        auto stats = Blue::statistics("Два слова\n📄");
+        REQUIRE(stats.words == 3 && stats.letters == 9 && stats.withSpaces == 10);
+        auto grid = win.edit->textCursor().insertTable(2, 2, tableStyle());
+        auto changeTable = [&](QString label) {
+            QMenu menu;
+            win.edit->tableActions(&menu, grid->cellAt(0, 0).firstCursorPosition());
+            for (auto action : menu.actions()) {
+                if (action->text() == label) {
+                    REQUIRE(action->isEnabled());
+                    action->trigger();
+                    return;
+                }
+            }
+            qFatal("Missing action: %s", qPrintable(label));
+        };
+        changeTable("Вставить строку ниже");
+        changeTable("Вставить столбец справа");
+        REQUIRE(grid->rows() == 3 && grid->columns() == 3);
+        changeTable("Удалить строку");
+        changeTable("Удалить столбец");
+        REQUIRE(grid->rows() == 2 && grid->columns() == 2);
+        win.history(false);
+        REQUIRE(grid->columns() == 3);
+        REQUIRE(win.saveFile(tmp.filePath("Строки.docx")));
+        REQUIRE(win.openFile({}));
+        auto data = new QMimeData;
+        data->setHtml("<p><b>Копия</b> <i>текста</i><img src='file:///missing.png' /></p>");
+        data->setText("Копия текста");
+        QApplication::clipboard()->setMimeData(data);
+        win.edit->paste();
+        REQUIRE(win.edit->toPlainText() == "Копия текста");
+        REQUIRE(win.edit->document()->begin().begin().fragment().charFormat().font().bold());
+        win.history(false);
+        REQUIRE(win.edit->toPlainText().isEmpty());
+        win.edit->plainPaste();
+        REQUIRE(!win.edit->currentFont().bold());
+        win.edit->moveCursor(QTextCursor::End);
+        QTest::keyClick(win.paper, Qt::Key_Return, Qt::ControlModifier);
+        REQUIRE(win.edit->textCursor().blockFormat().pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore);
+        auto doc = win.edit->document();
+        auto setup = documentPage(doc);
+        setup["orientation"] = "landscape";
+        setup["page_numbers"] = true;
+        setDocumentPage(doc, setup);
+        REQUIRE(win.edit->width() > 1000);
+        win.history(false);
+        REQUIRE(win.edit->width() < 1000);
+        win.history(true);
+        auto pages = tmp.filePath("Страницы.docx");
+        REQUIRE(win.saveFile(pages));
+        REQUIRE(win.openFile(pages));
+        REQUIRE(documentPage(doc)["orientation"] == "landscape");
+        REQUIRE(documentPage(doc)["page_numbers"].toBool());
+        REQUIRE(doc->lastBlock().blockFormat().pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore);
+        win.togglePages(true);
+        QTest::qWait(70);
+        REQUIRE(!win.modified);
+        REQUIRE(doc->pageSize().height() == win.edit->pageHeight);
+        REQUIRE(doc->pageCount() == 2);
+        REQUIRE(win.edit->height() >= win.edit->pageHeight * 2);
+        win.edit->moveCursor(QTextCursor::End);
+        REQUIRE(win.edit->currentPage() == 2);
+        win.togglePages(false);
+        QTest::qWait(50);
+        REQUIRE(doc->pageSize().height() < 0);
+        REQUIRE(!win.modified);
+        win.togglePages(true);
+        QTest::qWait(50);
+        REQUIRE(doc->pageCount() == 2);
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->paste();
+        allowSimplified = true;
+        REQUIRE(win.saveFile(tmp.filePath("Копия.docx")));
+        allowSimplified = false;
+        REQUIRE(win.render("png", 1).mid(1, 3) == "PNG");
+        REQUIRE(win.openFile({}));
+        auto insertEquation = [&](QString latex) {
+            QTimer::singleShot(30, &win, [&, latex] {
+                auto dialog = QApplication::activeModalWidget();
+                REQUIRE(dialog && dialog->objectName() == "equationEditor");
+                auto field = dialog->findChild<QLineEdit *>("latex");
+                REQUIRE(field);
+                field->setText(latex);
+                QTest::keyClick(field, Qt::Key_Return);
+            });
+        };
+        win.edit->insertPlainText("Формула ");
+        insertEquation(R"(\frac{a}{b}+\sqrt{x^2+1})");
+        win.equation(win.edit->textCursor());
+        auto math = equations::nearby(win.edit->textCursor());
+        REQUIRE(!math.isNull());
+        REQUIRE(math.charFormat().stringProperty(equations::MathML).contains("<mfrac>"));
+        insertEquation(R"(\frac{a}{c})");
+        win.equation(math);
+        win.edit->insertPlainText(" в строке");
+        auto equationsFile = tmp.filePath("Формулы.docx");
+        REQUIRE(win.saveFile(equationsFile));
+        REQUIRE(win.openFile(equationsFile));
+        REQUIRE(win.edit->toPlainText().endsWith(" в строке"));
+        auto cursor = win.edit->textCursor();
+        cursor.setPosition(8);
+        math = equations::nearby(cursor);
+        REQUIRE(!math.isNull());
+        REQUIRE(math.charFormat().stringProperty(equations::Source).contains("{c}"));
+        win.edit->setTextCursor(math);
+        win.edit->copy();
+        REQUIRE(QApplication::clipboard()->text().contains("frac"));
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->paste();
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
+        win.history(false);
+        REQUIRE(!win.modified);
+        QFile expr(examples + "/equations.json");
+        REQUIRE(expr.open(QIODevice::ReadOnly));
+        engine.open({}, "docx");
+        engine.request(QJsonDocument::fromJson(expr.readAll()).object());
+        auto example = tmp.filePath("Уравнения.docx");
+        engine.save(example);
+        REQUIRE(win.openFile(example));
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 6);
+        QTest::qWait(300);
+        REQUIRE(win.grab().save("equations.png"));
+        win.edit->insertPlainText("Задание. ");
+        auto output = tmp.filePath("Уравнения-копия.docx");
+        REQUIRE(win.saveFile(output));
+        REQUIRE(win.openFile(output));
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 6);
+        REQUIRE(win.render("pdf").startsWith("%PDF-"));
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText("Договор договор договоры\nуплата договора");
+        win.needle->setText("договор");
+        win.replacement->setText("договор №1");
+        win.wholeWords->setChecked(true);
+        win.matchCase->setChecked(true);
+        REQUIRE(win.replaceAll() == 1);
+        REQUIRE(win.edit->toPlainText() == "Договор договор №1 договоры\nуплата договора");
+        win.history(false);
+        win.matchCase->setChecked(false);
+        win.replacement->setText("");
+        REQUIRE(win.replaceAll() == 2);
+        win.history(false);
+        REQUIRE(win.edit->toPlainText() == "Договор договор договоры\nуплата договора");
+        win.edit->moveCursor(QTextCursor::Start);
+        win.preset({{"paragraph_style", "Heading1"}, {"bold", true}, {"points", 22}});
+        win.edit->moveCursor(QTextCursor::End);
+        win.preset({{"paragraph_style", "Heading2"}, {"bold", true}, {"points", 16}});
+        win.outlineButton->click();
+        REQUIRE(win.outline->topLevelItemCount() == 1);
+        REQUIRE(win.outline->topLevelItem(0)->childCount() == 1);
+        auto headers = documentPage(doc);
+        headers["header"] = "Закупки";
+        headers["footer"] = "Проект";
+        setDocumentPage(doc, headers);
+        auto headings = tmp.filePath("Заголовки.docx");
+        REQUIRE(win.saveFile(headings));
+        REQUIRE(win.openFile(headings));
+        REQUIRE(win.metadata["header"] == "Закупки");
+        REQUIRE(win.metadata["footer"] == "Проект");
+        REQUIRE(win.outline->topLevelItemCount() == 1);
+        REQUIRE(win.outline->topLevelItem(0)->childCount() == 1);
+        REQUIRE(doc->begin().blockFormat().stringProperty(paragraph::Style) == "Heading1");
+        REQUIRE(doc->lastBlock().blockFormat().stringProperty(paragraph::Style) == "Heading2");
+        win.marksButton->click();
+        REQUIRE(doc->defaultTextOption().flags().testFlag(QTextOption::ShowTabsAndSpaces));
+        win.marksButton->click();
+        REQUIRE(!win.modified);
+        win.edit->moveCursor(QTextCursor::End);
+        QTest::keyClick(win.paper, Qt::Key_Return);
+        REQUIRE(doc->lastBlock().blockFormat().stringProperty(paragraph::Style) == "Normal");
+        win.history(false);
+        REQUIRE(!win.modified);
+        win.outlineButton->click();
+        REQUIRE(win.openFile({}));
+        auto html = new QMimeData;
+        html->setText("Текст");
+        html->setHtml("<b>Текст</b>");
+        QApplication::clipboard()->setMimeData(html);
+        auto insertViaMenu = [&](QString label) {
+            std::unique_ptr<QMenu> menu(win.edit->buildMenu({0, 0}));
+            for (auto action : menu->actions())
+                if (action->text().startsWith(label)) {
+                    REQUIRE(action->isEnabled());
+                    action->trigger();
+                    return;
+                }
+            qFatal("Missing action");
+        };
+        insertViaMenu("Вставить с оформлением");
+        REQUIRE(doc->begin().begin().fragment().charFormat().font().bold());
+        win.history(false);
+        insertViaMenu("Вставить без оформления");
+        REQUIRE(win.edit->toPlainText() == "Текст");
+        REQUIRE(!doc->begin().begin().fragment().charFormat().font().bold());
+        win.edit->selectAll();
+        win.activateWindow();
+        win.paper->focusEditor();
+        QTest::qWait(60);
+        QTest::keyClick(win.paper, Qt::Key_1, Qt::ControlModifier | Qt::AltModifier);
+        REQUIRE(doc->begin().begin().fragment().charFormat().font().bold());
+        REQUIRE(win.edit->currentFont().bold());
+        REQUIRE(win.edit->fontPointSize() == 22);
+        auto menu = win.findChild<QMenu *>("styles");
+        REQUIRE(menu);
+        QSettings().remove("styles/personal");
+        menu->aboutToShow();
+        auto save = menu->actions().last();
+        REQUIRE(save->text().startsWith("Сохранить текущий"));
+        QTimer::singleShot(40, &win, [] {
+            auto dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dialog);
+            dialog->setTextValue("Шаблон");
+            dialog->accept();
+        });
+        save->trigger();
+        REQUIRE(QSettings().value("styles/personal").toMap().contains("Шаблон"));
+        menu->aboutToShow();
+        auto findAction = [&](QString text) {
+            for (auto action : menu->actions())
+                if (action->text() == text)
+                    return action;
+            qFatal("Missing style");
+        };
+        findAction("Обычный")->trigger();
+        REQUIRE(!win.edit->currentFont().bold());
+        findAction("Шаблон")->trigger();
+        REQUIRE(win.edit->fontPointSize() == 22);
+        auto remove = findAction("Удалить свой стиль")->menu();
+        REQUIRE(remove);
+        remove->actions().first()->trigger();
+        REQUIRE(QSettings().value("styles/personal").toMap().isEmpty());
+        win.edit->selectAll();
+        win.edit->insertPlainText(
+            QString("Абзац для автоматического переноса на новую страницу.\n").repeated(100));
+        QTest::qWait(150);
+        REQUIRE(doc->pageCount() >= 2);
+        REQUIRE(win.edit->currentPage() > 1);
+        auto pos = win.edit->textCursor().position();
+        win.togglePages(false);
+        win.togglePages(true);
+        REQUIRE(win.edit->textCursor().position() == pos);
+        REQUIRE(doc->pageCount() >= 2);
         qInfo() << "Blue OK";
     }
 };
 int main(int argc, char **argv) {
+    QTemporaryDir settings;
+    REQUIRE(settings.isValid());
+    qputenv("XDG_CONFIG_HOME", settings.path().toUtf8());
     QApplication app(argc, argv);
     configureApp(app, "Blue");
     Blue window;

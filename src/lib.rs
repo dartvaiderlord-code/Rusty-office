@@ -4,6 +4,7 @@ pub mod excel;
 mod ffi;
 mod namespaces;
 mod package;
+pub mod paper;
 pub mod protocol;
 pub mod recovery;
 pub mod render;
@@ -294,12 +295,21 @@ impl Session {
         Ok(())
     }
 
-    /// Preserve the source XML outside the insertion point for
-    /// append-only batches. Other edits use the rich Word model.
+    /// Patch existing text or append plain paragraphs without rebuilding
+    /// unrelated XML. Other edits use the rich Word model.
     pub fn edit_paragraphs(&mut self, edits: &[word::Edit]) -> Result<Vec<serde_json::Value>> {
         if edits.is_empty() {
             self.word()?;
             return Ok(Vec::new());
+        }
+        if edits.iter().any(word::is_patch) {
+            if !self.format.is_word() || self.read_only {
+                return Err(invalid("expected editable Word document"));
+            }
+            let data: Arc<[u8]> = word::patch_text(&self.data, self.strict, edits)?.into();
+            let model = Model::load(self.format, self.strict, data.clone())?;
+            self.commit(model, data)?;
+            return Ok(vec![serde_json::Value::Null; edits.len()]);
         }
         if self.format.is_word()
             && !self.read_only
@@ -322,7 +332,7 @@ impl Session {
     ) -> Result<T> {
         if self.format.is_word() && self.strict {
             return Err(invalid(
-                "Strict Word editing supports appending plain paragraphs only",
+                "Strict Word editing supports appending plain paragraphs and patching text only",
             ));
         }
         let Model::Word(mut doc) = self.begin()? else {
@@ -342,12 +352,72 @@ impl Session {
         self.commit(Model::Excel(book), data.into())?;
         Ok(report)
     }
+    pub fn copy_range(
+        &mut self,
+        sheet: &str,
+        at: &str,
+        rows: usize,
+        columns: usize,
+    ) -> Result<excel::layout::clipboard::Clip> {
+        let bytes = self.snapshot();
+        excel::layout::clipboard::copy(self.workbook()?, &bytes, sheet, at, rows, columns)
+    }
+
+    /// Format and value changes share one commit, including after a recalculation.
+    pub fn paste_range(
+        &mut self,
+        sheet: &str,
+        at: &str,
+        clip: excel::layout::clipboard::Clip,
+        mode: excel::layout::clipboard::Mode,
+    ) -> Result<Option<excel::Calculation>> {
+        use excel::layout::clipboard::{self, Mode};
+        let mut clip = clip;
+        let (rows, cols) = clip.prepare(at, mode)?;
+        let Model::Excel(book) = self.begin()? else {
+            return Err(invalid("expected an Excel workbook"));
+        };
+        let (data, report) = if mode == Mode::Formats {
+            (self.snapshot(), None)
+        } else {
+            let edit = excel::Edit {
+                sheet: sheet.to_owned(),
+                at: at.to_owned(),
+                values: clip.values,
+            };
+            let (book, data, report) = excel::apply(self.format, &self.data, book, &[edit])?;
+            if matches!(mode, Mode::Values | Mode::Formulas)
+                || (matches!(mode, Mode::All | Mode::Move) && clip.formatting.is_none())
+            {
+                self.commit(Model::Excel(book), data.into())?;
+                return Ok(Some(report));
+            }
+            (data.into(), Some(report))
+        };
+        let formatting = clip
+            .formatting
+            .as_ref()
+            .ok_or_else(|| invalid("no source formats"))?;
+        let data: Arc<[u8]> = clipboard::apply(&data, sheet, at, rows, cols, formatting)?.into();
+        let model = Model::load(self.format, self.strict, data.clone())?;
+        self.commit(model, data)?;
+        Ok(report)
+    }
     /// Append a worksheet without renumbering existing sheets.
     pub fn add_sheet(&mut self, name: &str) -> Result<()> {
         if self.format.is_word() || self.read_only {
             return Err(invalid("expected editable workbook"));
         }
         let data: Arc<[u8]> = excel::layout::add_sheet(&self.data, name)?.into();
+        let model = Model::load(self.format, self.strict, data.clone())?;
+        self.commit(model, data)
+    }
+    /// Rename a worksheet and its internal references as one undoable edit.
+    pub fn rename_sheet(&mut self, sheet: &str, name: &str) -> Result<()> {
+        if self.format.is_word() || self.read_only {
+            return Err(invalid("expected editable workbook"));
+        }
+        let data: Arc<[u8]> = excel::layout::rename::rename_sheet(&self.data, sheet, name)?.into();
         let model = Model::load(self.format, self.strict, data.clone())?;
         self.commit(model, data)
     }

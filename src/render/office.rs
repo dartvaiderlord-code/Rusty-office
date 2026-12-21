@@ -1,5 +1,7 @@
-//! Optional local print path for trusted documents. This invokes applications
+//! Optional local printing and import for trusted documents. This invokes applications
 //! under the user's account. A fresh profile is not a security sandbox.
+mod xlsb;
+
 use crate::{Format, Result, invalid, package};
 use serde::Serialize;
 use std::fs;
@@ -21,10 +23,7 @@ pub(super) struct Document {
     geometry: Option<Vec<Page>>,
 }
 
-fn check_document(format: Format, bytes: &[u8]) -> Result<()> {
-    if !matches!(format, Format::Docx | Format::Xlsx) {
-        return Err(invalid("LibreOffice preview is limited to DOCX and XLSX"));
-    }
+fn check_active_content(bytes: &[u8]) -> Result<()> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     for i in 0..zip.len() {
         let name = zip.by_index_raw(i)?.name()?.into_owned();
@@ -34,9 +33,10 @@ fn check_document(format: Format, bytes: &[u8]) -> Result<()> {
             || lower.contains("/macrosheets/")
             || lower.contains("/externallinks/")
             || lower.ends_with("/connections.xml")
+            || lower.ends_with("/connections.bin")
         {
             return Err(invalid(
-                "active content or data connections are not supported for preview",
+                "active content or data connections are not supported for conversion",
             ));
         }
         if lower.ends_with(".rels") {
@@ -54,7 +54,7 @@ fn check_document(format: Format, bytes: &[u8]) -> Result<()> {
                         .is_some_and(|s| s.eq_ignore_ascii_case("external"))
                         && !kind.ends_with("/hyperlink"))
                 {
-                    return Err(invalid("active or externally linked part in preview"));
+                    return Err(invalid("active or externally linked part in conversion"));
                 }
             }
         }
@@ -99,6 +99,9 @@ fn run(name: &str, command: &mut Command, seconds: u64) -> Result<()> {
         Err(e) if name == "soffice" && e.kind() == std::io::ErrorKind::NotFound => {
             let mut alt = Command::new("libreoffice");
             alt.args(command.get_args()).stdout(Stdio::null());
+            if let Some(dir) = command.get_current_dir() {
+                alt.current_dir(dir);
+            }
             let child = spawn(&mut alt).map_err(|e| {
                 invalid(format!("soffice not found, cannot start libreoffice: {e}"))
             })?;
@@ -123,7 +126,7 @@ fn run(name: &str, command: &mut Command, seconds: u64) -> Result<()> {
             }
             let _ = child.kill();
             let _ = child.wait();
-            return Err(invalid(format!("{name} exceeded its rendering time limit")));
+            return Err(invalid(format!("{name} exceeded its time limit")));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -170,46 +173,154 @@ fn geometry(info: &str) -> Result<Vec<Page>> {
     Ok(pages)
 }
 
-impl Document {
-    pub fn open(format: Format, bytes: &[u8]) -> Result<Self> {
-        check_document(format, bytes)?;
-        let work = tempfile::Builder::new().prefix("rusty-office-").tempdir()?;
-        let root = work.path();
-        let profile = root.join("profile");
-        fs::create_dir_all(profile.join("user"))?;
-        fs::write(
-            profile.join("user/registrymodifications.xcu"),
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+// Registry values for "never update links" differ between Writer and Calc.
+// Keep the profile, launcher working directory and files private to this call.
+fn convert(extension: &str, bytes: &[u8], filter: &str) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rusty-office-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let work = builder.tempdir()?;
+    let root = std::path::absolute(work.path())?;
+    let profile = root.join("profile");
+    fs::create_dir_all(profile.join("user"))?;
+    fs::write(
+        profile.join("user/registrymodifications.xcu"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry">
 <item oor:path="/org.openoffice.Office.Common/Security/Scripting">
 <prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>
 <prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop>
-</item></oor:items>"#,
-        )?;
-        let input = root.join(format!("document.{}", format.extension()));
-        fs::write(&input, bytes)?;
+<prop oor:name="DisableActiveContent" oor:op="fuse"><value>true</value></prop>
+</item>
+<item oor:path="/org.openoffice.Office.Writer/Content/Update">
+<prop oor:name="Link" oor:op="fuse"><value>2</value></prop>
+<prop oor:name="Field" oor:op="fuse"><value>false</value></prop>
+</item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update">
+<prop oor:name="Link" oor:op="fuse"><value>1</value></prop>
+</item>
+</oor:items>"#,
+    )?;
+    let input = root.join(format!("document.{extension}"));
+    fs::write(&input, bytes)?;
+    let mut command = Command::new("soffice");
+    command
+        .current_dir(&root)
+        .arg(format!("-env:UserInstallation={}", file_url(&profile)?))
+        .args([
+            "--headless",
+            "--nologo",
+            "--norestore",
+            "--nodefault",
+            "--convert-to",
+            filter,
+            "--outdir",
+        ])
+        .arg(&root)
+        .arg(&input)
+        .stdout(Stdio::null());
+    run("soffice", &mut command, 180)?;
+    fs::remove_file(input)?;
+    Ok(work)
+}
+
+// Basic signature and stream-name preflight. Directory entries are aligned
+// on 128-byte boundaries. LibreOffice performs the actual compound file parse.
+fn check_compound(bytes: &[u8], word: bool) -> Result<()> {
+    if bytes.len() < 512
+        || !bytes.starts_with(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+        || !matches!(
+            &bytes[26..32],
+            [3, 0, 254, 255, 9, 0] | [4, 0, 254, 255, 12, 0]
+        )
+    {
+        return Err(invalid("expected a binary DOC or XLS compound file"));
+    }
+    let stream = |name: &str| {
+        let encoded: Vec<_> = name
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes[512..].as_chunks::<128>().0.iter().any(|entry| {
+            entry[66] == 2
+                && u16::from_le_bytes([entry[64], entry[65]]) as usize == encoded.len()
+                && entry[..encoded.len()].eq_ignore_ascii_case(&encoded)
+        })
+    };
+    let found = if word {
+        stream("WordDocument")
+    } else {
+        stream("Workbook") || stream("Book")
+    };
+    if !found || stream("EncryptedPackage") {
+        return Err(invalid("encrypted or mismatched legacy Office document"));
+    }
+    Ok(())
+}
+
+pub(super) fn import_legacy(path: &Path) -> Result<crate::Session> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (format, filter) = match extension.as_str() {
+        "doc" => (Format::Docx, "docx:Office Open XML Text"),
+        "xls" | "xlsb" => (Format::Xlsx, "xlsx:Calc Office Open XML"),
+        _ => return Err(invalid("expected a .doc, .xls or .xlsb file")),
+    };
+    if !path.is_file() {
+        return Err(invalid("legacy input must be a regular file"));
+    }
+    let bytes = package::read_file(path)?;
+    let binary = if extension == "xlsb" {
+        package::check_xlsb(&bytes)?;
+        check_active_content(&bytes)?;
+        Some(xlsb::Source::read(&bytes)?)
+    } else {
+        check_compound(&bytes, format.is_word())?;
+        None
+    };
+    let input = binary
+        .as_ref()
+        .and_then(|b| b.normalized.as_deref())
+        .unwrap_or(&bytes);
+    let work = convert(&extension, input, filter)?;
+    let output = work.path().join(format!("document.{}", format.extension()));
+    if !output.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(invalid("LibreOffice could not convert this Office file"));
+    }
+    let converted = package::read_file(&output)?;
+    let (actual, signed, _) = package::inspect(&converted)?;
+    if actual != format || signed {
+        return Err(invalid("unexpected LibreOffice output format"));
+    }
+    check_active_content(&converted)?;
+    let mut session = crate::Session::from_bytes(converted)?;
+    if let Some(binary) = binary {
+        binary.verify(&bytes, session.workbook()?)?;
+    }
+    Ok(session)
+}
+
+impl Document {
+    pub fn open(format: Format, bytes: &[u8]) -> Result<Self> {
+        if !matches!(format, Format::Docx | Format::Xlsx) {
+            return Err(invalid("LibreOffice preview is limited to DOCX and XLSX"));
+        }
+        check_active_content(bytes)?;
         let filter = if format.is_word() {
             "pdf:writer_pdf_Export"
         } else {
             "pdf:calc_pdf_Export"
         };
-        let mut command = Command::new("soffice");
-        command
-            .arg(format!("-env:UserInstallation={}", file_url(&profile)?))
-            .args([
-                "--headless",
-                "--nologo",
-                "--norestore",
-                "--nodefault",
-                "--convert-to",
-                filter,
-                "--outdir",
-            ])
-            .arg(root)
-            .arg(&input)
-            .stdout(Stdio::null());
-        run("soffice", &mut command, 180)?;
-        fs::remove_file(input)?;
+        let work = convert(format.extension(), bytes, filter)?;
+        let root = work.path();
         let pdf = root.join("document.pdf");
         if !pdf.is_file() || fs::metadata(&pdf)?.len() < 5 {
             return Err(invalid("LibreOffice did not produce a PDF"));

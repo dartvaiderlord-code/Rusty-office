@@ -1,5 +1,306 @@
 #include "office.h"
 #include "document.h"
+#include "equation.h"
+
+#include "clipboard.h"
+
+class MathClipboard : public QMimeData {
+public:
+    QTextDocumentFragment fragment;
+    bool textOnly = false;
+    explicit MathClipboard(const QTextCursor &cursor) : fragment(cursor) {
+        auto text = cursor.selectedText();
+        for (int i = text.size() - 1; i >= 0; --i) {
+            if (text[i] != QChar::ObjectReplacementCharacter)
+                continue;
+            auto at = cursor;
+            at.setPosition(cursor.selectionStart() + i);
+            auto found = equations::nearby(at);
+            if (cursor.document()->characterAt(at.position()) == QChar::ObjectReplacementCharacter) {
+                at.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+                if (at.charFormat().isImageFormat()) {
+                    // A picture URL is meaningful only in its original document.
+                    textOnly = true;
+                    text.remove(i, 1);
+                    continue;
+                }
+            }
+            if (!found.isNull())
+                text.replace(i, 1, found.charFormat().stringProperty(equations::Source));
+        }
+        setText(text.replace(QChar::ParagraphSeparator, '\n'));
+    }
+};
+
+class TextEditor : public QTextEdit {
+    QMimeData *createMimeDataFromSelection() const override {
+        auto cursor = textCursor();
+        if (!cursor.hasComplexSelection() &&
+            cursor.selectedText().contains(QChar::ObjectReplacementCharacter))
+            return new MathClipboard(cursor);
+        return QTextEdit::createMimeDataFromSelection();
+    }
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
+        auto found = equations::nearby(cursorForPosition(event->pos()));
+        if (!isReadOnly() && !found.isNull() && editEquation) {
+            editEquation(found);
+            return;
+        }
+        QTextEdit::mouseDoubleClickEvent(event);
+    }
+
+    void insertFromMimeData(const QMimeData *data) override {
+        if (isReadOnly() || !data)
+            return;
+        if (auto local = dynamic_cast<const MathClipboard *>(data)) {
+            if (local->textOnly || textCursor().currentTable()) {
+                if (!local->text().isEmpty())
+                    insertPlainText(local->text());
+            } else
+                textCursor().insertFragment(local->fragment);
+            return;
+        }
+        ClipboardDocument source;
+        if (!data->hasHtml() || !source.load(data->html())) {
+            if (data->hasText() && !data->text().isEmpty())
+                insertPlainText(data->text());
+            return;
+        }
+        if (source.toPlainText().remove(QChar::ObjectReplacementCharacter).isEmpty())
+            return;
+        auto cursor = textCursor();
+        cursor.beginEditBlock();
+        cursor.removeSelectedText();
+        for (auto block = source.begin(); block.isValid(); block = block.next()) {
+            QTextBlockFormat paragraph;
+            paragraph.setAlignment(block.blockFormat().alignment());
+            if (block != source.begin())
+                cursor.insertBlock(paragraph);
+            else if (cursor.block().length() == 1)
+                cursor.mergeBlockFormat(paragraph);
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+                auto fragment = it.fragment();
+                auto f = fragment.charFormat();
+                if (f.isImageFormat())
+                    continue;
+                QTextCharFormat style;
+                style.setFontWeight(f.fontWeight());
+                style.setFontItalic(f.fontItalic());
+                style.setFontUnderline(f.fontUnderline());
+                style.setFontStrikeOut(f.fontStrikeOut());
+                style.setVerticalAlignment(f.verticalAlignment());
+                if (f.foreground().style() == Qt::SolidPattern)
+                    style.setForeground(f.foreground());
+                if (f.background().color() == QColor(Qt::yellow))
+                    style.setBackground(Qt::yellow);
+                if (!f.fontFamily().isEmpty() && f.fontFamily().size() <= 100)
+                    style.setFontFamily(f.fontFamily());
+                auto points = f.fontPointSize();
+                if (points <= 0 && f.hasProperty(QTextFormat::FontPixelSize))
+                    points = f.intProperty(QTextFormat::FontPixelSize) * .75;
+                if (points > 0)
+                    style.setFontPointSize(qBound(1., points, 500.));
+                cursor.insertText(fragment.text().remove(QChar::ObjectReplacementCharacter), style);
+            }
+        }
+        cursor.endEditBlock();
+        setTextCursor(cursor);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->modifiers() == Qt::ControlModifier &&
+            (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)) {
+            pageBreak(true);
+            return;
+        }
+        if (event->matches(QKeySequence::InsertParagraphSeparator) &&
+            (textCursor().blockFormat().pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore) &&
+            !textCursor().currentList()) {
+            // Enter after a page start should not start yet another page.
+            pageBreak(false, true);
+            return;
+        }
+        if (!isReadOnly() && event->matches(QKeySequence::InsertParagraphSeparator) &&
+            !textCursor().currentTable() && !textCursor().currentList() && !textCursor().hasSelection() &&
+            textCursor().atBlockEnd() && paragraph::level(textCursor().blockFormat().stringProperty(paragraph::Style))) {
+            // Like Word's built-in headings, continue in the body style.
+            auto c = textCursor();
+            QTextBlockFormat normal;
+            normal.setProperty(paragraph::Style, "Normal");
+            c.insertBlock(normal, QTextCharFormat());
+            setTextCursor(c);
+            return;
+        }
+        QTextEdit::keyPressEvent(event);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QTextEdit::resizeEvent(event);
+        layoutPages();
+    }
+
+    void contextMenuEvent(QContextMenuEvent *event) override {
+        std::unique_ptr<QMenu> menu(buildMenu(event->pos()));
+        menu->exec(event->globalPos());
+    }
+
+    void paintEvent(QPaintEvent *event) override {
+        QTextEdit::paintEvent(event);
+        QPainter p(viewport());
+        if (paginated) {
+            auto setup = documentPage(document());
+            int count = document()->pageCount();
+            int gap = qBound(0,
+                             qFloor(qMin(document()->rootFrame()->frameFormat().topMargin(),
+                                         document()->rootFrame()->frameFormat().bottomMargin())) -
+                                 2,
+                             8);
+            int first = qMax(1, event->rect().top() / pageHeight);
+            int last = qMin(count, event->rect().bottom() / pageHeight + 1);
+            for (int page = first; page <= last; ++page) {
+                int y = page * pageHeight;
+                if (page < count) {
+                    p.fillRect(0, y - gap, viewport()->width(), gap * 2, QColor("#e9edf3"));
+                    p.setPen(QColor("#c1ccdb"));
+                    p.drawLine(0, y - gap, viewport()->width(), y - gap);
+                    p.drawLine(0, y + gap, viewport()->width(), y + gap);
+                }
+                auto frame = document()->rootFrame()->frameFormat();
+                int left = qRound(frame.leftMargin());
+                int width = qMax(0, viewport()->width() - left - qRound(frame.rightMargin()));
+                p.setPen(QColor("#63748b"));
+                if (frame.topMargin() > 38)
+                    p.drawText(left, y - pageHeight + 16, width, 20, Qt::AlignLeft,
+                               p.fontMetrics().elidedText(setup["header"].toString(), Qt::ElideRight, width));
+                if (frame.bottomMargin() > 38) {
+                    if (setup["page_numbers"].toBool()) {
+                        auto label = QString("Стр. %1 / %2").arg(page).arg(count);
+                        p.drawText(left, y - 37, width, 20, Qt::AlignRight, label);
+                        width = qMax(0, width - p.fontMetrics().horizontalAdvance(label) - 12);
+                    }
+                    p.drawText(left, y - 37, width, 20, Qt::AlignLeft,
+                               p.fontMetrics().elidedText(setup["footer"].toString(), Qt::ElideRight, width));
+                }
+            }
+            return;
+        }
+        p.setPen(QPen(QColor("#4077b4"), 1, Qt::DashLine));
+        for (auto b = cursorForPosition(event->rect().topLeft()).block(); b.isValid(); b = b.next()) {
+            auto rect = cursorRect(QTextCursor(b));
+            if (rect.top() > event->rect().bottom())
+                break;
+            if (b.blockFormat().pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore) {
+                p.drawLine(4, rect.top(), viewport()->width() - 4, rect.top());
+                p.drawText(7, rect.top() + 14, "↳");
+            }
+        }
+    }
+
+public:
+    std::function<void(QTextCursor)> editEquation;
+    bool paginated = QSettings().value("view/pages", true).toBool();
+    int pageHeight = 1123;
+    void layoutPages() {
+        QSizeF size(qMax(1, viewport()->width()), paginated ? pageHeight : -1);
+        if (document()->pageSize() != size)
+            document()->setPageSize(size);
+        viewport()->update();
+    }
+    int currentPage() const {
+        return 1 + qMax(0, cursorRect().center().y() + verticalScrollBar()->value()) / pageHeight;
+    }
+    void tableActions(QMenu *menu, QTextCursor cursor) {
+        auto table = cursor.currentTable();
+        if (!table || isReadOnly())
+            return;
+        auto at = table->cellAt(cursor);
+        if (!at.isValid())
+            return;
+        menu->addSeparator();
+        auto add = [&](QString label, bool row, int offset, bool remove) {
+            int length = row ? table->rows() : table->columns();
+            bool allowed = remove ? length > 1
+                                  : ((row || length < 63) &&
+                                     (length + 1) * (row ? table->columns() : table->rows()) <= 100000);
+            auto task = [this, cursor, row, offset, remove]() mutable {
+                auto grid = cursor.currentTable();
+                if (isReadOnly() || !grid)
+                    return;
+                auto cell = grid->cellAt(cursor);
+                if (!cell.isValid())
+                    return;
+                int r = cell.row(), c = cell.column();
+                cursor.beginEditBlock();
+                if (row) {
+                    r += offset;
+                    if (remove)
+                        grid->removeRows(r, 1);
+                    else
+                        grid->insertRows(r, 1);
+                } else {
+                    c += offset;
+                    if (remove)
+                        grid->removeColumns(c, 1);
+                    else
+                        grid->insertColumns(c, 1);
+                }
+                cursor.endEditBlock();
+                setTextCursor(grid->cellAt(qMin(r, grid->rows() - 1), qMin(c, grid->columns() - 1))
+                                  .firstCursorPosition());
+                setFocus();
+            };
+            menu->addAction(glyph(row ? "rows-3" : "columns-3"), label, this, task)->setEnabled(allowed);
+        };
+        add("Вставить строку выше", true, 0, false);
+        add("Вставить строку ниже", true, 1, false);
+        add("Вставить столбец слева", false, 0, false);
+        add("Вставить столбец справа", false, 1, false);
+        add("Удалить строку", true, 0, true);
+        add("Удалить столбец", false, 0, true);
+    }
+    QMenu *buildMenu(QPoint pos) {
+        auto menu = createStandardContextMenu(pos);
+        tableActions(menu, cursorForPosition(pos));
+        auto found = equations::nearby(cursorForPosition(pos));
+        if (!isReadOnly() && !found.isNull() && editEquation)
+            menu->addAction("Изменить уравнение…", this, [this, found] { editEquation(found); });
+        if (!isReadOnly()) {
+            menu->addSeparator();
+            menu->addAction(glyph("clipboard-paste"), "Вставить с оформлением     Ctrl+V", this,
+                            &QTextEdit::paste)
+                ->setEnabled(canPaste());
+            menu->addAction(glyph("letter-text"), "Вставить без оформления     Ctrl+Shift+V", this,
+                            &TextEditor::plainPaste)
+                ->setEnabled(canPaste());
+        }
+        return menu;
+    }
+    void pageBreak(bool enabled, bool paragraph = false) {
+        auto cursor = textCursor();
+        if (isReadOnly() || cursor.currentTable() || cursor.hasComplexSelection())
+            return;
+        cursor.beginEditBlock();
+        auto fmt = cursor.blockFormat();
+        fmt.setPageBreakPolicy(enabled ? QTextFormat::PageBreak_AlwaysBefore : QTextFormat::PageBreak_Auto);
+        if (enabled || paragraph)
+            cursor.insertBlock(fmt);
+        else
+            cursor.setBlockFormat(fmt);
+        cursor.endEditBlock();
+        setTextCursor(cursor);
+        setFocus();
+    }
+    void plainPaste() {
+        auto text = QApplication::clipboard()->text();
+        if (text.isEmpty()) {
+            auto data = QApplication::clipboard()->mimeData();
+            ClipboardDocument source;
+            if (data && data->hasHtml() && source.load(data->html()))
+                text = source.toPlainText().remove(QChar::ObjectReplacementCharacter);
+        }
+        if (!isReadOnly() && !text.isEmpty())
+            insertPlainText(text);
+    }
+};
 
 // A proxy provides lossless zoom, including mixed-size runs, without changing
 // document formatting or polluting the undo stack.
@@ -7,7 +308,25 @@ class Paper : public QGraphicsView {
     QGraphicsScene canvas;
 
 public:
-    QTextEdit *edit = new QTextEdit;
+    TextEditor *edit = new TextEditor;
+    bool resizing = false;
+    void resizePage() {
+        auto size = paperSize(documentPage(edit->document())) * (96. / 25.4);
+        edit->pageHeight = qRound(size.height());
+        edit->setFixedWidth(qRound(size.width()));
+        edit->layoutPages();
+        fit(edit->document()->size());
+    }
+    void fit(QSizeF size) {
+        if (resizing)
+            return;
+        QScopedValueRollback<bool> guard(resizing, true);
+        int height = edit->paginated ? edit->pageHeight * qMax(1, edit->document()->pageCount()) + 2
+                                     : qMax(edit->pageHeight, qCeil(size.height()) + 5);
+        if (edit->height() != height)
+            edit->setFixedHeight(height);
+        canvas.setSceneRect(-22, -18, edit->width() + 44, edit->height() + 38);
+    }
     Paper() {
         setScene(&canvas);
         setFrameShape(NoFrame);
@@ -16,20 +335,18 @@ public:
         edit->setObjectName("editor");
         edit->setStyleSheet("QTextEdit#editor { background:white; border:1px solid #d5dce5; color:#1b2636; "
                             "selection-background-color:#bfd8fc; selection-color:#182331; }");
-        edit->setAcceptRichText(false);
+        new equations::Renderer(edit->document());
+        edit->setAcceptRichText(true);
         edit->setPlaceholderText("Начните вводить текст…");
         edit->setFixedWidth(794);
         edit->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         edit->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         edit->document()->setDocumentMargin(75);
         edit->document()->setDefaultFont(QFont("Liberation Sans", 12));
-        edit->setMinimumHeight(1123);
+        edit->setMinimumHeight(edit->pageHeight);
         canvas.addWidget(edit);
         connect(edit->document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged, this,
-                [this](QSizeF size) {
-                    edit->setFixedHeight(qMax(1123, qCeil(size.height()) + 5));
-                    canvas.setSceneRect(-22, -18, 838, edit->height() + 38);
-                });
+                [this](QSizeF size) { fit(size); });
         connect(edit, &QTextEdit::cursorPositionChanged, this, [this] { reveal(); });
         canvas.setSceneRect(-22, -18, 838, 1161);
     }
@@ -42,18 +359,32 @@ public:
 
 class Blue : public OfficeWindow {
     Paper *paper = new Paper;
-    QTextEdit *edit = paper->edit;
-    QFontComboBox *family = new QFontComboBox;
+    TextEditor *edit = paper->edit;
+    Obj activePage;
+    QComboBox *family = nullptr;
     QComboBox *size = new QComboBox;
     QToolButton *bold, *italic, *underline, *strike;
     QMap<Qt::AlignmentFlag, QToolButton *> alignButtons;
     QTimer countWords;
+    QToolButton *pageMode = nullptr;
+    QLabel *pageLabel = new QLabel;
+    QWidget *outlinePanel = new QWidget;
+    QTreeWidget *outline = new QTreeWidget;
+    QLabel *outlineHelp = new QLabel;
+    QToolButton *outlineButton = nullptr;
+    QToolButton *marksButton = nullptr;
+    QToolButton *commentsButton = nullptr;
+    QWidget *commentsPanel = new QWidget;
+    QTextEdit *commentText = new QTextEdit;
     Obj metadata;
     QByteArray hash;
     bool imported = false;
+    std::optional<WordSnapshot> source;
     QWidget *findBar = new QWidget;
     QLineEdit *needle = new QLineEdit;
     QLineEdit *replacement = new QLineEdit;
+    QCheckBox *matchCase = new QCheckBox("Учитывать регистр");
+    QCheckBox *wholeWords = new QCheckBox("Слово целиком");
     QLabel *warning = new QLabel;
     void history(bool redo) override {
         if (redo)
@@ -65,7 +396,9 @@ class Blue : public OfficeWindow {
         paper->setTransform(QTransform::fromScale(v / 100., v / 100.));
         paper->reveal();
     }
-    bool needsCopy() const override { return imported && modified; }
+    bool needsCopy() const override {
+        return modified && (imported || (source && !source->changes(WordSnapshot(edit->document()))));
+    }
     void loadDocument(const QString &name) override {
         WordData data;
         worker.run([&](Engine &current) {
@@ -75,22 +408,341 @@ class Blue : public OfficeWindow {
         });
         hash = data.hash;
         metadata = data.info;
+        metadata["has_inline_images"] = !data.images.isEmpty();
         imported = !name.isEmpty();
         edit->setReadOnly(metadata["read_only"].toBool());
         displayWord(edit->document(), data);
+        source.reset();
+        if (imported && !edit->isReadOnly())
+            source.emplace(edit->document());
         edit->moveCursor(QTextCursor::Start);
+        rebuildOutline();
+        showComments();
         warning->setVisible(imported);
         warning->setText(edit->isReadOnly() ? "Документ защищён от изменений."
-                                            : "Упрощённое отображение DOCX. Изменения сохраняются в копию. "
-                                              "Рисунки, поля и часть оформления могут не сохраниться.");
-        state->setText(edit->isReadOnly() ? "Только чтение" : "DOCX    •    A4");
+                                            : "Видны не все объекты. Правки сохраняются в копию. "
+                                              "Простые исправления текста сохраняют исходную разметку.");
+        updatePage();
         paper->verticalScrollBar()->setValue(paper->verticalScrollBar()->minimum());
         paper->focusEditor();
         sync();
     }
+    void rebuildOutline() {
+        if (outlinePanel->isHidden())
+            return;
+        outline->clear();
+        QVector<QTreeWidgetItem *> levels(10);
+        for (auto it = edit->document()->rootFrame()->begin(); !it.atEnd(); ++it) {
+            auto block = it.currentBlock();
+            if (!block.isValid())
+                continue;
+            int level = paragraph::level(block.blockFormat().stringProperty(paragraph::Style));
+            if (!level || block.text().trimmed().isEmpty())
+                continue;
+            int parent = level - 1;
+            while (parent && !levels[parent])
+                --parent;
+            auto item = new QTreeWidgetItem(parent ? levels[parent] : outline->invisibleRootItem());
+            const auto title = block.text().simplified();
+            item->setText(0, title);
+            item->setToolTip(0, title.toHtmlEscaped());
+            item->setData(0, Qt::UserRole, block.position());
+            if (level == 1) {
+                auto font = item->font(0);
+                font.setBold(true);
+                item->setFont(0, font);
+            }
+            levels[level] = item;
+            for (int deeper = level + 1; deeper < levels.size(); ++deeper)
+                levels[deeper] = nullptr;
+        }
+        outline->expandAll();
+        outlineHelp->setVisible(!outline->topLevelItemCount());
+    }
+    void showComments() {
+        commentsPanel->setVisible(commentsButton->isChecked());
+        if (!commentsButton->isChecked())
+            return;
+        commentText->clear();
+        QTextCursor cursor(commentText->document());
+        QTextCharFormat author, text;
+        author.setFontWeight(QFont::Bold);
+        author.setForeground(QColor("#2054ad"));
+        text.setForeground(QColor("#233348"));
+        auto entries = metadata["comment_entries"].toArray();
+        if (entries.isEmpty())
+            cursor.insertText("В сохранённом документе нет примечаний.", text);
+        for (auto entry : entries) {
+            const auto item = entry.toObject();
+            auto name = item["author"].toString();
+            if (name.isEmpty())
+                name = "Без подписи";
+            cursor.insertText(name + "\n", author);
+            if (!item["date"].toString().isEmpty())
+                cursor.insertText(item["date"].toString() + "\n", text);
+            cursor.insertText(item["text"].toString() + "\n\n", text);
+        }
+        commentText->moveCursor(QTextCursor::Start);
+        paper->focusEditor();
+    }
+    void setupComments(QHBoxLayout *workspace) {
+        workspace->addWidget(commentsPanel);
+        commentsPanel->setFixedWidth(266);
+        auto col = column(commentsPanel);
+        col->setContentsMargins(10, 12, 12, 8);
+        auto title = new QLabel("Примечания");
+        title->setStyleSheet("font-weight:bold; font-size:17px; color:#2054ad;");
+        auto top = row();
+        col->addLayout(top);
+        top->addWidget(title, 1);
+        button(top, "x", "Закрыть примечания", [this] { commentsButton->click(); });
+        commentText->setReadOnly(true);
+        commentText->setAcceptRichText(false);
+        commentText->setStyleSheet("background:transparent; border:0;");
+        col->addWidget(commentText, 1);
+        commentsPanel->hide();
+    }
+    struct Stats {
+        int words = 0, letters = 0, withSpaces = 0;
+    };
+    static Stats statistics(const QString &text) {
+        Stats result;
+        bool inWord = false;
+        for (int i = 0; i < text.size(); ++i) {
+            auto c = text.at(i);
+            bool line = c == '\n' || c == '\r' || c == QChar::ParagraphSeparator ||
+                        c == QChar::LineSeparator || c.unicode() == 0xfdd0 || c.unicode() == 0xfdd1;
+            bool letter = !line && !c.isSpace() && c != QChar::ObjectReplacementCharacter;
+            if (letter && !inWord)
+                ++result.words;
+            inWord = letter;
+            if (!line && c != QChar::ObjectReplacementCharacter) {
+                ++result.withSpaces;
+                if (letter)
+                    ++result.letters;
+            }
+            if (c.isHighSurrogate() && i + 1 < text.size() && text.at(i + 1).isLowSurrogate())
+                ++i;
+        }
+        return result;
+    }
+    void showStatistics() {
+        auto cursor = edit->textCursor();
+        bool selected = cursor.hasSelection();
+        auto counts = statistics(selected ? cursor.selectedText() : edit->toPlainText());
+        QDialog dlg(this);
+        dlg.setWindowTitle(selected ? "Статистика выделения" : "Статистика документа");
+        auto form = new QFormLayout(&dlg);
+        auto add = [&](QString title, int value) {
+            auto field = new QLabel(QLocale().toString(value));
+            field->setAlignment(Qt::AlignRight);
+            form->addRow(title, field);
+        };
+        if (!selected && edit->paginated)
+            add("Страниц в редакторе", edit->document()->pageCount());
+        add("Слов", counts.words);
+        add("Знаков без пробелов", counts.letters);
+        add("Знаков с пробелами", counts.withSpaces);
+        if (!selected)
+            add("Абзацев, включая таблицы", edit->document()->blockCount());
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        dlg.exec();
+    }
+    void setupOutline() {
+        auto workspace = row(nullptr, 0);
+        body->addLayout(workspace, 1);
+        workspace->addWidget(outlinePanel);
+        workspace->addWidget(paper, 1);
+        setupComments(workspace);
+        outlinePanel->setFixedWidth(240);
+        outlinePanel->setStyleSheet("QTreeWidget {background:transparent; border:0;} "
+                                    "QTreeWidget::item {padding:5px 1px;} "
+                                    "QTreeWidget::item:selected {background:#dce9fd; color:#164d95;}");
+        auto col = column(outlinePanel);
+        col->setContentsMargins(12, 12, 4, 8);
+        auto top = row();
+        col->addLayout(top);
+        auto title = new QLabel("Заголовки");
+        title->setStyleSheet("font-weight:bold; font-size:17px; color:#2054ad;");
+        top->addWidget(title, 1);
+        button(top, "x", "Закрыть навигацию", [this] { outlineButton->click(); });
+        outline->setHeaderHidden(true);
+        outline->setIndentation(13);
+        outline->setRootIsDecorated(true);
+        outline->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        outline->setTextElideMode(Qt::ElideRight);
+        outlineHelp->setWordWrap(true);
+        outlineHelp->setText("Примените стиль «Заголовок» на вкладке «Главная», чтобы перейти к разделу.");
+        outlineHelp->setStyleSheet("color:#52657e; padding:8px 8px 0 0;");
+        col->addWidget(outlineHelp);
+        col->addWidget(outline, 1);
+        auto jump = [this](QTreeWidgetItem *item, int) {
+            auto pos = item->data(0, Qt::UserRole).toInt();
+            if (pos >= edit->document()->characterCount())
+                return;
+            auto cursor = edit->textCursor();
+            cursor.setPosition(pos);
+            edit->setTextCursor(cursor);
+            paper->focusEditor();
+            paper->reveal();
+        };
+        connect(outline, &QTreeWidget::itemClicked, this, jump);
+        connect(outline, &QTreeWidget::itemActivated, this, jump);
+        outlinePanel->hide();
+    }
+    void marks(bool on) {
+        auto option = edit->document()->defaultTextOption();
+        auto flags = option.flags();
+        flags.setFlag(QTextOption::ShowTabsAndSpaces, on);
+        flags.setFlag(QTextOption::ShowLineAndParagraphSeparators, on);
+        option.setFlags(flags);
+        edit->document()->setDefaultTextOption(option);
+        edit->viewport()->update();
+        paper->focusEditor();
+    }
+    void updatePage() {
+        activePage = documentPage(edit->document());
+        paper->resizePage();
+        updateCounter();
+        state->setText(edit->isReadOnly()
+                           ? "Только чтение"
+                           : metadata["format"].toString().toUpper() + "    •    " +
+                                 activePage["paper"].toString().toUpper() +
+                                 (activePage["orientation"] == "landscape" ? "    •    Альбомная" : ""));
+    }
+    void updateCounter() {
+        pageLabel->setVisible(edit->paginated);
+        if (edit->paginated)
+            pageLabel->setText(
+                QString("Стр. %1 из %2").arg(edit->currentPage()).arg(edit->document()->pageCount()));
+    }
+    void togglePages(bool on) {
+        edit->paginated = on;
+        pageMode->setChecked(on);
+        QSettings().setValue("view/pages", on);
+        paper->resizePage();
+        updateCounter();
+        paper->focusEditor();
+        paper->reveal();
+    }
+    void gotoPage() {
+        if (!edit->paginated)
+            togglePages(true);
+        bool ok = false;
+        int n = QInputDialog::getInt(this, "Перейти на страницу", "Номер страницы", edit->currentPage(), 1,
+                                     edit->document()->pageCount(), 1, &ok);
+        if (ok) {
+            int y = (n - 1) * edit->pageHeight;
+            edit->setTextCursor(edit->cursorForPosition(
+                {0, y + qRound(edit->document()->rootFrame()->frameFormat().topMargin()) + 1}));
+            paper->focusEditor();
+            paper->centerOn(edit->width() * .5,
+                            y + paper->viewport()->height() * .45 / paper->transform().m11());
+        }
+    }
+    void pageSettings() {
+        if (edit->isReadOnly())
+            return;
+        auto settings = pageDialog(this, documentPage(edit->document()), false);
+        if (!settings.isEmpty()) {
+            for (QString key : {"header", "footer"})
+                settings[key] = activePage.value(key);
+            setDocumentPage(edit->document(), settings);
+            paper->focusEditor();
+        }
+    }
+    void pageText() {
+        if (edit->isReadOnly())
+            return;
+        auto settings = documentPage(edit->document());
+        QDialog dlg(this);
+        dlg.setWindowTitle("Колонтитулы");
+        auto form = new QFormLayout(&dlg);
+        auto header = new QLineEdit(settings["header"].toString());
+        auto footer = new QLineEdit(settings["footer"].toString());
+        header->setMinimumWidth(310);
+        auto numbers = new QCheckBox("Нумеровать страницы");
+        numbers->setChecked(settings["page_numbers"].toBool());
+        form->addRow("Верхний", header);
+        form->addRow("Нижний", footer);
+        form->addRow(numbers);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() == QDialog::Accepted) {
+            settings["header"] = header->text();
+            settings["footer"] = footer->text();
+            settings["page_numbers"] = numbers->isChecked();
+            setDocumentPage(edit->document(), settings);
+        }
+        paper->focusEditor();
+    }
+    void paragraphSettings() {
+        if (edit->isReadOnly())
+            return;
+        auto cursor = edit->textCursor();
+        auto current = cursor.blockFormat();
+        QDialog dlg(this);
+        dlg.setWindowTitle("Отступы и интервалы");
+        auto form = new QFormLayout(&dlg);
+        auto field = [&](QString label, double pixels, bool negative = false) {
+            auto input = new QDoubleSpinBox;
+            input->setRange(negative ? -1584 : 0, 1584);
+            input->setSuffix(" пт");
+            input->setValue(pixels * .75);
+            form->addRow(label, input);
+            return input;
+        };
+        auto left = field("Слева", current.leftMargin());
+        auto right = field("Справа", current.rightMargin());
+        auto first = field("Первая строка", current.textIndent(), true);
+        auto before = field("Перед абзацем", current.topMargin());
+        auto after = field("После абзаца", current.bottomMargin());
+        auto option = [&](QString title, int property, bool fallback = false) {
+            auto box = new QCheckBox(title);
+            box->setChecked(current.hasProperty(property) ? current.boolProperty(property) : fallback);
+            form->addRow(box);
+            return box;
+        };
+        auto keepNext = option("Не отрывать от следующего", paragraph::KeepNext);
+        auto together = option("Не разрывать абзац", paragraph::KeepTogether);
+        auto widows = option("Запрет висячих строк", paragraph::WidowControl, true);
+        auto newPage = new QCheckBox("С новой страницы");
+        newPage->setChecked(current.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore);
+        form->addRow(newPage);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        form->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+        if (dlg.exec() == QDialog::Accepted) {
+            QTextBlockFormat format;
+            format.setLeftMargin(left->value() / .75);
+            format.setRightMargin(right->value() / .75);
+            format.setTextIndent(first->value() / .75);
+            format.setTopMargin(before->value() / .75);
+            format.setBottomMargin(after->value() / .75);
+            format.setProperty(paragraph::KeepNext, keepNext->isChecked());
+            format.setProperty(paragraph::KeepTogether, together->isChecked());
+            format.setProperty(paragraph::WidowControl, widows->isChecked());
+            format.setPageBreakPolicy(newPage->isChecked() ? QTextFormat::PageBreak_AlwaysBefore
+                                                           : QTextFormat::PageBreak_Auto);
+            cursor.mergeBlockFormat(format);
+        }
+        paper->focusEditor();
+    }
+    // Work on a second engine so failed edits, previews and unsuccessful writes
+    // never mutate the last saved package, including its non-displayed parts.
     void build(Engine &engine, const Array &edits) {
         engine.open({}, "docx");
         engine.request({{"op", "word"}, {"edits", edits}});
+    }
+    void patch(Engine &engine, Engine &current, const Array &edits) {
+        engine.openBytes(current.output("original"));
+        if (!edits.isEmpty())
+            engine.request({{"op", "word"}, {"edits", edits}});
     }
     void storeDocument(const QString &name) override {
         if (!modified && !path.isEmpty()) {
@@ -100,10 +752,8 @@ class Blue : public OfficeWindow {
         }
         if (edit->isReadOnly())
             throw QString("Документ защищён от изменений.");
-        const auto edits = wordEdits(edit->document(), metadata);
-        worker.run([&](Engine &current) {
-            Engine next;
-            build(next, edits);
+
+        auto save = [&](Engine &current, Engine &next) {
             auto result = QCryptographicHash::hash(next.output("original"), QCryptographicHash::Sha256);
             if (name == path && !hash.isEmpty()) {
                 QFile original(name);
@@ -115,20 +765,88 @@ class Blue : public OfficeWindow {
             next.save(name);
             hash = result;
             current = std::move(next);
-        });
+        };
+        bool preserved = false;
+        if (source) {
+            WordSnapshot now(edit->document());
+            auto changes = source->changes(now);
+            if (changes) {
+                worker.run([&](Engine &current) {
+                    Engine next;
+                    try {
+                        patch(next, current, *changes);
+                    } catch (const QString &) {
+                        // Only a failed patch permits offering a simplified copy.
+                        // A save error must propagate, never retry it as a new document.
+                        return;
+                    }
+                    save(current, next);
+                    preserved = true;
+                });
+            }
+            if (preserved)
+                source = std::move(now);
+            else {
+                if (metadata["format"] != "docx")
+                    throw QString("В шаблонах и документах с макросами можно сохранить только простые "
+                                  "изменения текста. Структура и оформление должны остаться прежними.");
+                if (QFileInfo(name) == QFileInfo(path))
+                    throw QString("Эти правки требуют упрощённой копии. Выберите «Сохранить как» и новое имя.");
+                if (QMessageBox::warning(this, "Упрощённая копия",
+                                         "Blue не может сохранить эти правки в исходной разметке. "
+                                         "В копии могут пропасть рисунки, поля, примечания, исправления "
+                                         "и оформление ячеек. Создать упрощённую копию?",
+                                         QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
+                    != QMessageBox::Yes)
+                    throw QString("Сохранение отменено. Правки остались в редакторе.");
+            }
+        }
+        if (!preserved) {
+            const auto edits = wordEdits(edit->document(), metadata);
+            worker.run([&](Engine &current) {
+                Engine next;
+                build(next, edits);
+                save(current, next);
+            });
+            source.reset();
+            metadata.remove("comment_entries");
+            showComments();
+        }
         imported = false;
-        warning->hide();
+        warning->setVisible(preserved || metadata["has_inline_images"].toBool());
+        if (preserved)
+            warning->setText("Сохранена копия с исходной разметкой. В редакторе видны не все объекты.");
+        else if (metadata["has_inline_images"].toBool())
+            warning->setText("Упрощённая копия записана без рисунков. Они могут оставаться видны до закрытия документа.");
         edit->document()->setModified(false);
     }
     QByteArray render(const QString &format, int page = 0) {
-        auto edits = modified ? wordEdits(edit->document(), metadata) : Array{};
         QByteArray data;
-        worker.run([&](Engine &current) {
+        if (!modified) {
+            worker.run([&](Engine &current) { data = current.output(format, page); });
+            return data;
+        }
+        if (source) {
+            auto changes = source->changes(WordSnapshot(edit->document()));
+            if (changes)
+                worker.run([&](Engine &current) {
+                    Engine temp;
+                    try {
+                        patch(temp, current, *changes);
+                    } catch (const QString &) {
+                        return;
+                    }
+                    data = temp.output(format, page);
+                });
+            if (!data.isEmpty())
+                return data;
+            warning->setText("Упрощённый вывод. Рисунки, поля и часть оформления могут отсутствовать.");
+        }
+        const auto edits = wordEdits(edit->document(), metadata);
+        worker.run([&](Engine &) {
             Engine temp;
-            if (!edits.isEmpty())
-                build(temp, edits);
-            auto &doc = edits.isEmpty() ? current : temp;
-            data = doc.output(format, page);
+            build(temp, edits);
+            data = temp.output(format, page);
         });
         return data;
     }
@@ -186,7 +904,8 @@ class Blue : public OfficeWindow {
     void sync() {
         auto font = edit->currentFont();
         QSignalBlocker guard(family);
-        family->setCurrentFont(font);
+        if (!family->hasFocus())
+            family->setEditText(font.family());
         size->setEditText(QString::number(font.pointSizeF() > 0 ? font.pointSizeF() : 12, 'g', 3));
         bold->setChecked(font.bold());
         italic->setChecked(font.italic());
@@ -202,20 +921,35 @@ class Blue : public OfficeWindow {
         paper->focusEditor();
         sync();
     }
-    void preset(int points, QString color, bool strong) {
+    void preset(Obj settings) {
         if (edit->isReadOnly())
             return;
-        auto c = edit->textCursor();
-        if (!c.hasSelection())
-            c.select(QTextCursor::BlockUnderCursor);
-        QTextCharFormat fmt;
-        fmt.setFontPointSize(points);
-        fmt.setFontWeight(strong ? QFont::Bold : QFont::Normal);
-        fmt.setForeground(QColor(color));
-        if (c.hasSelection())
-            c.mergeCharFormat(fmt);
+        auto cursor = edit->textCursor();
+        const auto style = settings.take("paragraph_style").toString();
+        cursor.beginEditBlock();
+        if (!style.isEmpty() && !cursor.currentTable()) {
+            QTextBlockFormat block;
+            block.setProperty(paragraph::Style, style);
+            block.setProperty(paragraph::KeepNext, paragraph::level(style) != 0);
+            cursor.mergeBlockFormat(block);
+            if (!cursor.hasComplexSelection()) {
+                const int start = cursor.document()->findBlock(cursor.selectionStart()).position();
+                const int end = cursor.hasSelection() ? cursor.selectionEnd() - 1 : cursor.position();
+                const auto last = cursor.document()->findBlock(end);
+                cursor.setPosition(start);
+                cursor.setPosition(last.position() + last.length() - 1, QTextCursor::KeepAnchor);
+            }
+        } else if (!cursor.hasSelection()) {
+            cursor.movePosition(QTextCursor::StartOfBlock);
+            cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        }
+        auto fmt = character(settings);
+        if (!cursor.hasSelection())
+            edit->mergeCurrentCharFormat(fmt);
         else
-            apply(fmt);
+            cursor.mergeCharFormat(fmt);
+        cursor.endEditBlock();
+        paper->focusEditor();
         sync();
     }
     void list(QTextListFormat::Style type) {
@@ -228,6 +962,25 @@ class Blue : public OfficeWindow {
         else
             c.createList(type);
         edit->setTextCursor(c);
+    }
+    void equation(QTextCursor cursor) {
+        if (edit->isReadOnly())
+            return;
+        if (cursor.currentTable() || cursor.hasComplexSelection())
+            throw QString("Уравнения доступны в основном тексте вне таблицы.");
+        QString source = cursor.selectedText();
+        if (source == QString(QChar::ObjectReplacementCharacter) &&
+            equations::isEquation(cursor.charFormat()))
+            source = cursor.charFormat().stringProperty(equations::Source);
+        auto expr = equations::edit(this, worker, source);
+        if (!expr.isEmpty()) {
+            cursor.beginEditBlock();
+            equations::insert(cursor, expr);
+            cursor.endEditBlock();
+            edit->setTextCursor(cursor);
+            paper->reveal();
+        }
+        paper->focusEditor();
     }
     void table() {
         if (edit->isReadOnly() || edit->textCursor().currentTable())
@@ -256,33 +1009,89 @@ class Blue : public OfficeWindow {
         needle->setFocus();
         needle->selectAll();
     }
-    void find() {
+    QTextDocument::FindFlags findFlags() const {
+        QTextDocument::FindFlags flags;
+        flags.setFlag(QTextDocument::FindCaseSensitively, matchCase->isChecked());
+        flags.setFlag(QTextDocument::FindWholeWords, wholeWords->isChecked());
+        return flags;
+    }
+    void find(bool backwards = false) {
         if (needle->text().isEmpty())
             return;
-        if (!edit->find(needle->text())) {
-            edit->moveCursor(QTextCursor::Start);
-            if (!edit->find(needle->text()))
-                message("Совпадений нет");
+        auto flags = findFlags();
+        flags.setFlag(QTextDocument::FindBackward, backwards);
+        auto doc = edit->document();
+        auto cursor = edit->textCursor();
+        int from = backwards ? cursor.selectionStart() : cursor.selectionEnd();
+        auto found = doc->find(needle->text(), from, flags);
+        if (found.isNull())
+            found = doc->find(needle->text(), backwards ? doc->characterCount() - 1 : 0, flags);
+        if (found.isNull()) {
+            message("Совпадений нет");
+            return;
         }
+        edit->setTextCursor(found);
         paper->reveal();
+    }
+    int replaceAll() {
+        const auto search = needle->text();
+        if (edit->isReadOnly() || search.isEmpty() || search.contains(QChar::ObjectReplacementCharacter))
+            return 0;
+        const auto value = replacement->text();
+        const auto flags = findFlags();
+        auto doc = edit->document();
+        QTextCursor transaction(doc);
+        int start = 0, count = 0;
+        transaction.beginEditBlock();
+        for (;;) {
+            auto match = doc->find(search, start, flags);
+            if (match.isNull())
+                break;
+            if (value.isEmpty())
+                match.removeSelectedText();
+            else
+                match.insertText(value);
+            start = match.position();
+            ++count;
+        }
+        transaction.endEditBlock();
+        message(count ? QString("Выполнено замен — %1").arg(count) : QString("Совпадений нет"));
+        return count;
     }
     void findTools() {
         auto line = row(findBar, 6);
         line->setContentsMargins(15, 6, 15, 6);
         needle->setPlaceholderText("Найти");
         replacement->setPlaceholderText("Заменить на");
-        line->addWidget(needle);
-        line->addWidget(replacement);
-        auto next = new QPushButton("Найти далее"), replace = new QPushButton("Заменить");
+        needle->setClearButtonEnabled(true);
+        replacement->setClearButtonEnabled(true);
+        line->addWidget(needle, 1);
+        auto previous = new QPushButton("Назад"), next = new QPushButton("Далее");
+        line->addWidget(previous);
         line->addWidget(next);
+        line->addWidget(matchCase);
+        line->addWidget(wholeWords);
+        line->addWidget(replacement, 1);
+        auto replace = new QPushButton("Заменить"), all = new QPushButton("Заменить всё");
         line->addWidget(replace);
+        line->addWidget(all);
+        connect(previous, &QPushButton::clicked, this, [this] { find(true); });
         connect(next, &QPushButton::clicked, this, [this] { find(); });
         connect(needle, &QLineEdit::returnPressed, this, [this] { find(); });
+        connect(all, &QPushButton::clicked, this, [this] { replaceAll(); });
         connect(replace, &QPushButton::clicked, this, [this] {
             auto c = edit->textCursor();
-            if (!edit->isReadOnly() && c.hasSelection() &&
-                c.selectedText().compare(needle->text(), Qt::CaseInsensitive) == 0)
-                c.insertText(replacement->text());
+            if (!edit->isReadOnly() && c.hasSelection() && !needle->text().isEmpty() &&
+                !needle->text().contains(QChar::ObjectReplacementCharacter)) {
+                auto selected = edit->document()->find(needle->text(), c.selectionStart(), findFlags());
+                if (!selected.isNull() && selected.selectionStart() == c.selectionStart() &&
+                    selected.selectionEnd() == c.selectionEnd()) {
+                    if (replacement->text().isEmpty())
+                        c.removeSelectedText();
+                    else
+                        c.insertText(replacement->text());
+                }
+            }
             find();
         });
         auto close = [this] {
@@ -291,6 +1100,8 @@ class Blue : public OfficeWindow {
         };
         button(line, "x", "Закрыть поиск", close);
         shortcut(QKeySequence::Find, [this] { showFind(); });
+        shortcut(QKeySequence("F3"), [this] { find(); });
+        shortcut(QKeySequence("Shift+F3"), [this] { find(true); });
         shortcut(QKeySequence("Ctrl+H"), [this] {
             showFind();
             replacement->setFocus();
@@ -301,16 +1112,17 @@ class Blue : public OfficeWindow {
     }
     void tools() {
         auto home = tab("Главная");
-        clipboardGroup(home, [this] { edit->paste(); }, [this] { edit->cut(); }, [this] { edit->copy(); });
+        auto paste = clipboardGroup(
+            home, [this] { edit->paste(); }, [this] { edit->cut(); }, [this] { edit->copy(); });
+        paste->addAction("С исходным оформлением     Ctrl+V", edit, &QTextEdit::paste);
+        paste->addAction("Только текст     Ctrl+Shift+V", edit, &TextEditor::plainPaste);
+        shortcut(QKeySequence("Ctrl+Shift+V"), [this] { edit->plainPaste(); });
         auto font = group(home, "Шрифт");
         auto line = row();
         font->addLayout(line);
-        family->setFixedWidth(156);
-        family->setFontFilters(QFontComboBox::ScalableFonts);
-        line->addWidget(family);
-        connect(family, &QFontComboBox::currentFontChanged, this, [this](QFont f) {
+        family = fontPicker(line, [this](QString name) {
             QTextCharFormat fmt;
-            fmt.setFontFamily(f.family());
+            fmt.setFontFamily(name);
             apply(fmt);
         });
         size->setEditable(true);
@@ -375,8 +1187,27 @@ class Blue : public OfficeWindow {
             },
             false, false, "#c53746");
         button(r, "eraser", "Очистить оформление", [this] {
-            if (!edit->isReadOnly())
-                edit->setCurrentCharFormat({});
+            if (!edit->isReadOnly()) {
+                auto cursor = edit->textCursor();
+                if (cursor.selectedText().contains(QChar::ObjectReplacementCharacter)) {
+                    int from = cursor.selectionStart(), end = cursor.selectionEnd();
+                    cursor.beginEditBlock();
+                    while (from < end) {
+                        if (cursor.document()->characterAt(from) == QChar::ObjectReplacementCharacter) {
+                            ++from;
+                            continue;
+                        }
+                        cursor.setPosition(from);
+                        while (from < end &&
+                               cursor.document()->characterAt(from) != QChar::ObjectReplacementCharacter)
+                            ++from;
+                        cursor.setPosition(from, QTextCursor::KeepAnchor);
+                        cursor.setCharFormat({});
+                    }
+                    cursor.endEditBlock();
+                } else
+                    edit->setCurrentCharFormat({});
+            }
         });
         shortcut(QKeySequence::Bold, [this] { bold->click(); });
         shortcut(QKeySequence::Italic, [this] { italic->click(); });
@@ -391,14 +1222,22 @@ class Blue : public OfficeWindow {
         spacing->setToolTip("Межстрочный интервал");
         spacing->setFixedWidth(65);
         r->addWidget(spacing);
-        connect(spacing, QOverload<int>::of(&QComboBox::activated), this, [this](int i) {
+        marksButton = button(r, "pilcrow", "Непечатаемые знаки (Ctrl+Shift+8)",
+                             [this] { marks(marksButton->isChecked()); }, false, true);
+        shortcut(QKeySequence("Ctrl+Shift+8"), [this] { marksButton->click(); });
+        auto setSpacing = [this, spacing](int i) {
             if (edit->isReadOnly())
                 return;
             QTextBlockFormat fmt;
             fmt.setLineHeight(QList<int>{100, 115, 150, 200}.at(i), QTextBlockFormat::ProportionalHeight);
             edit->textCursor().mergeBlockFormat(fmt);
+            spacing->setCurrentIndex(i);
             paper->focusEditor();
-        });
+        };
+        connect(spacing, QOverload<int>::of(&QComboBox::activated), this, setSpacing);
+        shortcut(QKeySequence("Ctrl+1"), [setSpacing] { setSpacing(0); });
+        shortcut(QKeySequence("Ctrl+5"), [setSpacing] { setSpacing(2); });
+        shortcut(QKeySequence("Ctrl+2"), [setSpacing] { setSpacing(3); });
         r = row();
         para->addLayout(r);
         auto align = [&](Qt::AlignmentFlag a, QString icon, QString text, QString key) {
@@ -419,22 +1258,43 @@ class Blue : public OfficeWindow {
         auto styles = group(home, "Стили");
         r = row();
         styles->addLayout(r);
-        auto style = [&](QString text, int points, QString color, bool strong) {
-            auto btn = button(r, "type", text, [=] { preset(points, color, strong); });
+        Presets items{
+            {"Обычный",
+             {{"points", 12}, {"bold", false}, {"color", "192836"}, {"family", "Liberation Sans"}}},
+            {"Заголовок 1", {{"points", 22}, {"bold", true}, {"color", "2054AD"}}},
+            {"Заголовок 2", {{"points", 16}, {"bold", true}, {"color", "244470"}}},
+            {"Заголовок 3", {{"points", 13}, {"bold", true}, {"color", "385777"}}},
+            {"Подзаголовок", {{"points", 14}, {"italic", true}, {"color", "506788"}}},
+            {"Цитата",
+             {{"points", 13}, {"family", "Liberation Serif"}, {"color", "354F66"}, {"italic", true}}},
+            {"Код", {{"points", 11}, {"family", "Liberation Mono"}, {"color", "11614E"}}},
+            {"Подпись", {{"points", 10}, {"italic", true}, {"color", "5F6974"}}},
+            {"Акцент", {{"points", 12}, {"bold", true}, {"color", "954126"}}}};
+        for (int i = 0; i < 4; ++i) {
+            items[i].second["paragraph_style"] = i ? QString("Heading%1").arg(i) : QString("Normal");
+            auto item = items[i];
+            shortcut(QKeySequence("Ctrl+Alt+" + QString::number(i)), [this, item] { preset(item.second); });
+            if (i >= 2)
+                continue;
+            auto btn = button(r, "type", item.first, [this, item] { preset(item.second); });
             btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
-            btn->setFixedSize(text == "Подзаголовок" ? 132 : 108, 51);
+            btn->setFixedSize(i ? 126 : 96, 47);
             btn->setStyleSheet(
-                QString("QToolButton { font-size:%1px; color:%2; border-color:#dbe2eb; font-weight:%3; }")
-                    .arg(qMin(17, points + 2))
-                    .arg(color)
-                    .arg(strong ? "bold" : "normal"));
-        };
-        style("Обычный", 12, "#192836", false);
-        style("Заголовок", 22, accent, true);
-        style("Подзаголовок", 14, "#506788", false);
+                QString("QToolButton { font-size:%1px; color:#%2; border-color:#dbe2eb; font-weight:%3; }")
+                    .arg(i ? 16 : 14)
+                    .arg(item.second["color"].toString())
+                    .arg(i ? "bold" : "normal"));
+        }
+        styleMenu(
+            r, items, [this] { return ::fontInfo(edit->currentCharFormat()); },
+            [this](Obj value) { preset(value); });
         button(group(home, "Правка"), "search", "Найти", [this] { showFind(); }, true);
         button(group(home, "Экспорт"), "file-down", "PDF", [this] { exportPdf(); }, true);
         auto insert = tab("Вставка");
+        edit->editEquation = [this](QTextCursor cursor) { attempt([&] { equation(cursor); }); };
+        auto newEquation = [this] { equation(edit->textCursor()); };
+        button(group(insert, "Математика"), "sigma", "Уравнение", newEquation, true);
+        shortcut(QKeySequence("Alt+="), newEquation);
         button(group(insert, "Таблицы"), "table-2", "Таблица", [this] { table(); }, true);
         button(
             group(insert, "Текст"), "calendar-days", "Дата",
@@ -443,7 +1303,68 @@ class Blue : public OfficeWindow {
                     edit->insertPlainText(QDate::currentDate().toString("dd.MM.yyyy"));
             },
             true);
+        button(
+            group(insert, "Страницы"), "file-plus-2", "Разрыв страницы", [this] { edit->pageBreak(true); },
+            true);
+        button(group(insert, "Поля страницы"), "file-text", "Колонтитулы", [this] { pageText(); }, true);
+        auto layout = tab("Разметка");
+        button(
+            group(layout, "Бумага и нумерация"), "ruler", "Параметры страницы", [this] { pageSettings(); },
+            true);
+        button(
+            group(layout, "Страница"), "between-horizontal-start", "Разрыв (Ctrl+Enter)",
+            [this] { edit->pageBreak(true); }, true);
+        button(
+            group(layout, "Текущий абзац"), "eraser", "Снять разрыв", [this] { edit->pageBreak(false); },
+            true);
+        button(
+            group(layout, "Абзац"), "pilcrow", "Отступы и интервалы", [this] { paragraphSettings(); }, true);
+        auto scripts = row();
+        group(layout, "Текст")->addLayout(scripts);
+        auto script = [&](QString label, QTextCharFormat::VerticalAlignment value) {
+            button(
+                scripts, "type", label,
+                [this, value] {
+                    QTextCharFormat fmt;
+                    fmt.setVerticalAlignment(edit->currentCharFormat().verticalAlignment() == value
+                                                 ? QTextCharFormat::AlignNormal
+                                                 : value);
+                    apply(fmt);
+                },
+                true);
+        };
+        script("Верхний индекс", QTextCharFormat::AlignSuperScript);
+        script("Нижний индекс", QTextCharFormat::AlignSubScript);
+        button(
+            scripts, "paint-bucket", "Выделить цветом",
+            [this] {
+                QTextCharFormat fmt;
+                fmt.setBackground(edit->currentCharFormat().background().color() == QColor(Qt::yellow)
+                                      ? QBrush(Qt::NoBrush)
+                                      : QBrush(Qt::yellow));
+                apply(fmt);
+            },
+            true);
+        auto review = tab("Рецензирование");
+        commentsButton = button(group(review, "Сохранённый документ"), "text-quote", "Примечания",
+                                [this] { showComments(); }, true, true);
+        button(group(review, "Подсчёт"), "hash", "Статистика", [this] { showStatistics(); }, true);
+        shortcut(QKeySequence("Ctrl+Shift+G"), [this] { showStatistics(); });
         auto view = tab("Вид");
+        outlineButton = button(
+            group(view, "Переходы"), "list-collapse", "Навигация", [this] {
+                outlinePanel->setVisible(outlineButton->isChecked());
+                rebuildOutline();
+                paper->focusEditor();
+            }, true, true);
+        auto pages = row();
+        group(view, "Отображение")->addLayout(pages);
+        pageMode = button(
+            pages, "file-text", "По страницам", [this] { togglePages(pageMode->isChecked()); }, true, true);
+        pageMode->setChecked(edit->paginated);
+        pageMode->setToolTip("Переключить постраничный и непрерывный вид");
+        button(pages, "book-open", "Перейти к странице", [this] { gotoPage(); }, true);
+        shortcut(QKeySequence("Ctrl+G"), [this] { gotoPage(); });
         button(group(view, "Документ"), "book-open", "Предпросмотр", [this] { preview(); }, true);
         viewGroup(view);
         fileAction("book-open", "Предварительный просмотр", QKeySequence("Ctrl+P"), [this] { preview(); });
@@ -457,7 +1378,11 @@ public:
         warning->setStyleSheet("background:#fff4d8; color:#59451c; padding:6px 16px; font-size:13px;");
         warning->setWordWrap(true);
         body->addWidget(warning);
-        body->addWidget(paper, 1);
+        setupOutline();
+        statusBar()->insertWidget(0, pageLabel);
+        connect(edit, &QTextEdit::cursorPositionChanged, this, [this] { updateCounter(); });
+        connect(edit->document()->documentLayout(), &QAbstractTextDocumentLayout::pageCountChanged, this,
+                [this] { updateCounter(); });
         connect(edit, &QTextEdit::currentCharFormatChanged, this, [this] { sync(); });
         connect(edit, &QTextEdit::cursorPositionChanged, this, [this] { sync(); });
         connect(edit->document(), &QTextDocument::modificationChanged, this, [this](bool on) { dirty(on); });
@@ -466,17 +1391,15 @@ public:
         undoButton->setEnabled(false);
         redoButton->setEnabled(false);
         countWords.setSingleShot(true);
-        connect(edit, &QTextEdit::textChanged, this, [this] { countWords.start(240); });
+        connect(edit, &QTextEdit::textChanged, this, [this] {
+            countWords.start(240);
+            if (documentPage(edit->document()) != activePage)
+                updatePage();
+        });
         connect(&countWords, &QTimer::timeout, this, [this] {
-            int count = 0;
-            auto text = edit->toPlainText();
-            bool previous = false;
-            for (QChar c : text) {
-                if (!c.isSpace() && !previous)
-                    ++count;
-                previous = !c.isSpace();
-            }
-            detail->setText(QString("Слов   %1      •      Знаков   %2").arg(count).arg(text.size()));
+            rebuildOutline();
+            auto counts = statistics(edit->toPlainText());
+            detail->setText(QString("Слов   %1      •      Знаков   %2").arg(counts.words).arg(counts.withSpaces));
         });
         countWords.start(0);
     }

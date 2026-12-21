@@ -2,18 +2,18 @@ QWidget { color: #233348; font-family: "Liberation Sans", "DejaVu Sans"; font-si
 QMainWindow, #root { background: #f2f5f9; }
 #band { background: @accent; }
 #brand, #caption { color:white; background:transparent; font-weight:bold; }
-#brand { font-size:16px; }
+#brand { font-size:15px; }
 #band QToolButton { background:transparent; }
 #band QToolButton:hover { background:rgba(255,255,255,38); }
-#search { background:rgba(255,255,255,244); border:0; border-radius:6px; padding:5px 9px; }
+#search { background:rgba(255,255,255,244); border:0; border-radius:6px; padding:4px 9px; }
 QToolButton { background:transparent; border:1px solid transparent; border-radius:5px; padding:3px; }
 QToolButton:hover, QToolButton:pressed { background:#e9eef5; }
 QToolButton:checked, QToolButton:checked:hover { background:@tint; color:@accent; border-color:@accent; }
 QToolButton:disabled, QAction:disabled {color:#98a1ac;}
 QToolButton::menu-indicator {image:none;}
 #tabstrip { background:#f6f8fb; border-bottom:1px solid #dfe5ec; }
-#file {color:@accent; font-weight:bold; padding:5px 13px;}
-QTabBar::tab { background:transparent; padding:8px 16px 7px; border-bottom:3px solid transparent; }
+#file {color:@accent; font-weight:bold; padding:3px 13px;}
+QTabBar::tab { background:transparent; padding:6px 15px 5px; border-bottom:3px solid transparent; }
 QTabBar::tab:hover { background:#e6edf3; }
 QTabBar::tab:selected { border-bottom-color:@accent; color:@accent; font-weight:bold; }
 QTabBar::tear {width:0;}
@@ -50,3 +50,6 @@ QDialog, QMessageBox {background:#f6f8fb;}
 QPushButton {background:white; padding:6px 12px; border:1px solid #c8d2df; border-radius:5px;}
 QPushButton:hover { background:@tint; border-color:@accent; }
 QPushButton:default { background:@accent; color:white; }
+QToolButton#big::menu-button { background:#f3f6fa; border-left:1px solid #dce5ef; border-radius:3px; width:15px; }
+QToolButton#big::menu-button:hover {background:@tint;}
+QToolButton#big::menu-arrow { image:url(:/icons/chevron-down.svg); width:13px; height:13px; }
