@@ -1,6 +1,6 @@
 [package]
 name = "rusty-office"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 edition = "2024"
 rust-version = "1.93"
 description = "Offline Word and Excel document engine for native applications"
@@ -11,6 +11,8 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+base64 = "0.23.1"
+png = "0.18.1"
 rdocx = { version = "0.17", default-features = false }
 rdocx-oxml = "0.17"
 formualizer = { version = "0.17.1", default-features = false, features = ["xlsx-recalc","system-clock"] }

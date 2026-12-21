@@ -12,8 +12,10 @@ class Green : public OfficeWindow {
     Grid *grid = new Grid;
     Cells *cells = new Cells(worker, grid);
     QLineEdit *location = new QLineEdit, *formula = new QLineEdit;
-    QWidget *findBar = new QWidget;
-    QLineEdit *findTerm = new QLineEdit;
+    QWidget *findBar = new QWidget, *replaceBar = new QWidget;
+    QLineEdit *findTerm = new QLineEdit, *replaceTerm = new QLineEdit;
+    QToolButton *replaceToggle = nullptr;
+    QPushButton *replaceOne = new QPushButton("Заменить"), *replaceAll = new QPushButton("Заменить всё");
     QCheckBox *includeFormulas = new QCheckBox("В формулах"), *exact = new QCheckBox("Ячейка целиком"),
               *matchCase = new QCheckBox("Учитывать регистр");
     std::unique_ptr<SheetIndex> navigation;
@@ -44,6 +46,8 @@ class Green : public OfficeWindow {
         undoButton->setEnabled(info["can_undo"].toBool());
         redoButton->setEnabled(info["can_redo"].toBool());
         cells->locked = info["read_only"].toBool() || cells->sheet.layout["protected"].toBool();
+        replaceOne->setEnabled(!cells->locked);
+        replaceAll->setEnabled(!cells->locked);
         formula->setReadOnly(cells->locked && !formulaPending);
         state->setText(cells->locked ? "Только чтение"
                        : partial     ? "Расчёт неполный — проверьте формулы"
@@ -485,22 +489,26 @@ class Green : public OfficeWindow {
             grid->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
         grid->scrollTo(idx);
     }
-    void openSearch() {
+    void openSearch(bool replacing = false) {
         if (!commitPending())
             return;
+        replaceToggle->setChecked(replacing);
+        replaceBar->setVisible(replacing);
+        includeFormulas->setVisible(!replacing);
         findBar->show();
         findTerm->setFocus();
         findTerm->selectAll();
     }
     void findCell(bool backwards) {
         if (findTerm->text().isEmpty()) {
-            openSearch();
+            findTerm->setFocus();
             return;
         }
         auto idx = grid->currentIndex();
         const auto pos = indexForSheet().find({idx.column(), idx.row()}, findTerm->text(), backwards,
                                               includeFormulas->isChecked(), exact->isChecked(),
-                                              matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive);
+                                              matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive,
+                                              replaceBar->isVisible());
         if (pos.x() < 0) {
             message("Совпадений на этом листе нет");
             return;
@@ -508,6 +516,42 @@ class Green : public OfficeWindow {
         idx = cells->index(pos.y(), pos.x());
         grid->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
         grid->scrollTo(idx, QAbstractItemView::EnsureVisible);
+    }
+    void replaceCells(bool all) {
+        if (cells->locked || !commitPending())
+            return;
+        const auto term = findTerm->text(), replacement = replaceTerm->text();
+        if (term.isEmpty()) {
+            findTerm->setFocus();
+            return;
+        }
+        const auto idx = grid->currentIndex();
+        const QPoint current(idx.column(), idx.row());
+        const auto sheet = cells->sheet.name;
+        const auto sensitivity = matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const bool whole = exact->isChecked();
+        const auto &index = indexForSheet();
+        Array edits;
+        QPoint next(-1, -1);
+        worker.run([&](Engine &) {
+            edits = index.replacements(sheet, current, term, replacement, all, whole, sensitivity);
+            if (!all)
+                next = index.find(current, term, false, false, whole, sensitivity, true);
+        });
+        if (!edits.isEmpty()) {
+            change({{"op", "excel"}, {"edits", edits}});
+            message(QString("Изменено ячеек — %1").arg(edits.size()));
+        } else if (next.x() < 0 || next == current) {
+            message("Нет текстовых ячеек для замены");
+        } else {
+            message("Найдено совпадение. Нажмите «Заменить», чтобы изменить эту ячейку.");
+        }
+        if (next.x() >= 0 && next != current) {
+            auto target = cells->index(next.y(), next.x());
+            grid->selectionModel()->setCurrentIndex(target, QItemSelectionModel::ClearAndSelect);
+            grid->scrollTo(target);
+        }
+        replaceTerm->setFocus();
     }
     void aggregate(QString fn) {
         if (cells->locked)
@@ -911,14 +955,18 @@ void Green::previewWorkbook() {
 }
 
 void Green::searchBar() {
-    auto line = row(findBar, 6);
-    line->setContentsMargins(10, 4, 10, 4);
+    auto layout = column(findBar, 4);
+    layout->setContentsMargins(10, 4, 10, 4);
+    auto line = row(nullptr, 6);
+    layout->addLayout(line);
     findTerm->addAction(glyph("search", accent), QLineEdit::LeadingPosition);
     findTerm->setPlaceholderText("Найти на листе");
     findTerm->setClearButtonEnabled(true);
     line->addWidget(findTerm, 1);
     button(line, "chevron-up", "Найти предыдущее (Shift+Enter)", [this] { findCell(true); });
     button(line, "chevron-down", "Найти следующее (Enter)", [this] { findCell(false); });
+    replaceToggle = button(line, "replace", "Замена (Ctrl+H)",
+                            [this] { openSearch(replaceToggle->isChecked()); }, false, true);
     line->addWidget(includeFormulas);
     line->addWidget(exact);
     line->addWidget(matchCase);
@@ -927,6 +975,18 @@ void Green::searchBar() {
         grid->setFocus();
     };
     button(line, "x", "Закрыть поиск (Esc)", closeFind);
+    auto replace = row(replaceBar, 6);
+    replaceTerm->setPlaceholderText("Заменить на…");
+    replaceTerm->setClearButtonEnabled(true);
+    replace->addWidget(replaceTerm, 1);
+    replace->addWidget(new QLabel("Только текст на текущем листе"));
+    replace->addWidget(replaceOne);
+    replace->addWidget(replaceAll);
+    layout->addWidget(replaceBar);
+    replaceBar->hide();
+    connect(replaceOne, &QPushButton::clicked, this, [this] { attempt([this] { replaceCells(false); }); });
+    connect(replaceAll, &QPushButton::clicked, this, [this] { attempt([this] { replaceCells(true); }); });
+    connect(replaceTerm, &QLineEdit::returnPressed, replaceOne, &QPushButton::click);
     connect(findTerm, &QLineEdit::returnPressed, this, [this] { attempt([this] { findCell(false); }); });
     auto escape = new QShortcut(Qt::Key_Escape, findBar);
     escape->setContext(Qt::WidgetWithChildrenShortcut);
@@ -935,6 +995,7 @@ void Green::searchBar() {
     previous->setContext(Qt::WidgetShortcut);
     connect(previous, &QShortcut::activated, this, [this] { attempt([this] { findCell(true); }); });
     shortcut(QKeySequence::Find, [this] { openSearch(); });
+    shortcut(QKeySequence("Ctrl+H"), [this] { openSearch(true); });
     body->addWidget(findBar);
     findBar->hide();
 }

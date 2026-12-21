@@ -8,6 +8,7 @@ class SheetIndex {
     struct Entry {
         QPoint at;
         QString value, formula;
+        bool text = false;
     };
     QVector<Entry> occupied;
     QPoint last;
@@ -37,10 +38,18 @@ public:
         QXmlStreamReader xml(part);
         QVector<QString> shared;
         bool stringsRead = false;
+        bool inRows = false;
+        QString worksheetNamespace;
         while (!xml.atEnd()) {
             if (xml.readNext() == QXmlStreamReader::DTD)
                 throw QString("Поиск недоступен для этой разметки листа.");
-            if (!xml.isStartElement() || xml.name() != "c")
+            if (xml.isStartElement() && xml.name() == "worksheet")
+                worksheetNamespace = xml.namespaceUri().toString();
+            if (xml.namespaceUri() != worksheetNamespace)
+                continue;
+            if (xml.name() == "sheetData")
+                inRows = xml.isStartElement();
+            if (!inRows || !xml.isStartElement() || xml.name() != "c")
                 continue;
             const auto type = xml.attributes().value("t").toString();
             const auto at = position(xml.attributes().value("r").toString());
@@ -48,13 +57,15 @@ public:
                 xml.skipCurrentElement();
                 continue;
             }
-            Entry entry{at, {}, {}};
+            // Text cached by a formula (t="str") is not a literal input.
+            Entry entry{at, {}, {}, type == "s" || type == "inlineStr"};
             while (xml.readNextStartElement()) {
                 if (xml.name() == "v")
                     entry.value = xml.readElementText();
-                else if (xml.name() == "f")
+                else if (xml.name() == "f") {
+                    entry.text = false;
                     entry.formula = "=" + xml.readElementText();
-                else if (xml.name() == "is")
+                } else if (xml.name() == "is")
                     entry.value = richText(xml);
                 else
                     xml.skipCurrentElement();
@@ -124,10 +135,12 @@ public:
     }
 
     QPoint find(QPoint from, const QString &term, bool backwards, bool formulas, bool exact,
-                Qt::CaseSensitivity sensitivity) const {
+                Qt::CaseSensitivity sensitivity, bool textOnly = false) const {
         QPoint wrapped(-1, -1);
         for (int i = 0; i < occupied.size(); ++i) {
             const auto &entry = occupied.at(backwards ? occupied.size() - i - 1 : i);
+            if (textOnly && !entry.text)
+                continue;
             const auto &text = formulas && !entry.formula.isEmpty() ? entry.formula : entry.value;
             if (exact ? text.compare(term, sensitivity) != 0 : !text.contains(term, sensitivity))
                 continue;
@@ -137,5 +150,52 @@ public:
                 wrapped = entry.at;
         }
         return wrapped;
+    }
+
+    // Build sparse edits before changing the workbook. Never round-trip
+    // intervening cells or pass replacement strings through formula parsing.
+    Array replacements(const QString &sheet, QPoint current, const QString &term, const QString &replacement,
+                       bool all, bool exact, Qt::CaseSensitivity sensitivity) const {
+        Array edits;
+        if (term.isEmpty())
+            return edits;
+        qint64 bytes = 0;
+        for (const auto &entry : occupied) {
+            if (!entry.text || (!all && entry.at != current))
+                continue;
+            const auto &text = entry.value;
+            if (exact && text.size() != term.size())
+                continue;
+            int pos = text.indexOf(term, 0, sensitivity);
+            if (pos < 0)
+                continue;
+            int cursor = 0;
+            QString result;
+            while (pos >= 0) {
+                // Check before allocating an expanded value. A short search
+                // term can occur thousands of times in a single cell.
+                if (qint64(result.size()) + pos - cursor + replacement.size() > 32767)
+                    throw QString("После замены текст в %1 превысит 32 767 знаков.")
+                        .arg(address(entry.at.y(), entry.at.x()));
+                result += text.midRef(cursor, pos - cursor);
+                result += replacement;
+                cursor = pos + term.size();
+                pos = text.indexOf(term, cursor, sensitivity);
+            }
+            if (qint64(result.size()) + text.size() - cursor > 32767)
+                throw QString("После замены текст в %1 превысит 32 767 знаков.")
+                    .arg(address(entry.at.y(), entry.at.x()));
+            result += text.midRef(cursor);
+            if (result == text)
+                continue;
+            bytes += result.toUtf8().size();
+            if (edits.size() >= 10000 || bytes > (4 << 20))
+                throw QString("Уточните поиск. Лимит замены — 10 000 ячеек и 4 МиБ нового текста.");
+            const QJsonValue value = result.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(result);
+            edits.append(Obj{{"sheet", sheet},
+                             {"at", address(entry.at.y(), entry.at.x())},
+                             {"values", Array{Array{value}}}});
+        }
+        return edits;
     }
 };

@@ -97,6 +97,23 @@ def check_word(binary, root, workbook):
     assert edited.sections[0].header.paragraphs[0].text == "Отдел снабжения"
     assert len(edited.inline_shapes) == 1
     assert [comment.text for comment in edited.comments] == ["Сверить накладную"]
+    # Insert another inline image between two styled runs. Preserve the
+    # existing drawing, comments, header, and the embedded workbook.
+    inserted = root / "иллюстрация.docx"
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    request(binary, output, {"op": "insert_pictures", "pictures": [{
+        "paragraph": 0, "run": 1, "png": png, "width_px": 72, "height_px": 48
+    }]}, inserted)
+    d = docx.Document(inserted)
+    assert len(d.inline_shapes) == 2
+    assert (d.inline_shapes[0].width, d.inline_shapes[0].height) == (72 * 9525, 48 * 9525)
+    assert d.paragraphs[0].text == paragraph.text
+    runs = d.paragraphs[0].runs
+    assert runs[0].bold and runs[2].italic and runs[1]._r.xpath(".//w:drawing")
+    assert [comment.text for comment in d.comments] == ["Сверить накладную"]
+    with ZipFile(inserted) as z:
+        assert z.read("word/embeddings/orders.xlsx") == workbook.read_bytes()
+    print("DOCX inline picture position, extent and original parts OK")
     print("DOCX: runs, table cell, picture, embedded XLSX, comments, header and stale edit OK")
 
 

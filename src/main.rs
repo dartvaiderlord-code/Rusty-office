@@ -78,7 +78,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let req: Request = serde_json::from_slice(&input(request)?)?;
             if matches!(
                 req,
-                Request::AddSheet { .. }
+                Request::InsertPictures { .. }
+                    | Request::AddSheet { .. }
                     | Request::RenameSheet { .. }
                     | Request::ChangeLayout { .. }
                     | Request::Word { .. }

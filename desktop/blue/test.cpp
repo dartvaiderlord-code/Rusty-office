@@ -1,3 +1,4 @@
+#include "../common/ribbon_test.h"
 #include <QTest>
 #include <zip.h>
 #include <cstring>
@@ -87,6 +88,7 @@ public:
         auto file = tmp.filePath("Протокол.docx");
         win.start({});
         win.resize(1240, 820);
+        checkRibbonGeometry(win);
         QTest::qWait(100);
         QTest::keyClicks(win.paper, "Alpha");
         REQUIRE(win.edit->toPlainText() == "Alpha");
@@ -183,6 +185,61 @@ public:
         Package roundTrip(verify.output("original"));
         REQUIRE(roundTrip.part("word/media/tile.png") == bytes);
         REQUIRE(roundTrip.part("word/_rels/document.xml.rels").contains("example.invalid"));
+        auto png = tmp.filePath("Рисунок.png");
+        writeBytes(png, bytes);
+        win.edit->moveCursor(QTextCursor::End);
+        win.picture(png);
+        REQUIRE(win.modified);
+        auto rebuilt = tmp.filePath("Рисунки-в-копии.docx");
+        allowSimplified = true;
+        REQUIRE(win.saveFile(rebuilt));
+        allowSimplified = false;
+        REQUIRE(win.openFile(rebuilt));
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
+        REQUIRE(win.edit->document()->begin().text() ==
+                QString("Start") + QChar(QChar::ObjectReplacementCharacter) + "End");
+        REQUIRE(win.edit->document()->lastBlock().text() ==
+                QString("Report 2026") + QChar(QChar::ObjectReplacementCharacter));
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText("ABCD");
+        auto at = win.edit->textCursor();
+        at.setPosition(2);
+        win.edit->setTextCursor(at);
+        auto invalid = tmp.filePath("Invalid.png");
+        writeBytes(invalid, "not a PNG");
+        bool rejected = false;
+        try {
+            win.picture(invalid);
+        } catch (const QString &) {
+            rejected = true;
+        }
+        REQUIRE(rejected && win.edit->toPlainText() == "ABCD");
+        win.picture(png);
+        const auto expected = QString("AB") + QChar(QChar::ObjectReplacementCharacter) + "CD";
+        REQUIRE(win.edit->toPlainText() == expected);
+        win.history(false);
+        REQUIRE(win.edit->toPlainText() == "ABCD");
+        win.history(true);
+        REQUIRE(win.edit->toPlainText() == expected);
+        at.setPosition(2);
+        auto selected = TextEditor::pictureAt(at);
+        REQUIRE(!selected.isNull());
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg);
+            dlg->setIntValue(48);
+            dlg->accept();
+        });
+        win.edit->resizePicture(selected);
+        auto inserted = tmp.filePath("Рисунок в строке.docx");
+        REQUIRE(win.saveFile(inserted));
+        REQUIRE(win.openFile(inserted));
+        REQUIRE(win.edit->toPlainText() == expected);
+        auto snapshot = wordEdits(win.edit->document(), win.metadata);
+        REQUIRE(snapshot.pictures.size() == 1);
+        REQUIRE(snapshot.pictures.first().extent == QSize(48, 36));
+        REQUIRE(snapshot.pictures.first().image.pixelColor(0, 0) == QColor("#186fac"));
+        REQUIRE(win.render("pdf").startsWith("%PDF-"));
         REQUIRE(win.openFile({}));
         REQUIRE(win.edit->toPlainText().isEmpty());
         auto stats = Blue::statistics("Два слова\n📄");

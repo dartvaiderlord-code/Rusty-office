@@ -1,3 +1,4 @@
+#include "../common/ribbon_test.h"
 #include <QTest>
 #include "format.h"
 #define REQUIRE(expr)                                                                                        \
@@ -47,6 +48,7 @@ public:
         auto file = tmp.filePath("Заказы.xlsx");
         win.start({});
         win.resize(1240, 820);
+        checkRibbonGeometry(win);
         QTest::qWait(150);
         auto grid = win.grid;
         auto model = win.cells;
@@ -431,6 +433,73 @@ public:
         win.style("number_format", 49);
         REQUIRE(model->setData(when, "00123", Qt::EditRole));
         REQUIRE(model->cell(9, 0)["value"].toString() == "00123");
+        // Sparse replacement edits only literal text, even when a formula
+        // displays the search term or the new text starts with '='.
+        auto a12 = model->index(11, 0), d12 = model->index(11, 3);
+        const QString catFormula = "=\"Кот\"";
+        REQUIRE(win.write(11, 0, Array{Array{"Кот и кот", 42, Obj{{"formula", catFormula}}, "Кот", true},
+                                       Array{"кот", "42", "Мимо", "Котик", "без изменений"}}));
+        grid->setCurrentIndex(a12);
+        grid->setFocus();
+        QTest::keyClick(grid, Qt::Key_H, Qt::ControlModifier);
+        REQUIRE(win.replaceBar->isVisible());
+        REQUIRE(!win.includeFormulas->isVisible());
+        win.findTerm->setText("кот");
+        win.replaceTerm->setText("Пёс");
+        win.exact->setChecked(false);
+        win.matchCase->setChecked(false);
+        win.replaceOne->click();
+        REQUIRE(a12.data().toString() == "Пёс и Пёс");
+        REQUIRE(grid->currentIndex() == d12);
+        REQUIRE(d12.data().toString() == "Кот");
+        win.history(false);
+        REQUIRE(a12.data().toString() == "Кот и кот");
+        win.replaceTerm->setText("=2+3");
+        win.replaceAll->click();
+        REQUIRE(a12.data().toString() == "=2+3 и =2+3");
+        REQUIRE(model->cell(11, 1)["value"].toDouble() == 42);
+        REQUIRE(model->cell(11, 2)["formula"].toString() == catFormula);
+        REQUIRE(model->cell(11, 2)["value"].toString() == "Кот");
+        REQUIRE(model->cell(11, 3)["formula"].isNull());
+        REQUIRE(model->cell(11, 3)["value"].toString() == "=2+3");
+        REQUIRE(model->cell(11, 4)["value"].toBool());
+        REQUIRE(model->cell(12, 0)["value"].toString() == "=2+3");
+        REQUIRE(model->cell(12, 3)["value"].toString() == "=2+3ик");
+        REQUIRE(model->cell(12, 4)["value"].toString() == "без изменений");
+        win.history(false);
+        REQUIRE(a12.data().toString() == "Кот и кот");
+        REQUIRE(d12.data().toString() == "Кот");
+        REQUIRE(model->cell(12, 3)["value"].toString() == "Котик");
+        win.findTerm->setText("Кот");
+        win.matchCase->setChecked(true);
+        win.exact->setChecked(true);
+        win.replaceTerm->clear();
+        win.replaceAll->click();
+        REQUIRE(d12.data().toString().isEmpty());
+        REQUIRE(a12.data().toString() == "Кот и кот");
+        REQUIRE(model->cell(12, 0)["value"].toString() == "кот");
+        REQUIRE(model->cell(11, 2)["formula"].toString() == catFormula);
+        win.history(false);
+        win.findTerm->setText("42");
+        win.replaceTerm->setText("004");
+        win.replaceAll->click();
+        REQUIRE(model->cell(11, 1)["value"].toDouble() == 42);
+        REQUIRE(model->cell(12, 1)["value"].toString() == "004");
+        win.findTerm->setText("кот");
+        win.matchCase->setChecked(false);
+        win.exact->setChecked(false);
+        win.replaceTerm->setText(QString(20000, 'X'));
+        bool rejected = false;
+        try {
+            win.replaceCells(true);
+        } catch (const QString &error) {
+            rejected = error.contains("32 767");
+        }
+        REQUIRE(rejected);
+        REQUIRE(a12.data().toString() == "Кот и кот");
+        REQUIRE(d12.data().toString() == "Кот");
+        win.history(false);
+        REQUIRE(model->cell(12, 1)["value"].toString() == "42");
         qInfo() << "Green OK";
     }
 };

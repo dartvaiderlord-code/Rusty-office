@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.1.0-alpha.8");
+    app.setApplicationVersion("0.1.0-alpha.9");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -182,7 +182,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office alpha.8 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office alpha.9 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
@@ -220,17 +220,46 @@ QAction *OfficeWindow::fileAction(QString icon, QString text, QKeySequence key, 
     return a;
 }
 
+namespace {
+class ToolStrip final : public QScrollArea {
+    void wheelEvent(QWheelEvent *event) override {
+        auto bar = horizontalScrollBar();
+        if (bar->maximum() > 0 && !event->angleDelta().x() && event->angleDelta().y()) {
+            int amount = event->pixelDelta().y();
+            bar->setValue(bar->value() - (amount ? amount : event->angleDelta().y()));
+            event->accept();
+            return;
+        }
+        QScrollArea::wheelEvent(event);
+    }
+};
+} // namespace
+
 QHBoxLayout *OfficeWindow::tab(QString title) {
     auto page = new QWidget;
     page->setObjectName("page");
     auto tools = row(page, 0);
     tools->setContentsMargins(3, 2, 3, 2);
     tools->setAlignment(Qt::AlignLeft);
-    auto area = new QScrollArea;
+    auto area = new ToolStrip;
     area->setFrameShape(QFrame::NoFrame);
     area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     area->setWidgetResizable(true);
     area->setWidget(page);
+    // Give the horizontal scrollbar its own space. A fixed viewport height
+    // would clip the group captions at smaller window sizes and high DPI.
+    auto fit = [this, area, page] {
+        if (ribbon->currentWidget() != area)
+            return;
+        const auto bar = area->horizontalScrollBar();
+        const int extra = bar->maximum() > 0 ? bar->sizeHint().height() : 0;
+        const int height = qMax(96, page->minimumSizeHint().height() + 4) + extra;
+        if (ribbon->height() != height)
+            ribbon->setFixedHeight(height);
+    };
+    connect(area->horizontalScrollBar(), &QScrollBar::rangeChanged, area, fit, Qt::QueuedConnection);
+    connect(ribbon, &QStackedWidget::currentChanged, area, fit, Qt::QueuedConnection);
+    QTimer::singleShot(0, area, fit);
     ribbon->addWidget(area);
     tabs->addTab(title);
     return tools;
@@ -240,7 +269,7 @@ QVBoxLayout *OfficeWindow::group(QHBoxLayout *page, QString title) {
     auto panel = new QFrame;
     panel->setObjectName("group");
     auto box = column(panel, 0);
-    box->setContentsMargins(7, 0, 7, 0);
+    box->setContentsMargins(4, 0, 4, 0);
     auto actions = column(nullptr, 2);
     actions->setAlignment(Qt::AlignCenter);
     box->addLayout(actions, 1);
