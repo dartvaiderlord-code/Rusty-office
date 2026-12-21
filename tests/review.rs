@@ -254,3 +254,44 @@ fn several_text_nodes_in_one_run_and_selection_at_the_end() -> Result<()> {
     assert_eq!(text(&doc)?, "ab*ef");
     Ok(())
 }
+
+#[test]
+fn markers_survive_and_plain_text_mode_refuses_mixed_runs() -> Result<()> {
+    let source = r#"<w:p><w:r><w:t>abc</w:t></w:r><w:bookmarkStart w:id="1" w:name="code"/><w:r><w:t>def</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p><w:p><w:r><w:t>one</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>two</w:t></w:r></w:p>"#;
+    let mut doc = sample(source, false, false)?;
+    let before = doc.snapshot();
+    let mut change = json!({"op":"track_change","change":{
+        "paragraph":0,"from":"abcdef","start":1,"end":5,"text":"W","author":"A"
+    }});
+    assert!(send(&mut doc, change.clone()).is_err());
+    let single = json!({"op":"track_change","change":{
+        "paragraph":1,"from":"onetwo","start":2,"end":4,
+        "text":"W","author":"A","single_run":true
+    }});
+    assert!(send(&mut doc, single).is_err());
+    assert_eq!(doc.snapshot(), before);
+    change["change"]["start"] = json!(3);
+    let list = send(&mut doc, change)?;
+    assert_ne!(list[0]["id"], 1);
+    doc.review_decision(None, true)?;
+    assert_eq!(text(&doc)?, "abcWfonetwo");
+    let xml = part(&doc, "word/document.xml")?;
+    assert!(xml.contains(r#"<w:bookmarkStart w:id="1" w:name="code"/>"#));
+    assert!(xml.contains(r#"<w:bookmarkEnd w:id="1"/>"#));
+    Ok(())
+}
+
+#[test]
+fn table_cell_change_and_field_protection() -> Result<()> {
+    let source = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:tcPr/><w:p><w:del w:author="A" w:id="4"><w:r><w:delText>keep</w:delText></w:r></w:del></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:ins w:id="5" w:author="A"><w:r><w:t>2</w:t></w:r></w:ins><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+    let mut doc = sample(source, false, false)?;
+    let list = doc.review_changes()?;
+    assert_eq!(list[0]["paragraph"], Value::Null);
+    assert_eq!(list[0]["supported"], true);
+    assert_eq!(list[1]["supported"], false);
+    assert!(doc.review_decision(None, false).is_err());
+    doc.review_decision(Some(4), false)?;
+    assert_eq!(text(&doc)?, "keep2");
+    Ok(())
+}

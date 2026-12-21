@@ -240,6 +240,17 @@ fn revisions<'a>(body: Node<'a, 'a>, ns: &str) -> Result<Vec<Revision<'a>>> {
     Ok(items)
 }
 
+fn run_style(n: Node<'_, '_>, ns: &str) -> bool {
+    n.has_tag_name((ns, "rPr"))
+        && !n.descendants().any(|c| {
+            c.tag_name().namespace() == Some(ns)
+                && matches!(
+                    c.tag_name().name(),
+                    "rPrChange" | "ins" | "del" | "moveFrom" | "moveTo" | "delText" | "fldChar"
+                )
+        })
+}
+
 fn revision_text(n: Node<'_, '_>, ns: &str, insert: bool, text: &mut String) -> bool {
     let expected = if insert { "t" } else { "delText" };
     let mut valid = true;
@@ -257,13 +268,7 @@ fn revision_text(n: Node<'_, '_>, ns: &str, insert: bool, text: &mut String) -> 
                 && !item.has_children()
             {
                 text.push('\n');
-            } else if !item.has_tag_name((ns, "rPr"))
-                || item.descendants().any(|c| {
-                    c.has_tag_name((ns, "rPrChange"))
-                        || c.has_tag_name((ns, "ins"))
-                        || c.has_tag_name((ns, "del"))
-                })
-            {
+            } else if !run_style(item, ns) {
                 valid = false;
             }
         }
@@ -326,7 +331,7 @@ fn anchor(node: Node<'_, '_>, ns: &str) -> bool {
         }
         "r" => {
             let mut items = node.children().filter(Node::is_element).peekable();
-            items.next_if(|item| item.has_tag_name((ns, "rPr")));
+            let _ = items.next_if(|item| item.has_tag_name((ns, "rPr")));
             items.next().is_some_and(|item| {
                 item.has_tag_name((ns, "commentReference")) && !item.has_children()
             }) && items.next().is_none()
@@ -390,10 +395,7 @@ fn replacement(
             if t.is_text() && t.text().unwrap_or_default().trim().is_empty() {
                 continue;
             }
-            if t.has_tag_name((ns, "rPr"))
-                && text_range.is_none()
-                && !t.descendants().any(|n| n.has_tag_name((ns, "rPrChange")))
-            {
+            if text_range.is_none() && run_style(t, ns) {
                 continue;
             }
             if !t.has_tag_name((ns, "t"))

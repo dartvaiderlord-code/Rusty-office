@@ -15,7 +15,10 @@ fn scan(xml: &str, word: bool, counts: &mut Counts) -> Result<()> {
             Event::Eof => return Ok(()),
             Event::Start(node) | Event::Empty(node) => {
                 let key = match (word, node.local_name().as_ref()) {
-                    (true, b"ins" | b"del" | b"moveFrom" | b"moveTo" | b"rPrChange" | b"pPrChange") => "revisions",
+                    (
+                        true,
+                        b"ins" | b"del" | b"moveFrom" | b"moveTo" | b"rPrChange" | b"pPrChange",
+                    ) => "revisions",
                     (true, b"fldSimple" | b"instrText") => "fields",
                     (true, b"sdt") => "controls",
                     (true, b"oMath") => "equations",
@@ -25,7 +28,10 @@ fn scan(xml: &str, word: bool, counts: &mut Counts) -> Result<()> {
                     (false, b"dataValidation") => "validations",
                     (false, b"sheetProtection") => "protected_sheets",
                     (false, b"f") => {
-                        if !node.attributes().flatten().any(|a| a.key.as_ref()==b"t" && matches!(a.value.as_ref(),b"array" | b"dataTable" | b"shared")) {
+                        if !node.attributes().flatten().any(|a| {
+                            a.key.as_ref() == b"t"
+                                && matches!(a.value.as_ref(), b"array" | b"dataTable" | b"shared")
+                        }) {
                             continue;
                         }
                         "special_formulas"
@@ -49,7 +55,7 @@ impl Session {
         let mut budget = 64 << 20;
         for i in 0..zip.len() {
             let raw = zip.by_index_raw(i)?;
-            let name = raw.name()?.to_owned();
+            let name = raw.name()?.to_string();
             let size = raw.size();
             drop(raw);
             let path = name.to_ascii_lowercase();
@@ -66,7 +72,10 @@ impl Session {
                 "pivots"
             } else if path.starts_with("xl/tables/") {
                 "tables"
-            } else if path.starts_with("xl/model/") || path == "xl/connections.xml" || path.starts_with("xl/querytables/") {
+            } else if path.starts_with("xl/model/")
+                || path == "xl/connections.xml"
+                || path.starts_with("xl/querytables/")
+            {
                 "connections"
             } else if path.starts_with("xl/slicers/") || path.starts_with("xl/timelines/") {
                 "slicers"
@@ -74,8 +83,14 @@ impl Session {
                 "charts"
             } else if path.contains("/activex/") && path.ends_with(".xml") {
                 "activex"
-            } else if path.starts_with("word/") && (path == "word/document.xml" || path.starts_with("word/header") || path.starts_with("word/footer") || path == "word/footnotes.xml" || path == "word/endnotes.xml") ||
-                path.starts_with("xl/worksheets/") && path.ends_with(".xml") {
+            } else if path.starts_with("word/")
+                && (path == "word/document.xml"
+                    || path.starts_with("word/header")
+                    || path.starts_with("word/footer")
+                    || path == "word/footnotes.xml"
+                    || path == "word/endnotes.xml")
+                || path.starts_with("xl/worksheets/") && path.ends_with(".xml")
+            {
                 if size > 32 << 20 || size > budget {
                     incomplete += 1;
                     continue;
@@ -105,7 +120,10 @@ mod tests {
 
     #[test]
     fn report_is_private_and_does_not_change_revision() -> Result<()> {
-        for mut doc in [Session::new_word()?, Session::new_excel(&["Private".into()])?] {
+        for mut doc in [
+            Session::new_word()?,
+            Session::new_excel(&["Private".into()])?,
+        ] {
             let before = doc.snapshot();
             let rev = doc.revision();
             let data = doc.execute(Request::Compatibility)?;
@@ -120,9 +138,25 @@ mod tests {
     #[test]
     fn identifies_structures_not_literal_text() -> Result<()> {
         let mut counts = Counts::new();
-        scan(r#"<p><w:ins/><x:del/><t>&lt;sdt/&gt;</t><m:oMath/></p>"#, true, &mut counts)?;
-        scan(r#"<sheet><f>1</f><f t="array">1</f><dataValidation/><f t="shared"/></sheet>"#, false, &mut counts)?;
-        assert_eq!(counts, Counts::from([("revisions",2),("equations",1),("special_formulas",2),("validations",1)]));
+        scan(
+            r#"<p><w:ins/><x:del/><t>&lt;sdt/&gt;</t><m:oMath/></p>"#,
+            true,
+            &mut counts,
+        )?;
+        scan(
+            r#"<sheet><f>1</f><f t="array">1</f><dataValidation/><f t="shared"/></sheet>"#,
+            false,
+            &mut counts,
+        )?;
+        assert_eq!(
+            counts,
+            Counts::from([
+                ("revisions", 2),
+                ("equations", 1),
+                ("special_formulas", 2),
+                ("validations", 1)
+            ])
+        );
         Ok(())
     }
 }

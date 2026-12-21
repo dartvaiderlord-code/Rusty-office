@@ -169,6 +169,56 @@ class BlueTest {
         win.history(false);
         REQUIRE(!win.modified && qFuzzyIsNull(win.edit->textCursor().blockFormat().textIndent()));
         win.scale(win.percent());
+
+        // Stage multiple unsaved text changes against the saved package.
+        // Neither partial failure nor review undo touches the editor's undo.
+        auto saved = tmp.filePath("До правок.docx");
+        auto resolution = tmp.filePath("После правок.docx");
+        const QString before = "📦 Заказ принят\nДоставка завтра";
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText(before);
+        REQUIRE(win.saveFile(saved) && win.openFile(saved));
+        auto doc = win.edit->document();
+        doc->find("Заказ").insertText("Отчёт");
+        doc->find("завтра").insertText("сегодня");
+        const auto after = win.edit->toPlainText();
+        REQUIRE(win.modified && after == "📦 Отчёт принят\nДоставка сегодня");
+        auto changes = typedChanges(*win.source, WordSnapshot(doc));
+        REQUIRE(changes.size() == 2 && changes.at(0).toObject()["start"] == 2);
+        REQUIRE(changes.at(0).toObject()["single_run"].toBool());
+        auto requests = trackedRequests(changes, "Олег");
+        win.worker.run([&](Engine &current) { review.emplace(win.worker, current); });
+        auto invalid = requests;
+        invalid[1] = requests.at(0);
+        refused = false;
+        try {
+            review->applySeries(invalid);
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused && !review->dirty() && review->changes().isEmpty());
+        review->applySeries(requests);
+        REQUIRE(review->changes().size() == 4);
+        review->undo();
+        REQUIRE(!review->dirty() && review->changes().isEmpty());
+        review->redo();
+        review->apply({{"op", "review_decision"}, {"accept", true}});
+        review->saveCopy(resolution, saved);
+        REQUIRE(win.modified && win.edit->toPlainText() == after);
+        QTextCharFormat style;
+        style.setFontItalic(true);
+        doc->find("Отчёт").mergeCharFormat(style);
+        refused = false;
+        try {
+            typedChanges(*win.source, WordSnapshot(doc));
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused);
+        while (doc->isUndoAvailable())
+            win.history(false);
+        REQUIRE(!win.modified && win.edit->toPlainText() == before);
+        REQUIRE(win.openFile(resolution) && win.edit->toPlainText() == after);
     }
 
 public:

@@ -877,12 +877,40 @@ class Blue : public OfficeWindow {
         templateSnapshot([&](Engine &doc) { session.emplace(worker, doc); });
         if (add && !propose(*session))
             return;
-        ReviewDialog dialog(this, *session, editable, [&] {
+        showReview(*session);
+    }
+    void recordEdits() {
+        if (edit->isReadOnly())
+            throw QString("Документ защищён от изменений.");
+        if (!source || !modified)
+            throw QString("Откройте сохранённый документ, измените текст и выберите «Записать правки» "
+                          "до сохранения изменений.");
+        auto changes = typedChanges(*source, WordSnapshot(edit->document()));
+        bool ok = false;
+        auto author = QInputDialog::getText(
+            this, "Записать правки",
+            QString("Изменено абзацев — %1. В каждом будет записана одна замена, вставка или удаление.\n"
+                    "Укажите автора исправлений.").arg(changes.size()), QLineEdit::Normal,
+            QSettings().value("comments/author", "Rusty Office").toString(), &ok).trimmed();
+        if (!ok)
+            return;
+        if (author.isEmpty() || author.toUtf8().size() > 255)
+            throw QString("Укажите имя автора длиной до 255 байт.");
+        std::optional<ReviewSession> session;
+        worker.run([&](Engine &current) { session.emplace(worker, current); });
+        // Only publish the group to the review timeline if every changed
+        // paragraph passed both Qt's and the original XML's checks.
+        session->applySeries(trackedRequests(changes, author));
+        QSettings().setValue("comments/author", author);
+        showReview(*session);
+    }
+    void showReview(ReviewSession &session) {
+        ReviewDialog dialog(this, session, !edit->isReadOnly(), [&] {
             attempt([&] {
                 auto base = path.isEmpty() ? QString("Документ") : QFileInfo(path).completeBaseName();
                 auto name = destination(metadata["format"].toString("docx"), base + " — исправления");
                 if (!name.isEmpty()) {
-                    session->saveCopy(name, path);
+                    session.saveCopy(name, path);
                     dialog.accept();
                     message("Сохранена копия с исправлениями — " + name);
                 }
@@ -1939,6 +1967,8 @@ class Blue : public OfficeWindow {
         auto proposeEdit = button(revisions, "replace", "Предложить", [this] { reviewDocument(true); }, true);
         proposeEdit->setToolTip("Предложить исправление в тексте (Ctrl+Shift+E)");
         shortcut(QKeySequence("Ctrl+Shift+E"), [this] { reviewDocument(true); });
+        auto record = button(revisions, "file-clock", "Записать правки", [this] { recordEdits(); }, true);
+        record->setToolTip("Записать несохранённые изменения текста как исправления в копии");
         button(revisions, "file-check-2", "Исправления", [this] { reviewDocument(); }, true);
         auto notes = row();
         group(review, "Примечания")->addLayout(notes);

@@ -23,19 +23,30 @@ public:
     bool dirty() const { return truncated || position != 0; }
     bool canUndo() const { return position > 0; }
     bool canRedo() const { return position + 1 < frames.size(); }
-    void undo() { if (canUndo()) --position; }
-    void redo() { if (canRedo()) ++position; }
-    void apply(const Obj &request) {
+    void undo() {
+        if (canUndo())
+            --position;
+    }
+    void redo() {
+        if (canRedo())
+            ++position;
+    }
+    void apply(const Obj &request) { applySeries(Array{request}); }
+    void applySeries(const Array &requests) {
+        if (requests.isEmpty())
+            return;
         Frame next;
         worker.run([&](Engine &) {
             Engine draft;
             draft.openBytes(frames.at(position).bytes);
-            next.changes = draft.request(request).toArray();
+            for (const auto &request : requests)
+                next.changes = draft.request(request.toObject()).toArray();
             next.bytes = draft.output("original");
         });
         // Only a successful operation invalidates redo. Keep at least the
         // previous state even when a single package exceeds the budget.
-        frames.resize(++position);
+        ++position;
+        frames.resize(position);
         frames.append(std::move(next));
         qint64 size = 0;
         for (const auto &frame : qAsConst(frames))
@@ -76,6 +87,61 @@ inline Obj reviewRange(const QTextCursor &cursor, bool imported) {
     auto offset = [&](int pos) { return text.left(pos - block.position()).toUcs4().size(); };
     return {{"paragraph", index}, {"from", text}, {"start", offset(cursor.selectionStart())},
             {"end", offset(cursor.selectionEnd())}};
+}
+
+// Compare with the saved source, not a reconstruction of the current
+// document. Every changed block must be representable as one text edit.
+// A paragraph with hidden Word run boundaries is rejected by the core.
+inline Array typedChanges(const WordSnapshot &before, const WordSnapshot &after) {
+    const QString unsupported = "Для записи исправлений измените только текст обычных абзацев. "
+                                "Изменения структуры, оформления и объектов не поддерживаются.";
+    auto patches = before.changes(after);
+    if (!patches)
+        throw unsupported;
+    for (int i = 0; i < before.blocks.size(); ++i) {
+        const auto &a = before.blocks.at(i);
+        const auto &b = after.blocks.at(i);
+        if (a.paragraph != b.paragraph || a.defaultFont != b.defaultFont ||
+            (a.formats != b.formats && !b.formats.isEmpty()))
+            throw unsupported;
+        if (a.pieces != b.pieces &&
+            (a.list >= 0 || !a.links.isEmpty() || !a.comments.isEmpty() || !b.links.isEmpty() ||
+             !b.comments.isEmpty()))
+            throw unsupported;
+    }
+    Array changes;
+    for (const auto &entry : *patches) {
+        const auto patch = entry.toObject();
+        if (patch["op"] != "patch_text" || patch.contains("fragments"))
+            throw unsupported;
+        const auto from = patch["from"].toString();
+        const auto oldText = from.toUcs4();
+        const auto newText = patch["text"].toString().toUcs4();
+        int prefix = 0, suffix = 0;
+        int limit = qMin(oldText.size(), newText.size());
+        while (prefix < limit && oldText.at(prefix) == newText.at(prefix))
+            ++prefix;
+        while (prefix + suffix < limit &&
+               oldText.at(oldText.size() - 1 - suffix) == newText.at(newText.size() - 1 - suffix))
+            ++suffix;
+        int length = newText.size() - prefix - suffix;
+        auto replacement = length ? QString::fromUcs4(newText.constData() + prefix, length) : QString("");
+        changes.append(Obj{{"paragraph", patch["paragraph"]}, {"from", from}, {"start", prefix},
+                           {"end", oldText.size() - suffix}, {"text", replacement}, {"single_run", true}});
+    }
+    if (changes.isEmpty())
+        throw QString("Нет изменений текста по сравнению с сохранённым документом.");
+    return changes;
+}
+
+inline Array trackedRequests(const Array &changes, const QString &author) {
+    Array requests;
+    for (const auto &item : changes) {
+        auto change = item.toObject();
+        change["author"] = author;
+        requests.append(Obj{{"op", "track_change"}, {"change", change}});
+    }
+    return requests;
 }
 
 class ReviewDialog : public QDialog {

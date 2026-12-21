@@ -238,7 +238,7 @@ fn rel_xml(zip: &mut package::Archive<'_>, path: &str) -> Result<String> {
     package::xml(zip, path, 2 << 20)
 }
 
-fn resolve(dir: &str, target: &str) -> Result<String> {
+pub(super) fn resolve(dir: &str, target: &str) -> Result<String> {
     if target.contains([':', '\\', '?', '#', '%']) {
         return Err(invalid("unsupported chart target"));
     }
@@ -299,7 +299,7 @@ fn linked(
 }
 
 // Never replace a part that another sheet, shape or chart also references.
-fn exclusive(zip: &mut package::Archive<'_>, part: &str) -> Result<()> {
+fn incoming(zip: &mut package::Archive<'_>, part: &str) -> Result<usize> {
     let mut count = 0;
     for i in 0..zip.len() {
         let path = zip.by_index_raw(i)?.name()?.into_owned();
@@ -320,7 +320,11 @@ fn exclusive(zip: &mut package::Archive<'_>, part: &str) -> Result<()> {
             }
         }
     }
-    if count != 1 {
+    Ok(count)
+}
+
+fn exclusive(zip: &mut package::Archive<'_>, part: &str) -> Result<()> {
+    if incoming(zip, part)? != 1 {
         return Err(invalid("shared drawing or chart"));
     }
     Ok(())
@@ -399,7 +403,7 @@ fn allocate(
 #[derive(Default)]
 struct Changes {
     parts: BTreeMap<String, String>,
-    remove: Option<String>,
+    remove: HashSet<String>,
 }
 
 impl Changes {
@@ -408,7 +412,7 @@ impl Changes {
         for i in 0..zip.len() {
             let part = zip.by_index_raw(i)?;
             let name = part.name()?.into_owned();
-            if self.remove.as_deref() != Some(name.as_str()) && !self.parts.contains_key(&name) {
+            if !self.remove.contains(&name) && !self.parts.contains_key(&name) {
                 out.raw_copy_file(part)?;
             }
         }
@@ -501,11 +505,87 @@ fn drawing(
     ))
 }
 
+fn drop_override(manifest: &mut String, path: &str, mime: &str) -> Result<()> {
+    let types = Document::parse(manifest)?;
+    let name = format!("/{path}");
+    let mut entries = types.root_element().children().filter(|n| {
+        n.has_tag_name((TYPES, "Override")) && n.attribute("PartName") == Some(name.as_str())
+    });
+    let entry = entries.next().ok_or_else(|| invalid("missing chart content type"))?;
+    if entries.next().is_some() || entry.attribute("ContentType") != Some(mime) {
+        return Err(invalid("ambiguous chart content type"));
+    }
+    let span = entry.range();
+    manifest.replace_range(span, "");
+    Ok(())
+}
+
+// Modern Excel associates color and style parts implicitly through the
+// chart's own relationships. A replacement keeps those relationships intact.
+// A deletion removes only recognized, otherwise unreferenced style parts.
+fn chart_dependencies(
+    zip: &mut package::Archive<'_>,
+    path: &str,
+    deleting: bool,
+    changes: &mut Changes,
+    manifest: &mut String,
+) -> Result<()> {
+    let rels = rel_path(path);
+    if zip.index_for_name(&rels).is_none() {
+        return Ok(());
+    }
+    let xml = package::xml(zip, &rels, 2 << 20)?;
+    let doc = Document::parse(&xml)?;
+    let root = doc.root_element();
+    if !root.has_tag_name((REL, "Relationships")) {
+        return Err(invalid("invalid chart relationships"));
+    }
+    let mut seen = HashSet::new();
+    for link in root.children().filter(Node::is_element) {
+        let (prefix, mime) = match link.attribute("Type") {
+            Some("http://schemas.microsoft.com/office/2011/relationships/chartStyle") => {
+                ("style", "application/vnd.ms-office.chartstyle+xml")
+            }
+            Some("http://schemas.microsoft.com/office/2011/relationships/chartColorStyle") => {
+                ("colors", "application/vnd.ms-office.chartcolorstyle+xml")
+            }
+            _ => return Err(invalid("unsupported chart dependency")),
+        };
+        if !link.has_tag_name((REL, "Relationship"))
+            || !seen.insert(prefix)
+            || link.attribute("TargetMode").is_some_and(|mode| mode != "Internal")
+        {
+            return Err(invalid("ambiguous chart style"));
+        }
+        let target = resolve(
+            "xl/charts",
+            link.attribute("Target").ok_or_else(|| invalid("missing chart style target"))?,
+        )?;
+        let number = target
+            .strip_prefix("xl/charts/")
+            .and_then(|file| file.strip_prefix(prefix))
+            .and_then(|stem| stem.strip_suffix(".xml"))
+            .ok_or_else(|| invalid("unexpected chart style target"))?;
+        if number.is_empty()
+            || !number.bytes().all(|b| b.is_ascii_digit())
+            || zip.index_for_name(&target).is_none()
+            || zip.index_for_name(&rel_path(&target)).is_some()
+        {
+            return Err(invalid("unsupported chart style target"));
+        }
+        if deleting && incoming(zip, &target)? == 1 {
+            drop_override(manifest, &target, mime)?;
+            changes.remove.insert(target);
+        }
+    }
+    if deleting {
+        changes.remove.insert(rels);
+    }
+    Ok(())
+}
+
 fn validate_chart(zip: &mut package::Archive<'_>, path: &str, ns: &Names) -> Result<()> {
     exclusive(zip, path)?;
-    if zip.index_for_name(&rel_path(path)).is_some() {
-        return Err(invalid("chart has dependent parts"));
-    }
     let xml = package::xml(zip, path, 4 << 20)?;
     let doc = Document::parse(&xml)?;
     let mut plots = doc
@@ -615,6 +695,13 @@ impl Session {
                 if !*plain {
                     return Err(invalid("unsupported chart anchor"));
                 }
+                chart_dependencies(
+                    &mut zip,
+                    path,
+                    matches!(edit, ChartEdit::Delete { .. }),
+                    &mut changes,
+                    &mut manifest,
+                )?;
                 if let ChartEdit::Replace {
                     kind, title, range, ..
                 } = edit
@@ -625,22 +712,10 @@ impl Session {
                     );
                 } else {
                     let span = span.clone();
-                    let types = Document::parse(&manifest)?;
-                    let name = format!("/{path}");
-                    let entry = types
-                        .root_element()
-                        .children()
-                        .find(|n| {
-                            n.has_tag_name("Override")
-                                && n.attribute("PartName") == Some(name.as_str())
-                                && n.attribute("ContentType") == Some(CHART)
-                        })
-                        .ok_or_else(|| invalid("missing chart type"))?
-                        .range();
-                    manifest.replace_range(entry, "");
+                    drop_override(&mut manifest, path, CHART)?;
                     links.replace_range(rel.clone(), "");
                     xml.replace_range(span, "");
-                    changes.remove = Some(path.clone());
+                    changes.remove.insert(path.clone());
                     changes.parts.insert(part, xml);
                     changes.parts.insert(rels, links);
                     changes.parts.insert(MANIFEST.into(), manifest);

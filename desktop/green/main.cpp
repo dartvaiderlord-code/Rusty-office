@@ -37,6 +37,7 @@ class Green : public OfficeWindow {
     QRect dataArea();
     void editChart();
     void createPivot();
+    void refreshPivot();
     QToolButton *toggleFilters, *chooseValues, *resetFilters, *repeatFilters;
     QLabel *recalcNotice = new QLabel("Пересчитайте книгу в Excel. Результаты формул, включая массивы и промежуточные итоги, могут отсутствовать или устареть.");
     QTimer stats;
@@ -1724,10 +1725,9 @@ void Green::tools() {
     repeatFilters->setToolTip("Применить условия к изменённым данным (Ctrl+Alt+L)");
     button(group(data, "Буфер обмена"), "copy", "Копировать видимые", [this] { copyVisible(); }, true)
         ->setToolTip("Копировать значения из видимых строк и столбцов");
-    insertTools << button(group(data, "Сводная таблица"), "rotate-ccw", "Обновить отчёт", [this] {
-        if (commitPending() && !cells->locked)
-            change({{"op", "refresh_pivot"}, {"sheet", cells->sheet.name}});
-    }, true);
+    insertTools << button(group(data, "Сводная таблица"), "rotate-ccw", "Обновить отчёт",
+                          [this] { refreshPivot(); }, true);
+    insertTools.last()->setToolTip("Пересчитать сводную таблицу на текущем листе по исходным данным");
     auto sheet = tab("Разметка");
     auto dimensions = group(sheet, "Размеры в файле");
     line = row();

@@ -121,9 +121,27 @@ void Green::createPivot() {
     QStringList names, headers;
     for (auto v : info["sheets"].toArray())
         names.append(v.toString());
-    for (int c = area.left(); c <= area.right(); ++c)
-        headers.append(cells->index(area.top(), c).data().toString());
+    for (int c = area.left(); c <= area.right(); ++c) {
+        const auto text = cells->cell(area.top(), c)["value"].toString();
+        if (text.trimmed().isEmpty() || text.size() > 230 || headers.contains(text.trimmed(), Qt::CaseInsensitive))
+            throw QString("Проверьте заголовок в %1. Нужны разные текстовые названия длиной до 230 символов.")
+                .arg(address(area.top(), c));
+        headers.append(text.trimmed());
+    }
     auto pivot = pivotDialog(this, cells->sheet.name, area, names, headers);
     if (!pivot.isEmpty())
         change({{"op", "pivot_table"}, {"pivot", pivot}}, pivot["target"].toString());
+}
+
+void Green::refreshPivot() {
+    if (!commitPending() || cells->locked)
+        return;
+    try {
+        change({{"op", "refresh_pivot"}, {"sheet", cells->sheet.name}});
+    } catch (const QString &error) {
+        throw QString("Выберите лист со сводной таблицей, созданной в Green. "
+                      "После ручных правок на листе отчёта создайте новую сводную таблицу.\n\n%1")
+            .arg(error);
+    }
+    message("Сводная таблица обновлена");
 }

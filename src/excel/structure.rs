@@ -53,8 +53,16 @@ impl Shift {
         if a >= self.index && b < end {
             return Ok(None);
         }
-        let start = if a < self.index { a } else { a.max(end) - self.count };
-        let last = if b < end { self.index - 1 } else { b - self.count };
+        let start = if a < self.index {
+            a
+        } else {
+            a.max(end) - self.count
+        };
+        let last = if b < end {
+            self.index - 1
+        } else {
+            b - self.count
+        };
         Ok(Some((start, last)))
     }
 
@@ -275,7 +283,12 @@ impl Point {
             Shape::Row => token.starts_with('$'),
             _ => body.contains('$'),
         };
-        Some(Self { shape, at, col_lock: token.starts_with('$'), row_lock })
+        Some(Self {
+            shape,
+            at,
+            col_lock: token.starts_with('$'),
+            row_lock,
+        })
     }
 
     fn render(&self) -> String {
@@ -304,11 +317,62 @@ fn number(node: Node<'_, '_>, attr: &str) -> Result<u32> {
 }
 
 fn replace(node: Node<'_, '_>, attr: &str, value: &str, edits: &mut Changes) -> Result<()> {
-    let old = node.attribute_node(attr).ok_or_else(|| invalid("missing coordinate"))?;
+    let old = node
+        .attribute_node(attr)
+        .ok_or_else(|| invalid("missing coordinate"))?;
     if old.value() != value {
-        edits.push((old.range_value(), quick_xml::escape::escape(value).into_owned()));
+        edits.push((
+            old.range_value(),
+            quick_xml::escape::escape(value).into_owned(),
+        ));
     }
     Ok(())
+}
+
+struct Shared {
+    origin: Address,
+    last: Address,
+    formula: String,
+}
+
+fn formula_address(node: Node<'_, '_>) -> Result<Address> {
+    let cell = node.parent().filter(|n| element(*n, "c"))
+        .and_then(|n| n.attribute("r")).ok_or_else(|| invalid("missing formula address"))?;
+    Address::parse(cell)
+}
+
+// Inspect masters before skipping any deleted rows. A master itself can be
+// deleted while a surviving follower still needs the old base expression.
+fn groups(root: Node<'_, '_>) -> Result<HashMap<u32, Shared>> {
+    let mut groups = HashMap::new();
+    for node in root.descendants().filter(|n| element(*n, "f")) {
+        match node.attribute("t") {
+            None | Some("normal") if !node.has_attribute("ref") => continue,
+            Some("shared") => {}
+            _ => return Err(invalid("array or data table formula")),
+        }
+        if node.attributes().any(|a| a.namespace().is_some() || !matches!(a.name(), "si" | "t" | "ref"))
+            || node.children().count() > 1 || node.children().any(|n| !n.is_text())
+            || node.parent().and_then(|n| n.default_namespace()) != node.tag_name().namespace()
+        {
+            return Err(invalid("unsupported shared formula markup"));
+        }
+        let id = number(node, "si")?;
+        if let Some(area) = node.attribute("ref") {
+            let (first, last) = area.split_once(':').unwrap_or((area, area));
+            let origin = formula_address(node)?;
+            let last = Address::parse(last)?;
+            let formula = node.text().ok_or_else(|| invalid("empty shared formula"))?.to_owned();
+            if origin != Address::parse(first)? || origin.column > last.column || origin.row > last.row
+                || groups.insert(id, Shared { origin, last, formula }).is_some()
+            {
+                return Err(invalid("ambiguous shared formula group"));
+            }
+        } else if node.text().is_some() {
+            return Err(invalid("invalid shared formula follower"));
+        }
+    }
+    Ok(groups)
 }
 
 impl Shift {
@@ -333,16 +397,24 @@ impl Shift {
             if current.ok_or_else(|| invalid("calculation chain missing sheet ID"))? != sheet_id {
                 continue;
             }
-            let old = node.attribute("r").ok_or_else(|| invalid("missing calculation address"))?;
+            let old = node
+                .attribute("r")
+                .ok_or_else(|| invalid("missing calculation address"))?;
             Address::parse(old)?;
-            let new = self.area(old)?.ok_or_else(|| invalid("cannot delete a stored calculation chain member"))?;
+            let new = self
+                .area(old)?
+                .ok_or_else(|| invalid("cannot delete a stored calculation chain member"))?;
             replace(node, "r", &new, &mut edits)?;
         }
         splice(xml, edits)
     }
 
     fn frozen(&self, node: Node<'_, '_>, edits: &mut Changes) -> Result<()> {
-        let split = if self.axis == Axis::Row { "ySplit" } else { "xSplit" };
+        let split = if self.axis == Axis::Row {
+            "ySplit"
+        } else {
+            "xSplit"
+        };
         let Some(value) = node.attribute(split) else {
             return Ok(());
         };
@@ -363,7 +435,9 @@ impl Shift {
             n + self.count
         };
         if frozen == 0 || frozen >= self.limit() {
-            return Err(invalid("unfreeze panes before removing or filling the whole pane"));
+            return Err(invalid(
+                "unfreeze panes before removing or filling the whole pane",
+            ));
         }
         replace(node, split, &frozen.to_string(), edits)?;
         if let Some(top) = node.attribute("topLeftCell") {
@@ -375,7 +449,9 @@ impl Shift {
             *position = if *position == n + 1 {
                 frozen + 1
             } else {
-                self.single(*position)?.unwrap_or(self.index).max(frozen + 1)
+                self.single(*position)?
+                    .unwrap_or(self.index)
+                    .max(frozen + 1)
             };
             replace(node, "topLeftCell", &cell.a1(), edits)?;
         }
@@ -396,7 +472,9 @@ impl Shift {
                     continue;
                 }
             } else if !columns && element(node, "mergeCell") {
-                let old = node.attribute("ref").ok_or_else(|| invalid("missing merged area"))?;
+                let old = node
+                    .attribute("ref")
+                    .ok_or_else(|| invalid("missing merged area"))?;
                 if let Some(area) = self.area(old)? {
                     let anchor = old.split(':').next().unwrap_or("");
                     if self.area(anchor)?.is_none() {
@@ -432,9 +510,11 @@ impl Shift {
             }
             "sheetProtection" => return Err(invalid("protected worksheet")),
             "tableParts" | "legacyDrawing" | "drawing" | "oleObjects" | "controls"
-            | "scenarios" | "sortState" | "customSheetViews" | "protectedRanges"
-            | "rowBreaks" | "colBreaks" | "dataConsolidate" | "extLst" | "cellWatches" => {
-                return Err(invalid("cannot safely shift anchored objects or worksheet extensions"));
+            | "scenarios" | "sortState" | "customSheetViews" | "protectedRanges" | "rowBreaks"
+            | "colBreaks" | "dataConsolidate" | "extLst" | "cellWatches" => {
+                return Err(invalid(
+                    "cannot safely shift anchored objects or worksheet extensions",
+                ));
             }
             "mergeCells" | "cols" if tag == "mergeCells" || self.axis == Axis::Column => {
                 self.group(node, edits)?;
@@ -454,7 +534,9 @@ impl Shift {
                 }
             }
             "c" => {
-                let at = node.attribute("r").ok_or_else(|| invalid("cell missing address"))?;
+                let at = node
+                    .attribute("r")
+                    .ok_or_else(|| invalid("cell missing address"))?;
                 Address::parse(at)?;
                 let Some(cell) = self.area(at)? else {
                     edits.push((node.range(), String::new()));
@@ -463,7 +545,9 @@ impl Shift {
                 replace(node, "r", &cell, edits)?;
             }
             "dimension" | "autoFilter" | "hyperlink" => {
-                let old = node.attribute("ref").ok_or_else(|| invalid("missing area"))?;
+                let old = node
+                    .attribute("ref")
+                    .ok_or_else(|| invalid("missing area"))?;
                 if tag == "autoFilter" {
                     let header = old.split(':').next().unwrap_or("");
                     if node.children().any(|c| c.is_element())
@@ -503,11 +587,16 @@ impl Shift {
     fn rewrite(&self, xml: &str, target: bool, workbook: bool) -> Result<String> {
         let doc = Document::parse(xml)?;
         let root = doc.root_element();
-        let names: Vec<_> = root.descendants().filter(|n| element(*n, "sheet"))
-            .filter_map(|n| n.attribute("name")).collect();
+        let shared = groups(root)?;
+        let mut expanded = 0;
+        let names: Vec<_> = root
+            .descendants()
+            .filter(|n| element(*n, "sheet"))
+            .filter_map(|n| n.attribute("name"))
+            .collect();
         let mut edits = Vec::new();
         let mut skip = 0;
-        let mut protected = false;
+        let mut protected = workbook && layout::workbook_protected(root);
         for node in root.descendants().filter(Node::is_element) {
             if node.range().start < skip {
                 continue;
@@ -519,7 +608,7 @@ impl Shift {
                 }
                 continue;
             }
-            if matches!(tag, "workbookProtection" | "sheetProtection") {
+            if tag == "sheetProtection" {
                 protected = true;
             }
             if tag == "calcPr" && node.attribute("refMode") == Some("R1C1") {
@@ -529,19 +618,44 @@ impl Shift {
                 skip = node.range().end;
                 continue;
             }
-            if tag == "hyperlink" && !node.attributes().any(|a| a.name() == "id")
+            if tag == "hyperlink"
+                && !node.attributes().any(|a| a.name() == "id")
                 && let Some(location) = node.attribute("location")
             {
                 let new = self.formula(location, Some(target))?;
                 replace(node, "location", &new, &mut edits)?;
             }
-            if !matches!(tag, "f" | "definedName" | "formula" | "formula1" | "formula2") {
+            if tag == "cfvo" && node.attribute("type") == Some("formula")
+                && let Some(formula) = node.attribute("val")
+            {
+                let new = self.formula(formula, Some(target))?;
+                replace(node, "val", &new, &mut edits)?;
+            }
+            if !matches!(
+                tag,
+                "f" | "definedName" | "formula" | "formula1" | "formula2"
+            ) {
                 continue;
             }
-            if tag == "f" && (!matches!(node.attribute("t"), None | Some("normal"))
-                || node.has_attribute("ref"))
-            {
-                return Err(invalid("shared, array or data table formula"));
+            if tag == "f" && node.attribute("t") == Some("shared") {
+                let base = shared.get(&number(node, "si")?).ok_or_else(|| invalid("missing shared formula master"))?;
+                let cell = formula_address(node)?;
+                if !(base.origin.row..=base.last.row).contains(&cell.row)
+                    || !(base.origin.column..=base.last.column).contains(&cell.column)
+                {
+                    return Err(invalid("shared formula outside its master range"));
+                }
+                if target || base.formula.contains('!') {
+                    let old = layout::clipboard::references::translate(&base.formula, base.origin, cell)?;
+                    let new = self.formula(&old, Some(target))?;
+                    let replacement = format!("<f>{}</f>", quick_xml::escape::partial_escape(&new));
+                    expanded += replacement.len();
+                    if expanded > 32 << 20 {
+                        return Err(invalid("expanded shared formulas exceed 32 MiB"));
+                    }
+                    edits.push((node.range(), replacement));
+                }
+                continue;
             }
             if node.children().count() > 1 {
                 return Err(invalid("mixed formula markup"));
@@ -550,15 +664,20 @@ impl Shift {
                 continue;
             };
             let local = if workbook {
-                node.attribute("localSheetId").and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|i| names.get(i)).map(|name| name.to_lowercase() == self.sheet)
+                node.attribute("localSheetId")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| names.get(i))
+                    .map(|name| name.to_lowercase() == self.sheet)
             } else {
                 Some(target)
             };
             let old = text.text().unwrap_or("");
             let new = self.formula(old, local)?;
             if old != new {
-                edits.push((text.range(), quick_xml::escape::partial_escape(&new).into_owned()));
+                edits.push((
+                    text.range(),
+                    quick_xml::escape::partial_escape(&new).into_owned(),
+                ));
             }
         }
         if protected && (workbook || !edits.is_empty()) {
@@ -579,8 +698,15 @@ impl crate::Session {
         count: u32,
         delete: bool,
     ) -> Result<Calculation> {
-        let shift = Shift { sheet: sheet.to_lowercase(), axis, index, count, delete };
-        if !(1..=shift.limit()).contains(&index) || !(1..=100_000).contains(&count)
+        let shift = Shift {
+            sheet: sheet.to_lowercase(),
+            axis,
+            index,
+            count,
+            delete,
+        };
+        if !(1..=shift.limit()).contains(&index)
+            || !(1..=100_000).contains(&count)
             || count > shift.limit() - index + 1
         {
             return Err(invalid("invalid insertion or deletion bounds"));
@@ -593,7 +719,9 @@ impl crate::Session {
         }
         let mut zip = ZipArchive::new(Cursor::new(&*self.data))?;
         let paths = sheets(&mut zip)?;
-        let target = paths.get(sheet).ok_or_else(|| invalid("worksheet not found"))?;
+        let target = paths
+            .get(sheet)
+            .ok_or_else(|| invalid("worksheet not found"))?;
         let parts: HashSet<_> = paths.values().map(String::as_str).collect();
         if parts.len() != paths.len() {
             return Err(invalid("ambiguous worksheet relationships"));
@@ -606,7 +734,9 @@ impl crate::Session {
             if lower == "xl/calcchain.xml" {
                 let xml = package::xml(&mut zip, "xl/workbook.xml", 8 << 20)?;
                 let doc = Document::parse(&xml)?;
-                let entry = doc.descendants().find(|n| element(*n, "sheet") && n.attribute("name") == Some(sheet))
+                let entry = doc
+                    .descendants()
+                    .find(|n| element(*n, "sheet") && n.attribute("name") == Some(sheet))
                     .ok_or_else(|| invalid("missing sheet ID"))?;
                 let chain = package::xml(&mut zip, &path, 32 << 20)?;
                 let edited = shift.chain(&chain, number(entry, "sheetId")?)?;
@@ -616,11 +746,21 @@ impl crate::Session {
                 continue;
             }
             if lower.ends_with("vbaproject.bin")
-                || ["xl/pivotcache/", "xl/macrosheets/", "xl/tables/", "xl/charts/",
-                    "xl/externallinks/", "xl/threadedcomments/", "xl/querytables/"]
-                    .iter().any(|prefix| lower.starts_with(*prefix))
+                || [
+                    "xl/pivotcache/",
+                    "xl/macrosheets/",
+                    "xl/tables/",
+                    "xl/charts/",
+                    "xl/externallinks/",
+                    "xl/threadedcomments/",
+                    "xl/querytables/",
+                ]
+                .iter()
+                .any(|prefix| lower.starts_with(*prefix))
             {
-                return Err(invalid("unsupported workbook dependencies for structural edit"));
+                return Err(invalid(
+                    "unsupported workbook dependencies for structural edit",
+                ));
             }
             let workbook = path == "xl/workbook.xml";
             if !workbook && !parts.contains(path.as_str()) {
@@ -646,12 +786,17 @@ impl crate::Session {
         };
         let model = Box::new(open(self.format, candidate.clone())?);
         let (model, bytes, report) = apply(self.format, &candidate, model, &[])?;
-        if !report.unknown_functions.is_empty() || report.external_links_used > 0
+        if !report.unknown_functions.is_empty()
+            || report.external_links_used > 0
             || report.requires_excel_recalc
-            || !matches!(report.coverage,
-                formualizer::workbook::SourceCalculationCoverage::Complete)
+            || !matches!(
+                report.coverage,
+                formualizer::workbook::SourceCalculationCoverage::Complete
+            )
         {
-            return Err(invalid("structural edits require complete calculation coverage"));
+            return Err(invalid(
+                "structural edits require complete calculation coverage",
+            ));
         }
         if candidate.as_ref() == self.bytes() {
             self.model = Some(crate::Model::Excel(book));
@@ -667,14 +812,36 @@ mod tests {
     use super::*;
 
     fn rows() -> Shift {
-        Shift { sheet: "q1's data".to_owned(), axis: Axis::Row, index: 3, count: 2, delete: false }
+        Shift {
+            sheet: "q1's data".to_owned(),
+            axis: Axis::Row,
+            index: 3,
+            count: 2,
+            delete: false,
+        }
+    }
+
+    #[test]
+    fn shared_followers_survive_deletion_of_the_origin() -> Result<()> {
+        let xml = r#"<worksheet><sheetData><row r="3"><c r="B3"><f t="shared" si="1" ref="B3:B5">A3+$D$2</f></c></row><row r="5"><c r="B5"><f t="shared" si="1"/></c></row></sheetData></worksheet>"#;
+        let delete = Shift { delete: true, ..rows() };
+        assert_eq!(delete.rewrite(xml, true, false)?,
+            r#"<worksheet><sheetData><row r="3"><c r="B3"><f>A3+$D$2</f></c></row></sheetData></worksheet>"#);
+        assert!(delete.rewrite(&xml.replace("shared", "array"), true, false).is_err());
+        Ok(())
     }
 
     #[test]
     fn calc_chain_inherits_sheet_identifiers_and_tracks_moved_cells() -> Result<()> {
         let xml = r#"<calcChain><c r="B5" i="2"/><c r="A3" i="7"/><c r="B7" l="1"/><c r="B8" i="2"/></calcChain>"#;
-        assert_eq!(rows().chain(xml, 7)?, xml.replace("A3", "A5").replace("B7", "B9"));
-        let delete = Shift { delete: true, ..rows() };
+        assert_eq!(
+            rows().chain(xml, 7)?,
+            xml.replace("A3", "A5").replace("B7", "B9")
+        );
+        let delete = Shift {
+            delete: true,
+            ..rows()
+        };
         assert!(delete.chain(xml, 7).is_err());
         Ok(())
     }
@@ -682,8 +849,16 @@ mod tests {
     #[test]
     fn frozen_pane_preserves_scroll_position_and_rejects_full_removal() -> Result<()> {
         let xml = r#"<worksheet><sheetViews><sheetView><pane ySplit="4" state="frozen" topLeftCell="B5"/></sheetView></sheetViews></worksheet>"#;
-        assert_eq!(rows().rewrite(xml, true, false)?, xml.replace("B5", "B7").replace("\"4\"", "\"6\""));
-        let delete = Shift { delete: true, index: 1, count: 4, ..rows() };
+        assert_eq!(
+            rows().rewrite(xml, true, false)?,
+            xml.replace("B5", "B7").replace("\"4\"", "\"6\"")
+        );
+        let delete = Shift {
+            delete: true,
+            index: 1,
+            count: 4,
+            ..rows()
+        };
         assert!(delete.rewrite(xml, true, false).is_err());
         Ok(())
     }
@@ -691,27 +866,53 @@ mod tests {
     #[test]
     fn references_are_tokens_not_substrings() -> Result<()> {
         let shift = rows();
-        let original = r#"IF(A3="A3""B4",LOG10($A$3),SUM('Q1''s Data'!B$1:$D4,Other!A3:B4,Rate_A3,1E10))"#;
-        let expected = r#"IF(A5="A3""B4",LOG10($A$5),SUM('Q1''s Data'!B$1:$D6,Other!A3:B4,Rate_A3,1E10))"#;
+        let original =
+            r#"IF(A3="A3""B4",LOG10($A$3),SUM('Q1''s Data'!B$1:$D4,Other!A3:B4,Rate_A3,1E10))"#;
+        let expected =
+            r#"IF(A5="A3""B4",LOG10($A$5),SUM('Q1''s Data'!B$1:$D6,Other!A3:B4,Rate_A3,1E10))"#;
         assert_eq!(shift.formula(original, Some(true))?, expected);
         let spaced = "LOG10 (A3)+SUM('Q1''s Data'!B2 : 'Q1''s Data'!C4,2 : 5)";
-        assert_eq!(shift.formula(spaced, Some(true))?,
-            "LOG10 (A5)+SUM('Q1''s Data'!B2 : 'Q1''s Data'!C6,2 : 7)");
+        assert_eq!(
+            shift.formula(spaced, Some(true))?,
+            "LOG10 (A5)+SUM('Q1''s Data'!B2 : 'Q1''s Data'!C6,2 : 7)"
+        );
         let remote = "SUM('Q1''s Data'!$3:7,3:7,A:C,Sheet3!$B5)";
-        assert_eq!(shift.formula(remote, Some(false))?, "SUM('Q1''s Data'!$5:9,3:7,A:C,Sheet3!$B5)");
+        assert_eq!(
+            shift.formula(remote, Some(false))?,
+            "SUM('Q1''s Data'!$5:9,3:7,A:C,Sheet3!$B5)"
+        );
         assert!(shift.formula("SUM(Sheet1:Sheet3!A1)", Some(true)).is_err());
-        assert!(shift.formula("SUM([Book.xlsx]Data!A1)", Some(true)).is_err());
+        assert!(
+            shift
+                .formula("SUM([Book.xlsx]Data!A1)", Some(true))
+                .is_err()
+        );
         assert!(shift.formula("A1048576", Some(true)).is_err());
         Ok(())
     }
 
     #[test]
     fn deleted_references_and_intersecting_ranges() -> Result<()> {
-        let shift = Shift { delete: true, ..rows() };
-        assert_eq!(shift.formula("A3+'Q1''s Data'!B4", Some(true))?, "#REF!+#REF!");
-        assert_eq!(shift.formula("SUM(A3:B4,C$2:D3,E4:F6,H8:G2)", Some(true))?, "SUM(#REF!,C$2:D2,E3:F4,H6:G2)");
-        let shift = Shift { axis: Axis::Column, ..shift };
-        assert_eq!(shift.formula("SUM($A:$D,$C:$F,2:3,$C$1)", Some(true))?, "SUM($A:$B,$C:$D,2:3,#REF!)");
+        let shift = Shift {
+            delete: true,
+            ..rows()
+        };
+        assert_eq!(
+            shift.formula("A3+'Q1''s Data'!B4", Some(true))?,
+            "#REF!+#REF!"
+        );
+        assert_eq!(
+            shift.formula("SUM(A3:B4,C$2:D3,E4:F6,H8:G2)", Some(true))?,
+            "SUM(#REF!,C$2:D2,E3:F4,H6:G2)"
+        );
+        let shift = Shift {
+            axis: Axis::Column,
+            ..shift
+        };
+        assert_eq!(
+            shift.formula("SUM($A:$D,$C:$F,2:3,$C$1)", Some(true))?,
+            "SUM($A:$B,$C:$D,2:3,#REF!)"
+        );
         Ok(())
     }
 }

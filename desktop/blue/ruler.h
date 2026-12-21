@@ -8,6 +8,7 @@ class ParagraphRuler : public QWidget {
     QTextEdit *edit;
     enum Handle { None, First, Hanging, Left, Right };
     Handle drag = None;
+    int pressedAt = 0;
     qreal value = 0;
     static constexpr qreal cm = 96. / 2.54;
     qreal scale() const { return view->transform().m11(); }
@@ -31,8 +32,9 @@ class ParagraphRuler : public QWidget {
     }
     int xAt(Handle which) const { return qRound(origin() + position(which) * scale()); }
     Handle hit(const QPoint &point) const {
-        if (edit->isReadOnly() || edit->textCursor().currentTable() || edit->textCursor().currentList() ||
-            span() < cm)
+        auto cursor = edit->textCursor();
+        if (edit->isReadOnly() || cursor.hasComplexSelection() || cursor.currentTable() ||
+            cursor.currentList() || span() < cm)
             return None;
         if (point.y() <= 11)
             return qAbs(point.x() - xAt(First)) <= 7 ? First : None;
@@ -107,6 +109,7 @@ class ParagraphRuler : public QWidget {
             return;
         auto handle = hit(e->pos());
         if (handle != None) {
+            pressedAt = e->pos().x();
             value = position(handle);
             drag = handle;
             update();
@@ -121,6 +124,12 @@ class ParagraphRuler : public QWidget {
     void mouseReleaseEvent(QMouseEvent *e) override {
         if (e->button() != Qt::LeftButton || drag == None)
             return;
+        // Clicking an existing Word indent must not round its value.
+        if (e->pos().x() == pressedAt) {
+            drag = None;
+            update();
+            return;
+        }
         auto cursor = edit->textCursor();
         moveHandle(e->pos().x());
         QTextBlockFormat fmt;

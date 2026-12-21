@@ -29,12 +29,30 @@ public:
         select("B1:C1048576");
         win.shiftShortcut(true);
         select("A2:XFD3");
+        win.grid->hideRow(2);
+        bool refused = false;
+        try {
+            win.shiftShortcut(true);
+        } catch (const QString &error) {
+            refused = error.contains("скрытые");
+        }
+        win.grid->showRow(2);
+        REQUIRE(refused && model->cell(8, 2)["formula"].toString() == "=SUM(C4:C7)");
         win.shiftShortcut(true);
         REQUIRE(model->cell(6, 2)["formula"].toString() == "=SUM(C2:C5)");
         REQUIRE(model->cell(6, 2)["value"].toDouble() == 12);
         select("B2");
         REQUIRE(win.dataArea() == QRect(0, 0, 3, 5));
         const auto source = model->sheet.name;
+        auto protectedInfo = win.info;
+        protectedInfo["read_only"] = true;
+        win.updateInfo(protectedInfo);
+        for (auto tool : win.insertTools)
+            REQUIRE(!tool->isEnabled());
+        win.shiftCells(true, false);
+        REQUIRE(model->cell(1, 0)["value"].toString() == "Казань");
+        protectedInfo["read_only"] = false;
+        win.updateInfo(protectedInfo);
         const QString output = "Итоги";
         bool opened = false;
         QTimer timer;
@@ -66,6 +84,10 @@ public:
         timer.start(20);
         win.createPivot();
         REQUIRE(opened && model->sheet.name == output);
+        // The offscreen Qt 5 platform has no window manager to reactivate
+        // the owner when the modal dialog closes. Restore keyboard dispatch.
+        QApplication::setActiveWindow(&win);
+        win.grid->setFocus();
         REQUIRE(model->cell(2, 1)["value"].toDouble() == 7);
         REQUIRE(model->cell(4, 3)["value"].toDouble() == 12);
         win.history(false);
@@ -77,6 +99,17 @@ public:
         REQUIRE(win.openFile(file));
         win.sheets->setCurrentIndex(1);
         REQUIRE(model->sheet.name == output && model->cell(4, 3)["value"].toDouble() == 12);
+        win.sheets->setCurrentIndex(0);
+        REQUIRE(win.write(1, 2, Array{Array{9}}));
+        win.sheets->setCurrentIndex(1);
+        win.refreshPivot();
+        REQUIRE(model->cell(4, 3)["value"].toDouble() == 19);
+        win.history(false);
+        REQUIRE(model->cell(4, 3)["value"].toDouble() == 12);
+        win.history(true);
+        REQUIRE(model->cell(4, 3)["value"].toDouble() == 19);
+        REQUIRE(win.saveFile(file));
         REQUIRE(win.openFile({}));
+        qInfo() << "Rows and columns, formula movement, pivot creation and refresh, undo and reopen OK";
     }
 };

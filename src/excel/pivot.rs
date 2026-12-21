@@ -509,6 +509,60 @@ impl Parts {
         })
     }
 
+    // A native Excel cache can be shared by multiple PivotTables. Changing just
+    // one report in that case would invalidate the other tables' item indexes.
+    fn check_ownership(&self, zip: &mut package::Archive<'_>, path: &str, rel: &str) -> Result<()> {
+        let workbook = package::xml(zip, BOOK, 8 << 20)?;
+        let book = Document::parse(&workbook)?;
+        let id = self.id.to_string();
+        let key = format!("roPivot{id}");
+        let mut caches = book.descendants().filter(|n| {
+            n.has_tag_name("pivotCache")
+                && (n.attribute("cacheId") == Some(&id) || n.attribute((rel, "id")) == Some(&key))
+        });
+        if !caches.next().is_some_and(|n| {
+            n.attribute("cacheId") == Some(&id) && n.attribute((rel, "id")) == Some(&key)
+        }) || caches.next().is_some() || sheets(zip)?.values().filter(|s| s.eq_ignore_ascii_case(path)).count() != 1 {
+            return Err(invalid("pivot cache or worksheet is shared or disconnected"));
+        }
+        let mut owners = vec![
+            (path, RELS),
+            (self.table.as_str(), self.links[0].0.as_str()),
+            (self.cache.as_str(), self.links[1].0.as_str()),
+            (self.cache.as_str(), RELS),
+            (self.records.as_str(), self.links[2].0.as_str()),
+        ];
+        for i in 0..zip.len() {
+            let file = zip.by_index_raw(i)?.name()?.into_owned();
+            if !file.ends_with(".rels") {
+                continue;
+            }
+            let dir = file.rsplit_once("/_rels/").map_or("", |(dir, _)| dir);
+            let xml = package::xml(zip, &file, 8 << 20)?;
+            let doc = Document::parse(&xml)?;
+            for node in doc.root_element().children().filter(|n| {
+                n.has_tag_name("Relationship") && n.attribute("TargetMode") != Some("External")
+            }) {
+                let target = node.attribute("Target").ok_or_else(|| invalid("missing relationship target"))?;
+                let part = charts::resolve(dir, target)?;
+                if ![path, &self.table, &self.cache, &self.records].iter().any(|p| p.eq_ignore_ascii_case(&part)) {
+                    continue;
+                }
+                let index = owners.iter().position(|&(p, from)| p == part && from == file)
+                    .ok_or_else(||invalid("cannot refresh a shared pivot cache or worksheet"))?;
+                if file == RELS && part == self.cache && (node.attribute("Id") != Some(&key)
+                    || node.attribute("Type") != Some(format!("{rel}/pivotCacheDefinition").as_str())) {
+                    return Err(invalid("pivot cache relationship changed"));
+                }
+                owners.swap_remove(index);
+            }
+        }
+        if !owners.is_empty() {
+            return Err(invalid("incomplete pivot relationships"));
+        }
+        Ok(())
+    }
+
     fn allocate(
         zip: &mut package::Archive<'_>,
         path: &str,
@@ -614,12 +668,13 @@ fn sheet_path(zip: &mut package::Archive<'_>, sheet: &str) -> Result<String> {
     }
     let book = package::xml(zip, BOOK, 8 << 20)?;
     let doc = Document::parse(&book)?;
-    if doc.descendants().any(|n| {
-        n.has_tag_name("workbookProtection")
-            || (n.has_tag_name("sheet")
+    if layout::workbook_protected(doc.root_element())
+        || doc.descendants().any(|n| {
+            n.has_tag_name("sheet")
                 && n.attribute("name") == Some(sheet)
-                && n.attribute("state").is_some_and(|s| s != "visible"))
-    }) {
+                && n.attribute("state").is_some_and(|s| s != "visible")
+        })
+    {
         return Err(invalid("protected workbook or hidden pivot sheet"));
     }
     Ok(path)
@@ -658,7 +713,9 @@ impl crate::Session {
                         .ok()
                 })
                 .ok_or_else(|| invalid("expected a Rusty Office pivot sheet"))?;
-            let parts = Parts::new(id, &path, if self.strict { R_STRICT } else { R_NORMAL })?;
+            let rel = if self.strict { R_STRICT } else { R_NORMAL };
+            let parts = Parts::new(id, &path, rel)?;
+            parts.check_ownership(&mut zip, &path, rel)?;
             for (file, expected) in &parts.links {
                 if package::xml(&mut zip, file, 1 << 20)? != *expected {
                     return Err(invalid("pivot relationships have changed"));
@@ -743,10 +800,58 @@ impl crate::Session {
                 .map(|(name, xml)| (name.as_str(), xml.as_bytes())),
         )?
         .into();
-        let model = crate::Model::load(self.format, self.strict, data.clone())?;
-        self.commit(model, data)?;
+        if refresh.is_some() && self.bytes() != data.as_ref() {
+            // Formulas on other sheets may depend on the materialized totals.
+            let model = Box::new(open(self.format, data.clone())?);
+            let (model, bytes, calculation) = apply(self.format, &data, model, &[])?;
+            if calculation.requires_excel_recalc || !calculation.unknown_functions.is_empty()
+                || calculation.external_links_used > 0
+                || !matches!(calculation.coverage, formualizer::workbook::SourceCalculationCoverage::Complete) {
+                return Err(invalid("pivot refresh requires a complete calculation"));
+            }
+            self.commit(crate::Model::Excel(model), bytes.into())?;
+        } else {
+            let model = crate::Model::load(self.format, self.strict, data.clone())?;
+            self.commit(model, data)?;
+        }
         Ok(
             json!({"sheet":p.target,"range":report.reference,"cache_id":parts.id,"name": format!("RustyPivot{}",parts.id),"refreshed":refresh.is_some()}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_must_not_overwrite_cache_shared_by_another_report() -> Result<()> {
+        let mut file = rust_xlsxwriter::Workbook::new();
+        file.add_worksheet()
+            .write(0, 0, "City")?
+            .write(0, 1, "Value")?
+            .write(1, 0, "London")?
+            .write(1, 1, 10)?;
+        let mut doc = crate::Session::from_workbook(&mut file)?;
+        for target in ["Report1", "Report2"] {
+            doc.pivot_table(&Pivot {
+                sheet: "Sheet1".into(),
+                range: "A1:B2".into(),
+                row: 1,
+                column: None,
+                value: 2,
+                function: Function::Count,
+                target: target.into(),
+            })?;
+        }
+        let mut zip = ZipArchive::new(Cursor::new(doc.bytes()))?;
+        let link = "xl/pivotTables/_rels/pivotTable2.xml.rels";
+        let part = package::xml(&mut zip, link, 1 << 20)?.replace("Definition2", "Definition1");
+        let bytes = package::patch(doc.bytes(), HashMap::from([(link.to_owned(), part)]))?;
+        let mut shared = crate::Session::from_bytes(bytes)?;
+        let before = shared.snapshot();
+        assert!(shared.refresh_pivot("Report1").is_err());
+        assert_eq!(shared.bytes(), &*before);
+        Ok(())
     }
 }
