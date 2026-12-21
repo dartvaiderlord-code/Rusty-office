@@ -2,6 +2,7 @@
 //! rather than rebuilding the workbook and discarding producer extensions.
 pub mod clipboard;
 pub mod print;
+pub(crate) mod rename;
 mod styles;
 use super::{Address, sheets};
 use crate::{Result, invalid, package};
@@ -64,6 +65,9 @@ pub struct CellFormat {
     pub fill: Option<String>,
     pub points: Option<f64>,
     pub number_format: u8,
+    /// Custom SpreadsheetML code, independent of the workbook's local ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number_format_code: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -413,7 +417,8 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
 
 pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
-    let path = sheets(&mut zip)?
+    let (mut index, date1904) = super::sheet_index(&mut zip)?;
+    let path = index
         .remove(sheet)
         .ok_or_else(|| invalid("worksheet not found"))?;
     let xml = package::xml(&mut zip, &path, 32 << 20)?;
@@ -442,7 +447,7 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
         .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
     Ok(
         json!({"print":print::inspect(root),"merges":merges,"columns":columns,"rows":rows,"pane":pane,
-        "protected":child(root,"sheetProtection").is_some(),
+        "date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
         "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
     )
 }
@@ -534,4 +539,83 @@ pub(crate) fn add_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
         "<worksheet xmlns=\"{main}\"><dimension ref=\"A1\"/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetData/></worksheet>"
     );
     package::patch_with_new_part(bytes, updates, Some((&path, &worksheet)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use clipboard::Mode;
+
+    #[test]
+    fn workbook_calendar_survives_style_changes() -> Result<()> {
+        let session = Session::new_excel(&[])?;
+        assert_eq!(inspect(session.bytes(), "Sheet1")?["date1904"], false);
+        let mut zip = ZipArchive::new(Cursor::new(session.bytes()))?;
+        let path = "xl/workbook.xml";
+        let xml = package::xml(&mut zip, path, 8 << 20)?;
+        let doc = Document::parse(&xml)?;
+        let root = root(&doc)?;
+        let mut changes = Vec::new();
+        if let Some(props) = child(root, "workbookPr") {
+            let tag = attributes(props, &[("date1904", "true".into())])?;
+            changes.push((props.range(), tag));
+        } else {
+            let pos = root.range().start + opening_end(source(root))? + 1;
+            changes.push((pos..pos, "<workbookPr date1904=\"1\"/>".into()));
+        }
+        let replacements = HashMap::from([(path.to_owned(), splice(&xml, changes)?)]);
+        let bytes = package::patch(session.bytes(), replacements)?;
+        let changed = apply(
+            &bytes,
+            "Sheet1",
+            &[Change::Style {
+                range: "B3".into(),
+                format: CellFormat {
+                    number_format: 14,
+                    ..CellFormat::default()
+                },
+            }],
+        )?;
+        assert_eq!(inspect(&changed, "Sheet1")?["date1904"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_number_formats_cross_workbooks_without_reusing_foreign_ids() -> Result<()> {
+        let mut source = Session::new_excel(&[])?;
+        let mut target = Session::new_excel(&[])?;
+        let style = |at: &str, code: &str| Change::Style {
+            range: at.to_owned(),
+            format: CellFormat {
+                number_format_code: Some(code.to_owned()),
+                ..CellFormat::default()
+            },
+        };
+        let code = "0.00 \"A&B\"";
+        let other = "yyyy-mm-dd";
+        source.change_layout("Sheet1", &[style("A1", code), style("B1", code)])?;
+        target.change_layout("Sheet1", &[style("A1", other)])?;
+        let clip = source.copy_range("Sheet1", "A1", 1, 2)?;
+        target.paste_range("Sheet1", "B1", clip, Mode::Formats)?;
+        let mut restored = Session::from_bytes(target.snapshot())?;
+        let clip = restored.copy_range("Sheet1", "A1", 1, 3)?;
+        let format = clip.formatting.unwrap();
+        let ids = &format.ids[0];
+        let get = |id: usize| {
+            format.palette[&id.to_string()]
+                .number_format_code
+                .as_deref()
+        };
+        assert_eq!(get(ids[0]), Some(other));
+        assert_eq!(get(ids[1]), Some(code));
+        assert_eq!(ids[1], ids[2]);
+        let before = restored.snapshot();
+        for bad in ["", "broken\0format", &"0".repeat(255)] {
+            let result = restored.change_layout("Sheet1", &[style("A1", bad)]);
+            assert!(result.is_err());
+            assert_eq!(restored.bytes(), &*before);
+        }
+        Ok(())
+    }
 }

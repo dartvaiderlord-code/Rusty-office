@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.1.0-alpha.7");
+    app.setApplicationVersion("0.1.0-alpha.8");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -149,6 +149,7 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     files->addSeparator();
     fileAction("save", "Сохранить", QKeySequence::Save, [this] { save(); });
     fileAction("save-all", "Сохранить как…", QKeySequence("Ctrl+Shift+S"), [this] { save(true); });
+    shortcut(QKeySequence("F12"), [this] { save(true); });
     shortcut(QKeySequence::Undo, [this] { undoButton->click(); });
     shortcut(QKeySequence("Ctrl+Y"), [this] { redoButton->click(); });
     shortcut(QKeySequence("Ctrl+Shift+Z"), [this] { redoButton->click(); });
@@ -181,7 +182,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office alpha.7 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office alpha.8 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
@@ -358,7 +359,7 @@ void OfficeWindow::closeEvent(QCloseEvent *event) {
 void OfficeWindow::dragEnterEvent(QDragEnterEvent *event) {
     auto urls = event->mimeData()->urls();
     if (urls.size() == 1 && urls.first().isLocalFile() &&
-        urls.first().toLocalFile().endsWith("." + extension, Qt::CaseInsensitive))
+        Engine::extensions(edition == "Blue").contains(QFileInfo(urls.first().toLocalFile()).suffix().toLower()))
         event->acceptProposedAction();
 }
 void OfficeWindow::dropEvent(QDropEvent *event) {
@@ -367,12 +368,24 @@ void OfficeWindow::dropEvent(QDropEvent *event) {
         event->acceptProposedAction();
 }
 void OfficeWindow::chooseFile() {
-    auto name = QFileDialog::getOpenFileName(
-        this, "Открыть", {}, extension.toUpper() + " (*." + extension + " *." + extension.toUpper() + ")");
+    bool word = edition == "Blue";
+    QStringList masks;
+    for (const auto &ext : Engine::extensions(word))
+        masks << "*." + ext << "*." + ext.toUpper();
+    auto filter = QString("%1 (%2)").arg(word ? "Word" : "Excel").arg(masks.join(' '));
+    auto name = QFileDialog::getOpenFileName(this, "Открыть", {}, filter);
     if (!name.isEmpty())
         openFile(name);
 }
 bool OfficeWindow::openFile(QString name) {
+    bool legacy = Engine::requiresImport(name);
+    if (legacy && QMessageBox::question(
+                      this, "Импорт документа",
+                      "Для преобразования нужен установленный LibreOffice. Открывайте только файлы, "
+                      "источнику которых доверяете. Оформление и формулы могут измениться, "
+                      "макросы не переносятся. Импортировать копию?",
+                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return false;
     if (!mayDiscard())
         return false;
     return attempt([&] {
@@ -381,8 +394,15 @@ bool OfficeWindow::openFile(QString name) {
         loadDocument(name);
         statusBar()->clearMessage();
         path = name;
+        converted = legacy;
+        extension = name.isEmpty() || legacy ? (edition == "Blue" ? "docx" : "xlsx")
+                                             : QFileInfo(name).suffix().toLower();
         dirty(false);
         remember();
+        if (converted)
+            message("Импортировано. При сохранении выберите новый файл " + extension.toUpper() + ".");
+        else if (extension.endsWith('m'))
+            message("Макросы не выполняются. При сохранении они остаются в файле.");
     });
 }
 
@@ -406,9 +426,10 @@ bool OfficeWindow::save(bool as) {
     bool done = false;
     attempt([&] {
         auto name = path;
-        if (as || path.isEmpty() || needsCopy())
-            name = destination(extension,
-                               needsCopy() ? QFileInfo(path).completeBaseName() + " — копия" : QString());
+        bool copy = needsCopy() || extension.startsWith("dot") || extension.startsWith("xlt");
+        if (as || path.isEmpty() || converted || copy)
+            name = destination(extension, copy && !converted
+                                              ? QFileInfo(path).completeBaseName() + " — копия" : QString());
         if (!name.isEmpty())
             done = saveFile(name);
     });
@@ -416,9 +437,13 @@ bool OfficeWindow::save(bool as) {
 }
 bool OfficeWindow::saveFile(QString name) {
     return attempt([&] {
-        if (needsCopy() && QFileInfo(name) == QFileInfo(path))
+        if (!name.endsWith("." + extension, Qt::CaseInsensitive))
+            throw QString("Ожидается расширение .") + extension;
+        if ((needsCopy() || converted || extension.startsWith("dot") || extension.startsWith("xlt")) &&
+            QFileInfo(name) == QFileInfo(path))
             throw QString("Выберите другое имя, чтобы сохранить оригинал.");
         storeDocument(name);
+        converted = false;
         path = name;
         dirty(false);
         remember();

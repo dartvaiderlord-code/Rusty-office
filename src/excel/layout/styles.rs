@@ -155,6 +155,57 @@ fn register(
     Ok(count)
 }
 
+// A custom format ID is meaningful only in its original workbook. Import the
+// code itself, reusing an existing definition when possible. Never renumber
+// imported formats or rewrite cells that happen to reference them.
+fn custom_number_format(
+    root: Node<'_, '_>,
+    code: &str,
+    edits: &mut Vec<(Range<usize>, String)>,
+) -> Result<u32> {
+    let group = child(root, "numFmts");
+    let mut count = 0;
+    let mut id = 164;
+    if let Some(group) = group {
+        for item in group.children().filter(|n| n.has_tag_name("numFmt")) {
+            let existing = item
+                .attribute("numFmtId")
+                .and_then(|v| v.parse::<u32>().ok())
+                .ok_or_else(|| invalid("invalid custom number format ID"))?;
+            if item.attribute("formatCode") == Some(code) {
+                return Ok(existing);
+            }
+            id = id.max(existing.saturating_add(1));
+            count += 1;
+        }
+    }
+    if id > 65535
+        || count >= 200
+        || code.is_empty()
+        || code.encode_utf16().count() >= 255
+        || code.chars().any(char::is_control)
+    {
+        return Err(invalid("invalid or excessive custom number formats"));
+    }
+    let tag = format!(
+        "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>",
+        quick_xml::escape::escape(code)
+    );
+    if let Some(group) = group {
+        let updated = if source(group).ends_with("/>") {
+            let old = attributes(group, &[("count", "1".into())])?;
+            format!("{}>{tag}</numFmts>", &old[..old.len() - 2])
+        } else {
+            append(group, &tag, Some(count + 1))?
+        };
+        edits.push((group.range(), updated));
+    } else {
+        let at = require(root, "fonts")?.range().start;
+        edits.push((at..at, format!("<numFmts count=\"1\">{tag}</numFmts>")));
+    }
+    Ok(id)
+}
+
 pub(super) fn define(styles: &str, f: &CellFormat) -> Result<(String, usize)> {
     let doc = Document::parse(styles)?;
     let root = root(&doc)?;
@@ -169,6 +220,10 @@ pub(super) fn define(styles: &str, f: &CellFormat) -> Result<(String, usize)> {
     {
         return Err(invalid("invalid font or number format"));
     }
+    let number = match &f.number_format_code {
+        Some(code) => custom_number_format(root, code, &mut edits)?,
+        None => u32::from(f.number_format),
+    };
     let mut font = String::from("<font>");
     for (enabled, tag) in [
         (f.bold, "b"),
@@ -246,8 +301,7 @@ pub(super) fn define(styles: &str, f: &CellFormat) -> Result<(String, usize)> {
         write!(align, " textRotation=\"{rotation}\"").unwrap();
     }
     let xf = format!(
-        "<xf numFmtId=\"{}\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment {align}/></xf>",
-        f.number_format
+        "<xf numFmtId=\"{number}\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"{border_id}\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment {align}/></xf>"
     );
     let id = register(require(root, "cellXfs")?, &xf, 65490, &mut edits)?;
     Ok((splice(styles, edits)?, id))

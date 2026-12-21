@@ -3,7 +3,12 @@
 #include <QApplication>
 
 QByteArray Engine::call(int op, const Obj &body) {
-    auto input = QJsonDocument(body).toJson(QJsonDocument::Compact);
+    return callBytes(op, QJsonDocument(body).toJson(QJsonDocument::Compact));
+}
+
+void Engine::openBytes(const QByteArray &document) { callBytes(RO_OPEN_BYTES, document); }
+
+QByteArray Engine::callBytes(int op, const QByteArray &input) {
     int status =
         ro_call_v1(handle.get(), op, reinterpret_cast<const uint8_t *>(input.constData()), input.size());
     size_t size = 0;
@@ -41,13 +46,28 @@ QByteArray Engine::output(const QString &format, int page) {
     return call(RO_EXPORT, args);
 }
 
+QStringList Engine::extensions(bool word) {
+    return word ? QStringList{"docx", "docm", "dotx", "dotm", "doc"}
+                : QStringList{"xlsx", "xlsm", "xltx", "xltm", "xls", "xlsb"};
+}
+
+bool Engine::requiresImport(const QString &path) {
+    auto suffix = QFileInfo(path).suffix().toLower();
+    return suffix == "doc" || suffix == "xls" || suffix == "xlsb";
+}
+
 Obj Engine::open(const QString &path, const QString &format) {
-    Obj result = path.isEmpty()
-                     ? file(format == "docx" ? Obj{{"op", "new_word"}}
-                                             : Obj{{"op", "new_excel"}, {"sheets", Array{"Лист1"}}})
-                     : file({{"op", "open"}, {"path", path}});
-    if (result["format"].toString() != format)
-        throw QString("Выберите документ в формате %1.").arg(format.toUpper());
+    bool word = format == "docx";
+    if (path.isEmpty())
+        return file(word ? Obj{{"op", "new_word"}}
+                         : Obj{{"op", "new_excel"}, {"sheets", Array{"Лист1"}}});
+    auto suffix = QFileInfo(path).suffix().toLower();
+    if (!extensions(word).contains(suffix))
+        throw QString("Выберите документ %1.").arg(word ? "Word" : "Excel");
+    bool convert = requiresImport(path);
+    auto result = file({{"op", convert ? "import_legacy" : "open"}, {"path", path}});
+    if (result["format"].toString() != (convert ? format : suffix))
+        throw QString("Расширение файла не соответствует его содержимому.");
     return result;
 }
 

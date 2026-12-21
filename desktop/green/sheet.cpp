@@ -1,5 +1,7 @@
+#include "formula_input.h"
 #include "sheet.h"
 #include "clipboard.h"
+#include "format.h"
 
 QString columnName(int col) {
     QString name;
@@ -26,7 +28,7 @@ QJsonValue parseValue(QString text) {
     if (text.startsWith('\''))
         return text.mid(1);
     if (text.startsWith('='))
-        return Obj{{"formula", text}};
+        return Obj{{"formula", invariantFormula(text)}};
     if (text.toUpper() == "TRUE" || text.toUpper() == "ИСТИНА")
         return true;
     if (text.toUpper() == "FALSE" || text.toUpper() == "ЛОЖЬ")
@@ -41,7 +43,7 @@ QJsonValue parseValue(QString text) {
     return text;
 }
 
-static QString worksheetPath(const Package &zip, const QString &sheet) {
+QString worksheetPath(const Package &zip, const QString &sheet) {
     QXmlStreamReader book(zip.part("xl/workbook.xml", 8 << 20));
     QString id;
     while (!book.atEnd()) {
@@ -68,6 +70,7 @@ static QString worksheetPath(const Package &zip, const QString &sheet) {
 static QVector<Obj> cellStyles(const QByteArray &xml) {
     QVector<Obj> fonts, styles;
     QVector<QString> fills;
+    QHash<int, QString> numberFormats;
     QXmlStreamReader reader(xml);
     QString section;
     while (!reader.atEnd()) {
@@ -79,9 +82,14 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
             continue;
         auto attrs = reader.attributes();
         auto color = attrs.value("rgb").right(6).toString();
-        if (name == "fonts" || name == "fills" || name == "cellXfs")
+        if (name == "fonts" || name == "fills" || name == "cellXfs" || name == "numFmts")
             section = name.toString();
-        if (section == "fonts") {
+        if (section == "numFmts" && name == "numFmt") {
+            bool ok;
+            auto id = attrs.value("numFmtId").toInt(&ok);
+            if (ok && attrs.hasAttribute("formatCode"))
+                numberFormats.insert(id, attrs.value("formatCode").toString());
+        } else if (section == "fonts") {
             if (name == "font")
                 fonts.push_back(Obj{});
             if (fonts.isEmpty())
@@ -113,7 +121,9 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
                 if (!fill.isEmpty())
                     fmt["fill"] = fill;
                 int num = attrs.value("numFmtId").toInt();
-                if (num >= 0 && num < 164)
+                if (numberFormats.contains(num))
+                    fmt["number_format_code"] = numberFormats.value(num);
+                else if (num >= 0 && num < 164)
                     fmt["number_format"] = num;
                 styles.append(fmt);
             }
@@ -185,32 +195,14 @@ Obj Cells::cell(int r, int c) const {
     return block->at(r - top).toArray().at(c - left).toObject();
 }
 
-static QString display(QJsonValue v, int format) {
+static QString display(QJsonValue v, const Obj &style = {}, bool date1904 = false) {
     if (v.isBool())
         return v.toBool() ? "ИСТИНА" : "ЛОЖЬ";
     if (v.isObject())
         return v.toObject()["error"].toString();
     if (!v.isDouble())
         return v.toString();
-    auto n = v.toDouble();
-    static const QLocale ru(QLocale::Russian);
-    switch (format) {
-    case 1:
-        return QString::number(n, 'f', 0);
-    case 2:
-        return QString::number(n, 'f', 2).replace('.', ',');
-    case 3:
-    case 4:
-        return ru.toString(n, 'f', format == 3 ? 0 : 2);
-    case 9:
-    case 10:
-        return ru.toString(n * 100, 'f', format == 9 ? 0 : 2) + " %";
-    case 14:
-        if (n >= 1 && n < 2958466)
-            return QDate(1899, 12, n < 60 ? 31 : 30).addDays(qint64(n)).toString("dd.MM.yyyy");
-        break;
-    }
-    return QString::number(n, 'g', 15).replace('.', ',');
+    return NumberFormat::display(v.toDouble(), style, date1904);
 }
 QVariant Cells::headerData(int section, Qt::Orientation orientation, int role) const {
     if (role != Qt::DisplayRole)
@@ -255,9 +247,11 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
             return item["formula"].toString();
         if (value.isString() && parseValue(value.toString()) != value)
             return "'" + value.toString();
-        return display(value, 0);
+        return display(value);
     }
-    return display(value, fmt["number_format"].toInt());
+    if (showFormulas && item["formula"].isString())
+        return item["formula"].toString();
+    return display(value, fmt, sheet.layout["date1904"].toBool());
 }
 Qt::ItemFlags Cells::flags(const QModelIndex &idx) const {
     auto result = QAbstractTableModel::flags(idx);
@@ -270,7 +264,16 @@ bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
         return false;
     if (v.toString() == data(idx, role).toString())
         return true;
-    return write(idx.row(), idx.column(), Array{Array{parseValue(v.toString())}});
+    const auto text = v.toString();
+    const auto style = sheet.format(idx.row(), idx.column());
+    auto parsed = NumberFormat::parseInput(text, style, sheet.layout["date1904"].toBool());
+    if (parsed.isUndefined()) {
+        if (style["number_format"].toInt() == 49 && !text.isEmpty())
+            parsed = text.startsWith('\'') ? text.mid(1) : text;
+        else
+            parsed = parseValue(text);
+    }
+    return write(idx.row(), idx.column(), Array{Array{parsed}});
 }
 void Cells::invalidate() {
     cache.clear();

@@ -1,5 +1,9 @@
 name: Core
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches-ignore: [integration/office-alpha8]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -26,9 +30,19 @@ jobs:
           target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
           target/interop/bin/python scripts/interop.py target/release/rusty-office
           target/interop/bin/python scripts/check_formulas.py target/release/rusty-office
+          target/interop/bin/python scripts/check_edits.py target/release/rusty-office
+          sh scripts/validate_ooxml.sh target/release/rusty-office
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
+          QMAKE=qmake RUSTY_TEST_OFFICE=1 sh desktop/test.sh
+          cargo test --locked --test rendering -- --ignored
       - if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch'
         run: |
           sh scripts/alt_smoke.sh target/release
+          python3 scripts/fetch_poi.py target/legacy-poi --legacy
+          cargo test --locked --test legacy -- --ignored
           target/interop/bin/python scripts/fetch_poi.py target/poi
           target/interop/bin/python scripts/interop.py target/release/rusty-office target/poi
   android:

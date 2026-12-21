@@ -1,15 +1,20 @@
 """Fetch the optional public Apache POI interoperability corpus for local tests."""
 import hashlib
+import argparse
 import json
 from pathlib import Path
-import sys
 from urllib.request import urlopen
 
 REVISION = "7e0013ff6b937e25a20b7e197a4434832b675f75"
 BASE = f"https://raw.githubusercontent.com/apache/poi/{REVISION}/test-data/"
-dest = Path(sys.argv[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("dest", type=Path)
+parser.add_argument("--legacy", action="store_true", help="DOC, XLS and XLSB samples")
+args = parser.parse_args()
+dest = args.dest
 dest.mkdir(exist_ok=True, parents=True)
-for path, digest in json.loads(Path(__file__).with_name("poi.json").read_text()).items():
+manifest = Path(__file__).with_name("legacy.json" if args.legacy else "poi.json")
+for path, digest in json.loads(manifest.read_text()).items():
     target = dest / Path(path).name
     if target.exists():
         data = target.read_bytes()

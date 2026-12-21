@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 const HELP: &str = r#"rusty-office
   new-word OUTPUT.docx [REQUEST.json]
   new-excel OUTPUT.xlsx [SHEET ...]
+  import-legacy FILE OUTPUT   (trusted DOC, XLS or XLSB via local LibreOffice)
   info FILE
   query FILE REQUEST.json [RENDER.json]
   edit FILE OUTPUT REQUEST.json
@@ -53,6 +54,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Session::new_excel(&names.iter().map(|s| s.to_string()).collect::<Vec<_>>())?
                 .save(out)?;
         }
+        ["import-legacy", file, out] => {
+            let path = std::path::absolute(out)?;
+            if path.try_exists()? {
+                return Err("choose a new output file for the converted document".into());
+            }
+            let session = Session::import_legacy(file)?;
+            if !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case(session.format().extension()))
+            {
+                return Err(format!("expected .{} output", session.format().extension()).into());
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("invalid path")?)?;
+            tmp.write_all(session.bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(path)?;
+        }
         ["info", file] => writeln!(stdout, "{}", Session::open(file)?.execute(Request::Info)?)?,
         ["query", file, request, render @ ..] if render.len() <= 1 => {
             let mut session = viewer(file, render)?;
@@ -61,6 +79,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(
                 req,
                 Request::AddSheet { .. }
+                    | Request::RenameSheet { .. }
                     | Request::ChangeLayout { .. }
                     | Request::Word { .. }
                     | Request::Excel { .. }

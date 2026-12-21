@@ -1,13 +1,47 @@
 #include <QTest>
+#include "format.h"
 #define REQUIRE(expr)                                                                                        \
     do {                                                                                                     \
         if (!(expr))                                                                                         \
             qFatal("Failed: %s (%d)", #expr, __LINE__);                                                      \
     } while (false)
 
+static void checkNumberFormats() {
+    using NumberFormat::display;
+    using NumberFormat::parseInput;
+    const Obj date{{"number_format", 14}}, time{{"number_format", 21}}, elapsed{{"number_format", 46}};
+    const Obj iso{{"number_format_code", "yyyy-mm-dd hh:mm:ss"}};
+    REQUIRE(display(59, date, false) == "28.02.1900");
+    REQUIRE(display(60, date, false) == "29.02.1900");
+    REQUIRE(display(61, date, false) == "01.03.1900");
+    REQUIRE(display(40729, date, false) == "05.07.2011");
+    REQUIRE(display(39267, date, true) == "05.07.2011");
+    REQUIRE(display(0, date, true) == "01.01.1904");
+    REQUIRE(display(39267.5, iso, true) == "2011-07-05 12:00:00");
+    REQUIRE(display(0.75, time, false) == "18:00:00");
+    REQUIRE(display(1.5, elapsed, false) == "36:00:00");
+    REQUIRE(parseInput("29.02.1900", date, false).toDouble() == 60);
+    REQUIRE(parseInput("05.07.2011 12:00:00", iso, false).toDouble() == 40729.5);
+    REQUIRE(parseInput("2011-07-05", date, true).toDouble() == 39267);
+    REQUIRE(parseInput("36:00:00", elapsed, false).toDouble() == 1.5);
+    REQUIRE(parseInput("31.02.2024", date, false).isUndefined());
+    REQUIRE(parseInput("23:60", time, false).isUndefined());
+    REQUIRE(parseInput("12,5 %", {{"number_format", 10}}, false).toDouble() == .125);
+    REQUIRE(display(2.5, {{"number_format", 12}}, false) == "2 1/2");
+    REQUIRE(display(1. / 16., {{"number_format", 13}}, false) == "1/16");
+    REQUIRE(display(.125, {{"number_format", 10}}, false) == "12,50 %");
+    REQUIRE(display(12, {{"number_format_code", "00000"}}, false) == "00012");
+    const Obj units{{"number_format_code", "0.00 \"кг\";[Red](0.0);\"нет\""}};
+    REQUIRE(display(2, units, false) == "2,00 кг");
+    REQUIRE(display(-2, units, false) == "(2,0)");
+    REQUIRE(display(0, units, false) == "нет");
+    REQUIRE(display(23, {{"number_format_code", "[>100]0;0"}}, false) == "23");
+}
+
 class GreenTest {
 public:
     static void run(Green &win, const QString &examples) {
+        checkNumberFormats();
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
         auto file = tmp.filePath("Заказы.xlsx");
@@ -20,6 +54,13 @@ public:
         REQUIRE(address(Rows - 1, Columns - 1) == "XFD1048576");
         REQUIRE(position("XFE1").x() < 0);
         REQUIRE(parseValue("0,35").toDouble() == 0.35);
+        auto expr = [](QString s) { return parseValue(s).toObject()["formula"].toString(); };
+        REQUIRE(expr("=сумм(A1:A5;2,25)") == "=SUM(A1:A5,2.25)");
+        REQUIRE(expr("=ЕСЛИ(И(A1>1,5;B1<3);ИСТИНА;ЛОЖЬ)") == "=IF(AND(A1>1.5,B1<3),TRUE,FALSE)");
+        REQUIRE(expr("=SUM(1,2,3)") == "=SUM(1,2,3)");
+        REQUIRE(expr("=1,25*B1") == "=1.25*B1");
+        REQUIRE(expr(R"(=СЦЕПИТЬ("СУММ;1,5";A1))") == R"(=CONCATENATE("СУММ;1,5",A1))");
+        REQUIRE(expr("=СУММ(Таблица[Сумма;руб];'И;ЛИ'!A1)") == "=SUM(Таблица[Сумма;руб],'И;ЛИ'!A1)");
         REQUIRE(parseValue("0012").isString());
         REQUIRE(parseValue("'=A1").toString() == "=A1");
         REQUIRE(model->cell(Rows - 1, Columns - 1)["value"].isNull());
@@ -34,6 +75,25 @@ public:
         win.paste();
         REQUIRE(win.modified);
         REQUIRE(b1.data().toString() == "50");
+        win.jump(Qt::Key_Right, false);
+        REQUIRE(grid->currentIndex() == b1);
+        win.jump(Qt::Key_Down, true);
+        REQUIRE(grid->currentIndex() == model->index(1, 1));
+        REQUIRE(win.selection().height() == 2);
+        win.jump(Qt::Key_Home, false);
+        REQUIRE(grid->currentIndex() == a1);
+        win.jump(Qt::Key_End, false);
+        REQUIRE(grid->currentIndex() == model->index(1, 1));
+        QTest::keyClick(grid, Qt::Key_F, Qt::ControlModifier);
+        REQUIRE(win.findTerm->hasFocus());
+        win.includeFormulas->setChecked(true);
+        win.findTerm->setText("*5");
+        win.findCell(false);
+        REQUIRE(grid->currentIndex() == b1);
+        win.findCell(true);
+        REQUIRE(grid->currentIndex() == model->index(1, 1));
+        QTest::keyClick(win.findTerm, Qt::Key_Escape);
+        REQUIRE(win.findBar->isHidden());
         // Entry started in a cell and continued in the formula bar.
         auto target = model->index(4, 3);
         grid->setCurrentIndex(target);
@@ -106,6 +166,52 @@ public:
         REQUIRE(win.sheets->currentIndex() == 1);
         REQUIRE(grid->currentIndex() == target);
         REQUIRE(target.data().toString() == "32");
+        win.renameSheet("Лист1", "Смета июля");
+        REQUIRE(win.sheets->tabData(0).toString() == "Смета июля");
+        REQUIRE(win.sheets->currentIndex() == 1);
+        REQUIRE(target.data(Qt::EditRole).toString().contains("'Смета июля'!A1:A2"));
+        REQUIRE(target.data().toString() == "32");
+        win.renameSheet("Сводка", "Общий итог");
+        REQUIRE(win.cells->sheet.name == "Общий итог");
+        REQUIRE(grid->currentIndex() == target);
+        win.history(false);
+        REQUIRE(win.cells->sheet.name == "Сводка");
+        REQUIRE(grid->currentIndex() == target);
+        win.history(false);
+        REQUIRE(target.data(Qt::EditRole).toString().contains("Лист1"));
+        REQUIRE(target.data().toString() == "32");
+        if (qEnvironmentVariableIntValue("RUSTY_TEST_OFFICE") == 1) {
+            const auto pdf = tmp.filePath("Книга.pdf");
+            auto checkNative = [&] {
+                bool native = false;
+                try {
+                    win.worker.run([](Engine &e) { e.output("pdf"); });
+                } catch (const QString &error) {
+                    native = error.contains("workbook printing requires");
+                }
+                REQUIRE(native);
+            };
+            win.renderWorkbook([&] {
+                win.worker.run([](Engine &e) {
+                    REQUIRE(e.request({{"op", "pages"}}).toInt() > 0);
+                    REQUIRE(e.output("png", 0).startsWith("\x89PNG"));
+                });
+                win.savePdf(pdf);
+            });
+            QFile result(pdf);
+            REQUIRE(result.open(QIODevice::ReadOnly));
+            REQUIRE(result.read(5) == "%PDF-");
+            checkNative();
+            bool failed = false;
+            try {
+                win.renderWorkbook([] { throw QString("test export failure"); });
+            } catch (const QString &error) {
+                failed = error == "test export failure";
+            }
+            REQUIRE(failed);
+            checkNative();
+            REQUIRE(target.data().toString() == "32");
+        }
         win.sheets->setCurrentIndex(0);
         REQUIRE(b1.data().toString() == "60");
         REQUIRE(win.saveFile(file));
@@ -131,6 +237,50 @@ public:
         grid->setCurrentIndex(b1);
         win.copy();
         grid->setCurrentIndex(c1);
+        win.paste();
+        REQUIRE(c1.data(Qt::EditRole).toString() == "=B1*5");
+        REQUIRE(c1.data().toString() == "300");
+        win.showFormulas->click();
+        REQUIRE(c1.data().toString() == "=B1*5");
+        win.showFormulas->click();
+        REQUIRE(c1.data().toString() == "300");
+        auto selectRange = [&](QString range) {
+            win.location->setText(range);
+            win.goTo();
+        };
+        auto c2 = model->index(1, 2), c3 = model->index(2, 2);
+        selectRange("C1:C3");
+        REQUIRE(win.selection().height() == 3);
+        QTest::keyClick(grid, Qt::Key_D, Qt::ControlModifier);
+        REQUIRE(c2.data(Qt::EditRole).toString() == "=B2*5");
+        REQUIRE(c2.data().toString() == "500");
+        REQUIRE(c3.data(Qt::EditRole).toString() == "=B3*5");
+        win.history(false);
+        REQUIRE(c2.data().toString().isEmpty());
+        REQUIRE(c3.data().toString().isEmpty());
+        selectRange("C1:D1");
+        QTest::keyClick(grid, Qt::Key_R, Qt::ControlModifier);
+        REQUIRE(d1.data(Qt::EditRole).toString() == "=C1*5");
+        win.history(false);
+        REQUIRE(d1.data().toString() == "12");
+        selectRange("C1");
+        auto handle = grid->visualRect(c1).bottomRight() - QPoint(1, 1);
+        QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, handle);
+        QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, grid->visualRect(c3).center());
+        REQUIRE(c2.data().toString() == "500");
+        REQUIRE(c3.data(Qt::EditRole).toString() == "=B3*5");
+        win.history(false);
+        selectRange("C2:C3");
+        win.paste();
+        REQUIRE(c2.data().toString() == "500");
+        REQUIRE(c3.data(Qt::EditRole).toString() == "=B3*5");
+        win.history(false);
+        selectRange("C1");
+        QTest::keyClick(grid, Qt::Key_PageDown, Qt::ControlModifier);
+        REQUIRE(win.sheets->currentIndex() == 1);
+        QTest::keyClick(grid, Qt::Key_PageUp, Qt::ControlModifier);
+        REQUIRE(win.sheets->currentIndex() == 0);
+        REQUIRE(grid->currentIndex() == c1);
         win.paste("values");
         REQUIRE(c1.data(Qt::EditRole).toString() == "60");
         win.paste("input");
@@ -175,6 +325,37 @@ public:
         auto d4 = model->index(3, 3);
         REQUIRE(model->cell(3, 3)["value"].toDouble() == 6360.);
         REQUIRE(model->sheet.format(0, 0)["fill"] == "174860");
+        REQUIRE(model->sheet.layout["pane"].toObject()["state"] == "frozen");
+        const auto corner = grid->visualRect(a1);
+        grid->horizontalScrollBar()->setValue(8);
+        grid->verticalScrollBar()->setValue(45);
+        QTest::qWait(50);
+        REQUIRE(grid->visualRect(a1) == corner);
+        REQUIRE(grid->indexAt(corner.center()) == a1);
+        auto fixedRow = grid->indexAt({corner.right() + 40, corner.center().y()});
+        auto fixedColumn = grid->indexAt({corner.center().x(), corner.bottom() + 30});
+        REQUIRE(fixedRow.row() == 0 && fixedRow.column() >= 8);
+        REQUIRE(fixedColumn.column() == 0 && fixedColumn.row() >= 45);
+        QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, grid->visualRect(fixedColumn).center());
+        REQUIRE(grid->currentIndex() == fixedColumn);
+        REQUIRE(grid->selectionModel()->isSelected(fixedColumn));
+        REQUIRE(grid->horizontalScrollBar()->value() > 0);
+        REQUIRE(model->setData(fixedColumn, "345", Qt::EditRole));
+        REQUIRE(fixedColumn.data().toString() == "345");
+        win.history(false);
+        REQUIRE(fixedColumn.data().toString().isEmpty());
+        grid->horizontalScrollBar()->setValue(0);
+        grid->verticalScrollBar()->setValue(0);
+        grid->setCurrentIndex(d4);
+        win.freeze(0, 0);
+        grid->verticalScrollBar()->setValue(45);
+        REQUIRE(grid->indexAt(corner.center()).row() >= 45);
+        grid->verticalScrollBar()->setValue(0);
+        win.freeze(2, 1);
+        REQUIRE(model->sheet.layout["pane"].toObject()["rows"].toString() == "2");
+        win.history(false);
+        win.history(false);
+        REQUIRE(model->sheet.layout["pane"].toObject()["rows"].toString() == "1");
         grid->setCurrentIndex(d4);
         REQUIRE(win.formula->text() == "=SUM(D2:D3)");
         QTest::qWait(250);
@@ -218,10 +399,38 @@ public:
         REQUIRE(model->sheet.format(7, 0)["bold"].toBool());
         REQUIRE(model->cell(7, 1)["value"].isDouble());
         REQUIRE(model->cell(7, 2)["value"].toString() == "=1+1");
+        win.findTerm->setText("сумма");
+        win.includeFormulas->setChecked(false);
+        win.exact->setChecked(true);
+        // From A8 forward, wrap to the header in D1 before returning to A8.
+        grid->setCurrentIndex(model->index(7, 0));
+        win.findCell(false);
+        REQUIRE(grid->currentIndex() == model->index(0, 3));
+        win.findCell(false);
+        REQUIRE(grid->currentIndex() == model->index(7, 0));
         grid->setCurrentIndex(model->index(8, 0));
         win.paste("values");
         REQUIRE(!model->sheet.format(8, 0)["bold"].toBool());
         REQUIRE(model->cell(8, 1)["value"].toString() == "12");
+        auto when = model->index(9, 0);
+        grid->setCurrentIndex(when);
+        win.style("number_format_code", "yyyy-mm-dd hh:mm:ss");
+        REQUIRE(model->setData(when, "05.07.2011 12:00", Qt::EditRole));
+        REQUIRE(model->cell(9, 0)["value"].toDouble() == 40729.5);
+        REQUIRE(when.data().toString() == "2011-07-05 12:00:00");
+        win.style("italic", true);
+        auto formatted = tmp.filePath("Календарь.xlsx");
+        REQUIRE(win.saveFile(formatted));
+        REQUIRE(win.openFile(formatted));
+        win.sheets->setCurrentIndex(1);
+        REQUIRE(when.data().toString() == "2011-07-05 12:00:00");
+        REQUIRE(when.data(Qt::FontRole).value<QFont>().italic());
+        grid->setCurrentIndex(when);
+        win.style("number_format", 14);
+        REQUIRE(when.data().toString() == "05.07.2011");
+        win.style("number_format", 49);
+        REQUIRE(model->setData(when, "00123", Qt::EditRole));
+        REQUIRE(model->cell(9, 0)["value"].toString() == "00123");
         qInfo() << "Green OK";
     }
 };

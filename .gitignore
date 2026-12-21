@@ -2,3 +2,6 @@
 .rusty-office/
 *.tmp
 __pycache__/
+
+/scripts/validate-ooxml/bin/
+/scripts/validate-ooxml/obj/

@@ -3,8 +3,10 @@ pub mod clipboard;
 pub mod equations;
 mod format;
 pub mod pages;
+mod preserve;
 use crate::{Result, invalid, namespaces, package};
 pub use format::{ParagraphFormat, Script};
+pub(crate) use preserve::{is_patch, patch_text};
 use rdocx::{Alignment, Document, Length, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -126,6 +128,22 @@ impl Align {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Guarded replacement in the original XML, indexed like the paragraphs query.
+    PatchText {
+        paragraph: usize,
+        from: String,
+        text: String,
+        /// Optional before/after pairs for independently formatted text spans.
+        fragments: Option<Vec<(String, String)>>,
+    },
+    /// Guarded replacement in a single-paragraph table cell.
+    PatchCell {
+        table: usize,
+        row: usize,
+        column: usize,
+        from: String,
+        text: String,
+    },
     Paragraph {
         text: String,
         style: Option<String>,
@@ -309,10 +327,14 @@ fn decorate(
 }
 
 pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
+    if edits.iter().any(is_patch) {
+        return Err(invalid("text patches require a package session"));
+    }
     let mut results = Vec::with_capacity(edits.len());
     for edit in edits {
         let mut result = Value::Null;
         match edit {
+            Edit::PatchText { .. } | Edit::PatchCell { .. } => unreachable!(),
             Edit::Paragraph {
                 text,
                 style,
@@ -659,9 +681,7 @@ pub(crate) fn append(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Optio
                 || *font != Font::default()
                 || text.contains(['\n', '\t', '\r']))
         {
-            return Err(invalid(
-                "Strict Word editing supports appending plain paragraphs only",
-            ));
+            return Err(invalid("Strict Word append requires plain paragraphs"));
         }
         let mut item = Document::detached_text_paragraph(text);
         decorate(

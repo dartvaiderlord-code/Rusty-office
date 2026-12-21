@@ -59,11 +59,138 @@ static QMap<QString, bool> numbering(const QByteArray &xml) {
     return lists;
 }
 
+namespace {
+const QString relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const QString strictRelNs = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+
+// Decode in the worker. Never hand a file name or producer-supplied URL to
+// Qt. Only package-local pictures in the main document story are supported.
+class InlinePictures {
+    const Package &zip;
+    QVector<QImage> &images;
+    QHash<QString, QString> links;
+    QHash<QString, int> loaded;
+    int bytesLeft = 32 << 20;
+    qint64 pixelsLeft = 20'000'000;
+    int drawingsLeft = 256;
+
+    int decode(const QString &path) {
+        if (loaded.contains(path))
+            return loaded.value(path);
+        loaded.insert(path, -1);
+        QByteArray bytes;
+        try {
+            bytes = zip.part(path, qMin(bytesLeft, 8 << 20));
+        } catch (const QString &) {
+            return -1;
+        }
+        bytesLeft -= bytes.size();
+        QByteArray codec;
+        if (bytes.startsWith("\x89PNG\r\n\x1a\n"))
+            codec = "png";
+        else if (bytes.startsWith("\xff\xd8\xff"))
+            codec = "jpeg";
+        else
+            return -1;
+        QBuffer buffer(&bytes);
+        buffer.open(QIODevice::ReadOnly);
+        QImageReader reader(&buffer, codec);
+        reader.setAutoDetectImageFormat(false);
+        auto size = reader.size();
+        qint64 pixels = qint64(size.width()) * size.height();
+        if (size.isEmpty() || size.width() > 4096 || size.height() > 4096 ||
+            pixels > 8'000'000 || pixels > pixelsLeft)
+            return -1;
+        pixelsLeft -= pixels;
+        auto image = reader.read();
+        if (image.isNull() || image.size() != size)
+            return -1;
+        images.append(image.convertToFormat(QImage::Format_ARGB32_Premultiplied));
+        return loaded[path] = images.size() - 1;
+    }
+
+public:
+    InlinePictures(const Package &package, QVector<QImage> &out) : zip(package), images(out) {
+        QByteArray xml;
+        try {
+            xml = zip.part("word/_rels/document.xml.rels", 4 << 20);
+        } catch (const QString &) {
+            return;
+        }
+        QXmlStreamReader stream(xml);
+        const QRegularExpression media(R"(^(?:/word/)?media/[a-zA-Z0-9_.-]+\.(?:png|jpe?g)$)",
+                                       QRegularExpression::CaseInsensitiveOption);
+        while (!stream.atEnd()) {
+            stream.readNext();
+            if (!stream.isStartElement() || stream.name() != "Relationship")
+                continue;
+            const auto attrs = stream.attributes();
+            auto type = attrs.value("Type").toString();
+            auto path = attrs.value("Target").toString();
+            auto mode = attrs.value("TargetMode").toString();
+            if ((!mode.isEmpty() && mode != "Internal") ||
+                (type != relNs + "/image" && type != strictRelNs + "/image") ||
+                path.size() > 512 || !media.match(path).hasMatch())
+                continue;
+            auto id = attrs.value("Id").toString();
+            if (!id.isEmpty())
+                links.insert(id, path.startsWith('/') ? path.mid(1) : "word/" + path);
+        }
+        if (stream.hasError())
+            links.clear();
+    }
+
+    void read(QXmlStreamReader &stream, int offset, Array &placements) {
+        if (links.isEmpty() || drawingsLeft <= 0) {
+            stream.skipCurrentElement();
+            return;
+        }
+        while (stream.readNextStartElement()) {
+            if (drawingsLeft-- <= 0 || stream.name() != "inline") {
+                stream.skipCurrentElement();
+                continue;
+            }
+            QString id;
+            double width = 0, height = 0;
+            int depth = 1;
+            while (depth && !stream.atEnd()) {
+                stream.readNext();
+                if (stream.isEndElement())
+                    --depth;
+                if (!stream.isStartElement())
+                    continue;
+                ++depth;
+                auto attrs = stream.attributes();
+                if (depth == 2 && stream.name() == "extent") {
+                    width = attrs.value("cx").toLongLong() / 9525.;
+                    height = attrs.value("cy").toLongLong() / 9525.;
+                } else if (stream.name() == "blip") {
+                    id = attrs.value(relNs, "embed").toString();
+                    if (id.isEmpty())
+                        id = attrs.value(strictRelNs, "embed").toString();
+                }
+            }
+            if (!links.contains(id) || width < 1 || height < 1 || width > 3200 || height > 3200)
+                continue;
+            int index = decode(links.value(id));
+            if (index >= 0)
+                placements.append(Obj{{"offset", offset}, {"index", index}, {"width", width}, {"height", height}});
+        }
+    }
+};
+
+QString imageName(int index) {
+    return QString("blue-picture:/%1").arg(index);
+}
+} // namespace
+
 WordData readWord(Engine &engine, const QString &path) {
     WordData data;
     data.info = engine.open(path, "docx");
     if (path.isEmpty())
         return data;
+    if (data.info["comments"].toInt() > 0)
+        data.info["comment_entries"] = engine.request({{"op", "comments"}});
     auto sections = engine.request({{"op", "sections"}}).toArray();
     auto page = sectionPage(sections.isEmpty() ? Obj{} : sections.last().toObject());
     auto bytes = engine.output("original");
@@ -82,6 +209,7 @@ WordData readWord(Engine &engine, const QString &path) {
     }
     data.info["page"] = page;
     auto lists = numbering(zip.part("word/numbering.xml", 4 << 20));
+    InlinePictures pictures(zip, data.images);
     int count = data.info["paragraphs"].toInt(), p = 0, t = 0;
     Array paragraphs;
     QXmlStreamReader stream(zip.part("word/document.xml", 64 << 20));
@@ -97,7 +225,9 @@ WordData readWord(Engine &engine, const QString &path) {
             if (p % 10000 == 0)
                 paragraphs = engine.request({{"op", "paragraphs"}, {"start", p}, {"count", 10000}}).toArray();
             auto para = paragraphs.at(p++ % 10000).toObject();
-            int depth = 1;
+            const auto ns = stream.namespaceUri().toString();
+            int depth = 1, offset = 0;
+            Array placements;
             while (depth && !stream.atEnd()) {
                 stream.readNext();
                 if (stream.isEndElement())
@@ -106,11 +236,27 @@ WordData readWord(Engine &engine, const QString &path) {
                     continue;
                 ++depth;
                 auto attrs = stream.attributes();
+                if (stream.namespaceUri() == ns && stream.name() == "drawing") {
+                    pictures.read(stream, offset, placements);
+                    --depth;
+                    continue;
+                }
+                if (stream.namespaceUri() == ns && stream.name() == "t") {
+                    offset += stream.readElementText(QXmlStreamReader::SkipChildElements).size();
+                    --depth;
+                    continue;
+                }
+                if (stream.namespaceUri() == ns && ((stream.name() == "tab" && !attrs.hasAttribute("w:val")) ||
+                                                     stream.name() == "br" || stream.name() == "cr"))
+                    ++offset;
                 if (stream.name() == "numId")
                     para["numbered"] = lists.value(attrs.value("w:val").toString());
                 if (stream.name() == "spacing" && attrs.value("w:lineRule") == "auto")
                     para["spacing"] = attrs.value("w:line").toInt() / 240.;
             }
+            if (!placements.isEmpty() && offset == para["text"].toString().size() &&
+                para["equations"].toArray().isEmpty())
+                para["pictures"] = placements;
             data.blocks.append(para);
         }
     }
@@ -149,6 +295,10 @@ QTextCharFormat character(Obj run) {
         f.setVerticalAlignment(QTextCharFormat::AlignSuperScript);
     if (run["script"] == "subscript")
         f.setVerticalAlignment(QTextCharFormat::AlignSubScript);
+    if (run["all_caps"].toBool())
+        f.setFontCapitalization(QFont::AllUppercase);
+    else if (run["small_caps"].toBool())
+        f.setFontCapitalization(QFont::SmallCaps);
     if (run["highlight"] == "yellow")
         f.setBackground(Qt::yellow);
     return f;
@@ -157,17 +307,25 @@ QTextCharFormat character(Obj run) {
 void displayWord(QTextDocument *doc, const WordData &data) {
     doc->setUndoRedoEnabled(false);
     doc->clear();
-    setDocumentPage(doc, data.info.contains("page") ? data.info["page"].toObject() : sectionPage({}));
+    auto page = data.info.contains("page") ? data.info["page"].toObject() : sectionPage({});
+    for (QString key : {"header", "footer"})
+        page[key] = data.info.value(key).toString();
+    setDocumentPage(doc, page);
+    for (int i = 0; i < data.images.size(); ++i)
+        doc->addResource(QTextDocument::ImageResource, QUrl(imageName(i)), data.images.at(i));
     QTextCursor c(doc);
     bool next = false;
+    int tableIndex = 0;
     QTextList *list = nullptr;
     for (auto entry : data.blocks) {
         auto block = entry.toObject();
         if (block.contains("table")) {
             auto rows = block["table"].toArray();
+            auto style = tableStyle();
+            style.setProperty(paragraph::Source, ++tableIndex);
             if (rows.isEmpty() || rows.first().toArray().isEmpty())
                 continue;
-            auto table = c.insertTable(rows.size(), rows.first().toArray().size(), tableStyle());
+            auto table = c.insertTable(rows.size(), rows.first().toArray().size(), style);
             for (int i = 0; i < rows.size(); ++i) {
                 auto cells = rows.at(i).toArray();
                 for (int j = 0; j < cells.size(); ++j)
@@ -180,6 +338,14 @@ void displayWord(QTextDocument *doc, const WordData &data) {
         }
         QTextBlockFormat fmt;
         auto format = block["format"].toObject();
+        fmt.setProperty(paragraph::Source, block["index"].toInt() + 1);
+        fmt.setProperty(paragraph::Style, block["style"].toString());
+        if (format["keep_next"].isBool())
+            fmt.setProperty(paragraph::KeepNext, format["keep_next"].toBool());
+        if (format["keep_together"].isBool())
+            fmt.setProperty(paragraph::KeepTogether, format["keep_together"].toBool());
+        if (format["widow_control"].isBool())
+            fmt.setProperty(paragraph::WidowControl, format["widow_control"].toBool());
         fmt.setBottomMargin(format["after_pt"].toDouble(6.75) * 4 / 3);
         fmt.setTopMargin(format["before_pt"].toDouble() * 4 / 3);
         fmt.setTextIndent(format["first_line_pt"].toDouble() * 4 / 3);
@@ -194,7 +360,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
             fmt.setAlignment(Qt::AlignJustify);
         if (block["page_break_before"].toBool())
             fmt.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
-        double spacing = block["spacing"].toDouble(1.0);
+        double spacing = block["spacing"].toDouble(format["line_spacing"].toDouble(1.0));
         fmt.setLineHeight(qBound(50., spacing * 100., 500.), QTextBlockFormat::ProportionalHeight);
         if (next)
             c.insertBlock(fmt, QTextCharFormat());
@@ -209,6 +375,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
                 list = c.createList(type);
         } else
             list = nullptr;
+        int start = c.position();
         auto runs = block["runs"].toArray();
         QString text;
         for (auto run : runs)
@@ -227,6 +394,23 @@ void displayWord(QTextDocument *doc, const WordData &data) {
                 }
             }
         }
+        int inserted = 0;
+        const int end = c.position();
+        for (auto item : block["pictures"].toArray()) {
+            auto picture = item.toObject();
+            int pos = start + picture["offset"].toInt();
+            if (pos > end)
+                continue;
+            QTextImageFormat image;
+            image.setName(imageName(picture["index"].toInt()));
+            image.setWidth(picture["width"].toDouble());
+            image.setHeight(picture["height"].toDouble());
+            c.setPosition(pos + inserted);
+            c.insertImage(image);
+            ++inserted;
+        }
+        if (inserted)
+            c.setPosition(end + inserted);
     }
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
@@ -245,6 +429,10 @@ Obj fontInfo(QTextCharFormat fmt) {
         font["script"] = "superscript";
     if (fmt.verticalAlignment() == QTextCharFormat::AlignSubScript)
         font["script"] = "subscript";
+    if (fmt.fontCapitalization() == QFont::AllUppercase)
+        font["all_caps"] = true;
+    if (fmt.fontCapitalization() == QFont::SmallCaps)
+        font["small_caps"] = true;
     if (fmt.background().style() != Qt::NoBrush && fmt.background().color() == QColor(Qt::yellow))
         font["highlight"] = "yellow";
     return font;
@@ -254,10 +442,13 @@ Obj fontInfo(QTextCharFormat fmt) {
 Array wordEdits(QTextDocument *doc, const Obj &metadata) {
     auto setup = documentPage(doc);
     bool numbers = setup.take("page_numbers").toBool();
-    Array edits{Obj{{"op", "page_setup"}, {"setup", setup}}};
-    for (QString key : {"header", "footer"})
-        if (!metadata[key].toString().isEmpty())
-            edits.append(Obj{{"op", key}, {"text", metadata[key]}});
+    Array edits;
+    for (QString key : {"header", "footer"}) {
+        const auto text = setup.take(key).toString(metadata[key].toString());
+        if (!text.isEmpty())
+            edits.append(Obj{{"op", key}, {"text", text}});
+    }
+    edits.prepend(Obj{{"op", "page_setup"}, {"setup", setup}});
     if (numbers)
         edits.append(Obj{{"op", "page_numbers"}, {"total", true}, {"prefix", "Стр. "}, {"align", "right"}});
     int index = 0;
@@ -289,6 +480,8 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
         bool first = true;
         for (auto f = block.begin(); !f.atEnd(); ++f) {
             auto frag = f.fragment();
+            if (frag.charFormat().isImageFormat())
+                continue;
             auto text = frag.text().replace(QChar::LineSeparator, '\n');
             if (equations::isEquation(frag.charFormat()) &&
                 text.contains(QChar::ObjectReplacementCharacter)) {
@@ -330,7 +523,16 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
             edits.append(Obj{{"op", "paragraph"}, {"text", ""}, {"align", side}, {"new_page", newPage}});
         else if (numbered && newPage)
             edits.append(Obj{{"op", "page_break"}, {"paragraph", index}, {"enabled", true}});
+        const auto style = fmt.stringProperty(paragraph::Style);
+        if (paragraph::level(style) || style == "Normal")
+            edits.append(Obj{{"op", "paragraph_style"}, {"paragraph", index}, {"style", style}});
         Obj format;
+        if (fmt.hasProperty(paragraph::KeepNext))
+            format["keep_next"] = fmt.boolProperty(paragraph::KeepNext);
+        if (fmt.hasProperty(paragraph::KeepTogether))
+            format["keep_together"] = fmt.boolProperty(paragraph::KeepTogether);
+        if (fmt.hasProperty(paragraph::WidowControl))
+            format["widow_control"] = fmt.boolProperty(paragraph::WidowControl);
         if (fmt.lineHeightType() == QTextBlockFormat::ProportionalHeight && fmt.lineHeight() != 100)
             format["line_spacing"] = fmt.lineHeight() / 100.;
         if (fmt.topMargin())
@@ -346,6 +548,115 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
         if (!format.isEmpty())
             edits.append(Obj{{"op", "paragraph_format"}, {"paragraph", index}, {"format", format}});
         ++index;
+    }
+    return edits;
+}
+
+int paragraph::level(const QString &style) {
+    static const QRegularExpression heading("^(?:Heading|Заголовок) *([1-9])$",
+                                            QRegularExpression::CaseInsensitiveOption);
+    return heading.match(style).captured(1).toInt();
+}
+
+WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
+    for (auto it = doc->rootFrame()->begin(); !it.atEnd(); ++it) {
+        Block b;
+        if (auto table = qobject_cast<QTextTable *>(it.currentFrame())) {
+            b.columns = table->columns();
+            b.format = table->formatIndex();
+            b.index = table->format().property(paragraph::Source).toInt() - 1;
+            for (int i = 0; i < table->rows(); ++i)
+                for (int j = 0; j < b.columns; ++j) {
+                    auto cell = table->cellAt(i, j);
+                    auto range = cell.firstCursorPosition();
+                    range.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+                    b.pieces.append(range.selectedText());
+                    // A plain cell text patch cannot carry new character or
+                    // paragraph formatting. Record run boundaries by format.
+                    for (auto block = range.document()->findBlock(cell.firstPosition());
+                         block.isValid() && block.position() <= cell.lastPosition(); block = block.next()) {
+                        b.formats.append(-1);
+                        b.formats.append(block.blockFormatIndex());
+                        int previous = -1;
+                        for (auto f = block.begin(); !f.atEnd(); ++f) {
+                            int format = f.fragment().charFormatIndex();
+                            if (previous != format)
+                                b.formats.append(format);
+                            previous = format;
+                        }
+                    }
+                }
+        } else {
+            auto block = it.currentBlock();
+            auto fmt = block.blockFormat();
+            b.index = fmt.intProperty(paragraph::Source) - 1;
+            b.format = block.blockFormatIndex();
+            b.defaultFont = block.charFormatIndex();
+            if (auto list = block.textList())
+                b.list = list->formatIndex();
+            for (auto f = block.begin(); !f.atEnd(); ++f) {
+                auto fragment = f.fragment();
+                // Inserting into the middle of a run can split Qt's storage
+                // without changing formatting. Compare visible spans only.
+                int format = fragment.charFormatIndex();
+                if (!b.formats.isEmpty() && b.formats.last() == format)
+                    b.pieces.last().append(fragment.text());
+                else {
+                    b.pieces.append(fragment.text());
+                    b.formats.append(format);
+                }
+            }
+        }
+        blocks.append(std::move(b));
+    }
+}
+
+std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
+    if (setup != next.setup || blocks.size() != next.blocks.size())
+        return {};
+    Array edits;
+    for (int i = 0; i < blocks.size(); ++i) {
+        const auto &a = blocks.at(i);
+        const auto &b = next.blocks.at(i);
+        if (a.index != b.index || a.format != b.format || a.list != b.list || a.columns != b.columns)
+            return {};
+        if (a.columns) {
+            if (a.pieces.size() != b.pieces.size() || a.formats != b.formats)
+                return {};
+            for (int j = 0; j < a.pieces.size(); ++j) {
+                const auto &from = a.pieces.at(j);
+                const auto &text = b.pieces.at(j);
+                if (from != text) {
+                    if (a.index < 0 || from.contains(QChar::ParagraphSeparator) ||
+                        text.contains(QChar::ParagraphSeparator))
+                        return {};
+                    edits.append(Obj{{"op", "patch_cell"}, {"table", a.index}, {"row", j / a.columns},
+                                     {"column", j % a.columns}, {"from", from}, {"text", text}});
+                }
+            }
+            continue;
+        }
+        // Removing the entire text from one formatted run leaves no fragment.
+        const bool erased = b.formats.isEmpty() && a.formats.size() == 1;
+        const bool filled = a.formats.isEmpty() && b.formats.size() == 1 &&
+                            b.formats.first() == a.defaultFont;
+        if (a.formats != b.formats && !erased && !filled)
+            return {};
+        if (a.pieces == b.pieces)
+            continue;
+        auto from = a.pieces.join(QString());
+        auto text = b.pieces.join(QString());
+        if (a.index < 0 || from.contains(QChar::ObjectReplacementCharacter) ||
+            text.contains(QChar::ObjectReplacementCharacter) || text.contains(QChar::LineSeparator))
+            return {};
+        Obj patch{{"op", "patch_text"}, {"paragraph", a.index}, {"from", from}, {"text", text}};
+        if (a.pieces.size() > 1) {
+            Array fragments;
+            for (int j = 0; j < a.pieces.size(); ++j)
+                fragments.append(Array{a.pieces.at(j), b.pieces.at(j)});
+            patch["fragments"] = fragments;
+        }
+        edits.append(patch);
     }
     return edits;
 }

@@ -10,6 +10,11 @@ use std::path::PathBuf;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Info,
+    RenameSheet {
+        revision: Option<u64>,
+        sheet: String,
+        name: String,
+    },
     AddSheet {
         revision: Option<u64>,
         name: String,
@@ -113,6 +118,15 @@ impl Session {
                 self.check(revision)?;
                 self.change_layout(&sheet, &changes)?;
                 Value::Null
+            }
+            Request::RenameSheet {
+                revision,
+                sheet,
+                name,
+            } => {
+                self.check(revision)?;
+                self.rename_sheet(&sheet, &name)?;
+                json!(self.workbook()?.sheet_names())
             }
             Request::AddSheet { revision, name } => {
                 self.check(revision)?;
@@ -239,6 +253,9 @@ pub enum FileRequest {
         #[serde(default)]
         sheets: Vec<String>,
     },
+    ImportLegacy {
+        path: PathBuf,
+    },
     Open {
         path: PathBuf,
     },
@@ -274,6 +291,7 @@ pub fn file_command(session: &mut Option<Session>, req: FileRequest) -> Result<V
         }
         FileRequest::NewWord => *session = Some(Session::new_word()?),
         FileRequest::NewExcel { sheets } => *session = Some(Session::new_excel(&sheets)?),
+        FileRequest::ImportLegacy { path } => *session = Some(Session::import_legacy(path)?),
         FileRequest::Open { path } => *session = Some(Session::open(path)?),
         FileRequest::Save { path } => active(session)?.save(path)?,
         FileRequest::Backup { directory } => {

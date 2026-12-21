@@ -1,5 +1,7 @@
 //! Numeric style IDs are workbook-local. Keep the exact IDs when the style
 //! table matches, otherwise import the supported, validated formatting subset.
+pub(super) mod references;
+
 use super::*;
 use crate::{excel, recovery::digest};
 use serde::Serialize;
@@ -12,6 +14,19 @@ pub enum Mode {
     Values,
     Source,
     Formats,
+    /// Copy constants and rebase formulas, using the destination styles.
+    Formulas,
+    /// Copy constants and rebase formulas, including the source styles.
+    All,
+    /// Preserve references verbatim on cut/paste.
+    Move,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fill {
+    pub rows: usize,
+    pub columns: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -19,6 +34,14 @@ pub enum Mode {
 pub struct Clip {
     pub values: Vec<Vec<excel::Value>>,
     pub formatting: Option<Formatting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// A1 addresses in the source workbook. Null marks a formula that cannot
+    /// safely be detached from a group (e.g. a legacy array).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub formulas: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,11 +77,14 @@ impl Clip {
         let clip = Clip {
             values,
             formatting: None,
+            origin: None,
+            formulas: BTreeMap::new(),
+            fill: None,
         };
         clip.validate()?;
         Ok(clip)
     }
-    pub(crate) fn validate(&self) -> Result<(usize, usize)> {
+    fn validate(&self) -> Result<(usize, usize)> {
         let rows = self.values.len();
         let cols = self.values.first().map_or(0, Vec::len);
         if cols == 0
@@ -76,6 +102,102 @@ impl Clip {
             .any(|v| matches!(v, excel::Value::Formula { .. }))
         {
             return Err(invalid("use explicit Excel edits for formulas"));
+        }
+        Ok((rows, cols))
+    }
+
+    /// Build the complete rectangle before touching the destination. This
+    /// keeps overlapping pastes and a multi-cell fill in a single undo unit.
+    pub(crate) fn prepare(&mut self, at: &str, mode: Mode) -> Result<(usize, usize)> {
+        let (height, width) = self.validate()?;
+        let (rows, cols) = match &self.fill {
+            Some(f) => (f.rows, f.columns),
+            None => (height, width),
+        };
+        if rows == 0 || cols == 0 || rows.saturating_mul(cols) > 100_000 {
+            return Err(invalid("invalid fill dimensions"));
+        }
+        let destination = Address::parse(at)?;
+        destination.offset(rows - 1, cols - 1)?;
+        let formulas =
+            matches!(mode, Mode::All | Mode::Formulas | Mode::Move) && !self.formulas.is_empty();
+        if !formulas && self.fill.is_none() {
+            return Ok((rows, cols));
+        }
+        let mut expressions = HashMap::new();
+        if formulas {
+            let start = Address::parse(
+                self.origin
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing formula origin"))?,
+            )?;
+            let source = Rect(start, start.offset(height - 1, width - 1)?);
+            for (key, expression) in &self.formulas {
+                let cell = Address::parse(key)?;
+                if !source.contains(cell) || cell.a1() != *key {
+                    return Err(invalid("invalid formula address in clipboard"));
+                }
+                let expr = expression
+                    .as_deref()
+                    .ok_or_else(|| invalid("use values only for grouped formulas"))?;
+                if expr.len() > 8192 * 4 + 1 {
+                    return Err(invalid("oversized clipboard formula"));
+                }
+                let offset = (
+                    (cell.row - start.row) as usize,
+                    (cell.column - start.column) as usize,
+                );
+                expressions.insert(offset, (cell, expr));
+            }
+        }
+        if mode != Mode::Formats {
+            let mut size = 0;
+            let mut output = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let mut row = Vec::with_capacity(cols);
+                for c in 0..cols {
+                    let pos = (r % height, c % width);
+                    let value = if let Some(&(cell, expr)) = expressions.get(&pos) {
+                        let formula = if mode == Mode::Move {
+                            expr.to_owned()
+                        } else {
+                            references::translate(expr, cell, destination.offset(r, c)?)?
+                        };
+                        excel::Value::Formula { formula }
+                    } else {
+                        self.values[pos.0][pos.1].clone()
+                    };
+                    size += match &value {
+                        excel::Value::Formula { formula } => formula.len(),
+                        excel::Value::Text(text) => text.len(),
+                        _ => 8,
+                    };
+                    if size > 16 << 20 {
+                        return Err(invalid("expanded clipboard exceeds 16 MiB"));
+                    }
+                    row.push(value);
+                }
+                output.push(row);
+            }
+            self.values = output;
+        }
+        if self.fill.is_some()
+            && !matches!(mode, Mode::Values | Mode::Formulas)
+            && let Some(format) = &mut self.formatting
+        {
+            if format.ids.len() != height || format.ids.iter().any(|r| r.len() != width) {
+                return Err(invalid("clipboard style dimensions do not match"));
+            }
+            format.ids = (0..rows)
+                .map(|r| {
+                    format.ids[r % height]
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(cols)
+                        .collect()
+                })
+                .collect();
         }
         Ok((rows, cols))
     }
@@ -104,6 +226,17 @@ fn entries<'a>(root: Node<'a, 'a>, group: &str, name: &str) -> Result<Vec<Node<'
 fn palette(styles: &str, ids: &[Vec<usize>]) -> Result<BTreeMap<String, CellFormat>> {
     let doc = Document::parse(styles)?;
     let root = root(&doc)?;
+    let formats: HashMap<_, _> = child(root, "numFmts")
+        .into_iter()
+        .flat_map(|group| group.children())
+        .filter(|n| n.has_tag_name("numFmt"))
+        .filter_map(|n| {
+            Some((
+                n.attribute("numFmtId")?.parse::<usize>().ok()?,
+                n.attribute("formatCode")?,
+            ))
+        })
+        .collect();
     let xfs = entries(root, "cellXfs", "xf")?;
     let fonts = entries(root, "fonts", "font")?;
     let fills = entries(root, "fills", "fill")?;
@@ -158,6 +291,7 @@ fn palette(styles: &str, ids: &[Vec<usize>]) -> Result<BTreeMap<String, CellForm
                     .filter(|v| (0..=180).contains(v))
                     .map(|r| if r > 90 { 90 - r } else { r }),
                 number_format: if number < 164 { number as u8 } else { 0 },
+                number_format_code: formats.get(&number).map(|s| (*s).to_owned()),
             },
         );
     }
@@ -184,11 +318,29 @@ pub fn copy(
     let xml = package::xml(&mut zip, &path, 32 << 20)?;
     let doc = Document::parse(&xml)?;
     let mut ids = vec![vec![0; cols]; rows];
+    let mut formulas = BTreeMap::new();
+    let mut size = 0;
     for cell in cells(root(&doc)?)? {
         let a = address(cell)?;
         if rect.contains(a) {
             ids[(a.row - start.row) as usize][(a.column - start.column) as usize] =
                 indexed(cell, "s")?;
+            if let Some(f) = child(cell, "f") {
+                // Prefer the original expression, including whitespace, anchors
+                // and function prefixes. Shared followers store no text.
+                let expression = match f.attribute("t") {
+                    None | Some("normal") => f.text().map(str::to_owned),
+                    Some("shared") => book
+                        .get_formula(sheet, a.row, a.column)
+                        .map(|formula| formula.to_string()),
+                    _ => None,
+                };
+                size += expression.as_ref().map_or(0, String::len);
+                if size > 16 << 20 {
+                    return Err(invalid("clipboard exceeds 16 MiB"));
+                }
+                formulas.insert(a.a1(), expression);
+            }
         }
     }
     let formatting = if zip.index_for_name(STYLES).is_some() {
@@ -202,7 +354,6 @@ pub fn copy(
         None
     };
     let mut values = Vec::with_capacity(rows);
-    let mut size = 0;
     for r in 0..rows {
         let mut row = Vec::with_capacity(cols);
         for c in 0..cols {
@@ -224,7 +375,13 @@ pub fn copy(
         }
         values.push(row);
     }
-    Ok(Clip { values, formatting })
+    Ok(Clip {
+        values,
+        formatting,
+        origin: Some(start.a1()),
+        formulas,
+        fill: None,
+    })
 }
 
 pub(crate) fn apply(

@@ -11,6 +11,7 @@ void configureApp(QApplication &app, const QString &edition);
 
 class OfficeWindow : public QMainWindow {
     QString edition, extension;
+    bool converted = false;
     QLabel *caption = new QLabel;
     QTabBar *tabs = new QTabBar;
     QStackedWidget *ribbon = new QStackedWidget;

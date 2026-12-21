@@ -98,6 +98,13 @@ fn check_pixels(width: f64, height: f64, dpi: f64) -> Result<()> {
 }
 
 impl Session {
+    /// Convert a trusted DOC, XLS or XLSB via local LibreOffice into a new
+    /// DOCX/XLSX session. No path, draft history or renderer is inherited.
+    /// The caller must explicitly opt in to running an external program.
+    pub fn import_legacy(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        office::import_legacy(path.as_ref())
+    }
+
     /// Apply only after all faces validate. This changes presentation, not OOXML
     /// or undo history. Multiple styles may belong to one family.
     pub fn configure_rendering(&mut self, settings: Settings) -> Result<()> {

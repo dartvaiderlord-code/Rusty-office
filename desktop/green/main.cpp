@@ -2,6 +2,7 @@
 #include "sheet.h"
 
 #include "grid.h"
+#include "navigation.h"
 
 static QString reference(const QItemSelectionRange &range) {
     return address(range.top(), range.left()) + ":" + address(range.bottom(), range.right());
@@ -11,10 +12,15 @@ class Green : public OfficeWindow {
     Grid *grid = new Grid;
     Cells *cells = new Cells(worker, grid);
     QLineEdit *location = new QLineEdit, *formula = new QLineEdit;
+    QWidget *findBar = new QWidget;
+    QLineEdit *findTerm = new QLineEdit;
+    QCheckBox *includeFormulas = new QCheckBox("В формулах"), *exact = new QCheckBox("Ячейка целиком"),
+              *matchCase = new QCheckBox("Учитывать регистр");
+    std::unique_ptr<SheetIndex> navigation;
     QTabBar *sheets = new QTabBar;
     QComboBox *family = nullptr;
     QComboBox *points = new QComboBox, *numbers = new QComboBox;
-    QToolButton *bold, *italic, *underline;
+    QToolButton *bold, *italic, *underline, *showFormulas;
     QTimer stats;
     Obj info;
     QSet<int> customRows, customColumns;
@@ -22,6 +28,11 @@ class Green : public OfficeWindow {
     bool formulaPending = false;
     QModelIndex formulaIndex;
     QString formulaSheet;
+    struct ViewState {
+        QModelIndex cursor;
+        int x, y;
+    };
+    QHash<QString, ViewState> views;
     QItemSelectionRange selection() const {
         auto parts = grid->selectionModel()->selection();
         if (parts.size() > 1)
@@ -36,7 +47,7 @@ class Green : public OfficeWindow {
         formula->setReadOnly(cells->locked && !formulaPending);
         state->setText(cells->locked ? "Только чтение"
                        : partial     ? "Расчёт неполный — проверьте формулы"
-                                     : "XLSX");
+                                     : info["format"].toString("xlsx").toUpper());
     }
     void updateTabs() {
         QSignalBlocker guard(sheets);
@@ -93,18 +104,26 @@ class Green : public OfficeWindow {
                 grid->hideRow(r);
         }
         grid->clearSpans();
+        QList<QRect> spans;
         for (auto ref : layout["merges"].toArray()) {
             auto parts = ref.toString().split(':');
             if (parts.size() != 2)
                 continue;
             auto a = position(parts.first()), b = position(parts.last());
-            if (a.x() >= 0 && b.x() >= a.x() && b.y() >= a.y() && a != b)
+            if (a.x() >= 0 && b.x() >= a.x() && b.y() >= a.y() && a != b) {
                 grid->setSpan(a.y(), a.x(), b.y() - a.y() + 1, b.x() - a.x() + 1);
+                spans.append(QRect(a, b));
+            }
         }
         grid->doItemsLayout();
+        grid->setPanes(layout["pane"].toObject(), spans);
         grid->viewport()->update();
     }
     void showSheet(Sheet sheet, const Obj &details, bool reset = true) {
+        navigation.reset();
+        if (reset && !cells->sheet.name.isEmpty() && cells->sheet.name != sheet.name)
+            views.insert(cells->sheet.name, {grid->currentIndex(), grid->horizontalScrollBar()->value(),
+                                             grid->verticalScrollBar()->value()});
         cells->sheet = std::move(sheet);
         if (!formulaPending)
             formulaSheet = cells->sheet.name;
@@ -115,9 +134,10 @@ class Green : public OfficeWindow {
         cells->invalidate();
         refreshDimensions();
         if (reset) {
-            grid->scrollToTop();
-            grid->horizontalScrollBar()->setValue(0);
-            grid->setCurrentIndex(cells->index(0, 0));
+            const auto view = views.value(cells->sheet.name, {cells->index(0, 0), 0, 0});
+            grid->selectionModel()->setCurrentIndex(view.cursor, QItemSelectionModel::ClearAndSelect);
+            grid->horizontalScrollBar()->setValue(view.x);
+            grid->verticalScrollBar()->setValue(view.y);
         }
         sync();
         if (formulaPending) {
@@ -141,6 +161,8 @@ class Green : public OfficeWindow {
         });
         partial = false;
         formulaPending = false;
+        views.clear();
+        cells->sheet.name.clear();
         grid->updateFormula(false);
         showSheet(std::move(sheet), details);
     }
@@ -172,13 +194,20 @@ class Green : public OfficeWindow {
     void change(Obj command, QString target = {}) {
         grid->finish();
         Sheet sheet;
-        Obj details;
+        Obj details, report;
         auto name = target.isEmpty() ? cells->sheet.name : target;
+        const auto previous = info["sheets"].toArray();
         worker.run([&](Engine &e) {
-            e.request(command);
+            report = e.request(command).toObject();
             try {
                 details = e.request({{"op", "info"}}).toObject();
                 auto names = details["sheets"].toArray();
+                if (!names.contains(name) && previous.size() == names.size())
+                    for (int i = 0; i < names.size(); ++i)
+                        if (previous.at(i) == name) {
+                            name = names.at(i).toString();
+                            break;
+                        }
                 if (!names.contains(name))
                     name = names.first().toString();
                 sheet.read(e, name);
@@ -187,8 +216,22 @@ class Green : public OfficeWindow {
                 throw;
             }
         });
+        if (report.contains("coverage"))
+            calculation(report);
         dirty(true);
         bool reset = sheet.name != cells->sheet.name;
+        const auto names = details["sheets"].toArray();
+        if (previous.size() == names.size()) {
+            for (int i = 0; i < names.size(); ++i) {
+                auto oldName = previous.at(i).toString(), newName = names.at(i).toString();
+                if (oldName == newName)
+                    continue;
+                if (views.contains(oldName))
+                    views.insert(newName, views.take(oldName));
+                if (oldName == cells->sheet.name && newName == sheet.name)
+                    reset = false;
+            }
+        }
         showSheet(std::move(sheet), details, reset);
     }
     void history(bool redo) override { change({{"op", redo ? "redo" : "undo"}}); }
@@ -199,10 +242,44 @@ class Green : public OfficeWindow {
         if (ok && !text.isEmpty())
             change({{"op", "add_sheet"}, {"name", text}}, text);
     }
+    void renameSheet(const QString &oldName, const QString &name) {
+        if (oldName.isEmpty() || oldName == name)
+            return;
+        if (name.trimmed().isEmpty() || name.size() > 31 || name.startsWith('\'') ||
+            name.endsWith('\'') || name.contains(QRegularExpression(R"([\\/:?*\[\]])")))
+            throw QString("Укажите название до 31 знака без символов \\ / : ? * [ ] и апострофов по краям.");
+        for (auto sheet : info["sheets"].toArray())
+            if (sheet.toString() != oldName && sheet.toString().compare(name, Qt::CaseInsensitive) == 0)
+                throw QString("В книге уже есть лист с таким названием.");
+        change({{"op", "rename_sheet"}, {"sheet", oldName}, {"name", name}},
+               oldName == cells->sheet.name ? name : cells->sheet.name);
+    }
+    void promptRename(QString oldName) {
+        if (oldName.isEmpty() || !commitPending())
+            return;
+        bool ok = false;
+        auto name = QInputDialog::getText(this, "Переименовать лист", "Новое название",
+                                          QLineEdit::Normal, oldName, &ok);
+        if (ok)
+            renameSheet(oldName, name);
+    }
     void layoutCommand(Obj item) {
         if (cells->locked)
             throw QString("Изменения запрещены на этом листе.");
         change({{"op", "change_layout"}, {"sheet", cells->sheet.name}, {"changes", Array{item}}});
+    }
+    void freeze(int rows, int columns) {
+        if (!commitPending())
+            return;
+        if (rows < 0 || columns < 0)
+            throw QString("Выберите ячейку на листе.");
+        layoutCommand({{"action", "freeze"}, {"rows", rows}, {"columns", columns}});
+        if (rows || columns) {
+            grid->scrollTo(grid->currentIndex());
+            if ((rows && grid->verticalHeader()->sectionPosition(rows) >= grid->viewport()->height() - 32) ||
+                (columns && grid->horizontalHeader()->sectionPosition(columns) >= grid->viewport()->width() - 32))
+                message("Область сохранена. Уменьшите масштаб, чтобы увидеть закрепление.");
+        }
     }
     void formatCells(const Obj &preset, bool merge) {
         if (cells->locked)
@@ -219,6 +296,10 @@ class Green : public OfficeWindow {
             if (count > 100000)
                 throw QString("Выберите до 100 000 ячеек.");
             Obj format = merge ? cells->sheet.format(range.top(), range.left()) : Obj{};
+            if (preset.contains("number_format"))
+                format.remove("number_format_code");
+            if (preset.contains("number_format_code"))
+                format.remove("number_format");
             for (auto it = preset.begin(); it != preset.end(); ++it)
                 format.insert(it.key(), it.value());
             changes.append(Obj{{"action", "style"}, {"range", reference(range)}, {"format", format}});
@@ -238,6 +319,11 @@ class Green : public OfficeWindow {
         refreshDimensions();
         grid->scrollTo(grid->currentIndex());
     }
+    void calculation(const Obj &report) {
+        partial = report["coverage"] == "partial";
+        if (report["errors"].toInt() > 0)
+            message(QString("Ошибок в формулах — %1").arg(report["errors"].toInt()));
+    }
     bool write(int r, int c, const Array &matrix) {
         if (cells->locked || matrix.isEmpty())
             return false;
@@ -248,10 +334,9 @@ class Green : public OfficeWindow {
                 report = e.request({{"op", "excel"}, {"edits", Array{edit}}}).toObject();
                 details = e.request({{"op", "info"}}).toObject();
             });
-            partial = report["coverage"] == "partial";
-            if (report["errors"].toInt() > 0)
-                message(QString("Ошибок в формулах — %1").arg(report["errors"].toInt()));
+            calculation(report);
             updateInfo(details);
+            navigation.reset();
             cells->invalidate();
             dirty(true);
             sync();
@@ -274,7 +359,9 @@ class Green : public OfficeWindow {
         if (family && !family->hasFocus())
             family->setEditText(fmt["family"].toString("Liberation Sans"));
         points->setEditText(QString::number(fmt["points"].toDouble(11)));
-        numbers->setCurrentIndex(qMax(0, numbers->findData(fmt["number_format"].toInt())));
+        numbers->setCurrentIndex(fmt.contains("number_format_code")
+                                     ? numbers->findData(-1)
+                                     : qMax(0, numbers->findData(fmt["number_format"].toInt())));
         stats.start(120);
     }
     bool returnToFormula() {
@@ -347,22 +434,80 @@ class Green : public OfficeWindow {
                     }
                 }
         auto ru = QLocale(QLocale::Russian);
-        detail->setText(QString("Ячеек   %1    •    Чисел   %2    •    Сумма   %3")
-                            .arg(count)
-                            .arg(n)
-                            .arg(ru.toString(sum, 'g', 12)));
+        auto text = QString("Ячеек   %1    •    Чисел   %2").arg(count).arg(n);
+        if (n)
+            text += QString("    •    Среднее   %1    •    Сумма   %2")
+                        .arg(ru.toString(sum / n, 'g', 12), ru.toString(sum, 'g', 12));
+        detail->setText(text);
     }
     void goTo() {
-        auto p = position(location->text());
-        if (p.x() < 0) {
-            message("Укажите адрес от A1 до XFD1048576");
+        const auto parts = location->text().split(':');
+        auto a = position(parts.first()), b = position(parts.last());
+        if (a.x() < 0 || b.x() < 0 || parts.size() > 2) {
+            message("Укажите ячейку или диапазон, например A1 или B2:D10");
             sync();
             return;
         }
-        auto idx = cells->index(p.y(), p.x());
+        auto idx = cells->index(qMin(a.y(), b.y()), qMin(a.x(), b.x()));
+        auto last = cells->index(qMax(a.y(), b.y()), qMax(a.x(), b.x()));
         grid->setCurrentIndex(idx);
+        grid->selectionModel()->select(QItemSelection(idx, last), QItemSelectionModel::ClearAndSelect);
         grid->scrollTo(idx);
+        sync();
         grid->setFocus();
+    }
+    const SheetIndex &indexForSheet() {
+        if (!navigation) {
+            auto next = std::make_unique<SheetIndex>();
+            const auto name = cells->sheet.name;
+            worker.run([&](Engine &e) { next->read(e, name); });
+            navigation = std::move(next);
+        }
+        return *navigation;
+    }
+    void jump(int direction, bool extendSelection) {
+        auto current = grid->currentIndex();
+        if (!current.isValid())
+            return;
+        const auto dest = direction == Qt::Key_Home
+                              ? QPoint()
+                              : indexForSheet().jump({current.column(), current.row()}, direction);
+        auto idx = cells->index(dest.y(), dest.x());
+        if (extendSelection) {
+            auto area = selection();
+            int r = current.row() == area.top() ? area.bottom() : area.top();
+            int c = current.column() == area.left() ? area.right() : area.left();
+            auto first = cells->index(qMin(r, idx.row()), qMin(c, idx.column()));
+            auto last = cells->index(qMax(r, idx.row()), qMax(c, idx.column()));
+            grid->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::NoUpdate);
+            grid->selectionModel()->select(QItemSelection(first, last), QItemSelectionModel::ClearAndSelect);
+        } else
+            grid->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
+        grid->scrollTo(idx);
+    }
+    void openSearch() {
+        if (!commitPending())
+            return;
+        findBar->show();
+        findTerm->setFocus();
+        findTerm->selectAll();
+    }
+    void findCell(bool backwards) {
+        if (findTerm->text().isEmpty()) {
+            openSearch();
+            return;
+        }
+        auto idx = grid->currentIndex();
+        const auto pos = indexForSheet().find({idx.column(), idx.row()}, findTerm->text(), backwards,
+                                              includeFormulas->isChecked(), exact->isChecked(),
+                                              matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive);
+        if (pos.x() < 0) {
+            message("Совпадений на этом листе нет");
+            return;
+        }
+        idx = cells->index(pos.y(), pos.x());
+        grid->selectionModel()->setCurrentIndex(idx, QItemSelectionModel::ClearAndSelect);
+        grid->scrollTo(idx, QAbstractItemView::EnsureVisible);
     }
     void aggregate(QString fn) {
         if (cells->locked)
@@ -419,28 +564,89 @@ class Green : public OfficeWindow {
         write(area.top(), area.left(), rows);
     }
     const QString clipType = "application/x-rusty-office-cells-v1";
+    Obj readBlock(QRect source) {
+        Obj content;
+        const Obj request{{"op", "copy_range"},
+                          {"sheet", cells->sheet.name},
+                          {"at", address(source.top(), source.left())},
+                          {"rows", source.height()},
+                          {"columns", source.width()}};
+        worker.run([&](Engine &e) { content = e.request(request).toObject(); });
+        return content;
+    }
+    // Keep source cells outside the write. Repeating the block in Rust makes
+    // the whole gesture a single undo step, without touching the clipboard.
+    void extend(QRect source, QRect target) {
+        if (cells->locked || formulaPending || !source.isValid() || !target.isValid())
+            return;
+        if (qint64(target.width()) * target.height() > 100000 ||
+            qint64(source.width()) * source.height() > 100000)
+            throw QString("За один раз можно заполнить до 100 000 ячеек.");
+        const auto all = source.united(target);
+        for (auto ref : cells->sheet.layout["merges"].toArray()) {
+            const auto parts = ref.toString().split(':');
+            if (parts.size() == 2 && all.intersects(QRect(position(parts.first()), position(parts.last()))))
+                throw QString("Перед заполнением разделите объединённые ячейки.");
+        }
+        auto content = readBlock(source);
+        content["fill"] = Obj{{"rows", target.height()}, {"columns", target.width()}};
+        change({{"op", "paste_range"},
+                {"sheet", cells->sheet.name},
+                {"at", address(target.top(), target.left())},
+                {"content", content},
+                {"mode", content["formatting"].isObject() ? "all" : "formulas"}});
+        grid->selectionModel()->select(QItemSelection(cells->index(all.top(), all.left()),
+                                                     cells->index(all.bottom(), all.right())),
+                                       QItemSelectionModel::ClearAndSelect);
+    }
+    void fillSelection(bool down) {
+        if (cells->locked || !commitPending())
+            return;
+        const auto area = selection();
+        if (!area.isValid())
+            return;
+        QRect target(area.left(), area.top(), area.width(), area.height());
+        QRect source = target;
+        if (down) {
+            if (target.height() == 1)
+                source.translate(0, -1);
+            else {
+                source.setHeight(1);
+                target.adjust(0, 1, 0, 0);
+            }
+        } else {
+            if (target.width() == 1)
+                source.translate(-1, 0);
+            else {
+                source.setWidth(1);
+                target.adjust(1, 0, 0, 0);
+            }
+        }
+        if (source.left() < 0 || source.top() < 0)
+            throw QString("Выберите диапазон с исходными данными сверху или слева.");
+        extend(source, target);
+    }
     void copy(bool cut = false) {
+        if ((cut && cells->locked) || !commitPending())
+            return;
         auto area = selection();
         if (!area.isValid())
             return;
         if (qint64(area.width()) * area.height() > 100000)
             throw QString("Скопируйте не более 100 000 ячеек за раз.");
-        auto sheet = cells->sheet.name;
-        auto at = address(area.top(), area.left());
         Obj content;
         try {
-            worker.run([&](Engine &e) {
-                content = e.request({{"op", "copy_range"},
-                                     {"sheet", sheet},
-                                     {"at", at},
-                                     {"rows", area.height()},
-                                     {"columns", area.width()}})
-                              .toObject();
-            });
+            content = readBlock({area.left(), area.top(), area.width(), area.height()});
         } catch (const QString &) {
             if (cut)
                 throw;
             message("Доступна только текстовая копия. Проверьте формулы и стили.");
+        }
+        if (cut) {
+            const auto expressions = content.value("formulas").toObject();
+            for (const auto &expr : expressions)
+                if (expr.isNull())
+                    throw QString("Формулу массива нельзя вырезать по частям. Скопируйте только значения.");
         }
         QStringList lines;
         Array input;
@@ -469,6 +675,8 @@ class Green : public OfficeWindow {
             clearRange();
     }
     void paste(QString mode = {}) {
+        if (!commitPending())
+            return;
         auto area = selection();
         auto data = QApplication::clipboard()->mimeData();
         if (!data || cells->locked || !area.isValid())
@@ -478,19 +686,39 @@ class Green : public OfficeWindow {
             auto clip = QJsonDocument::fromJson(data->data(clipType)).object();
             if (clip.isEmpty())
                 throw QString("Не удалось прочитать данные ячеек.");
-            // Cut must retain formulas. The separate values operation is
-            // deliberately unable to introduce executable expressions.
-            if (mode == "input" || (mode.isEmpty() && clip["cut"].toBool())) {
+            Obj content = clip["content"].toObject();
+            const bool cut = clip["cut"].toBool();
+            const bool modern = content["origin"].isString();
+            if (mode == "input" || (mode.isEmpty() && cut && !modern)) {
                 write(area.top(), area.left(), clip["input"].toArray());
                 return;
+            }
+            if (mode.isEmpty()) {
+                if (!modern)
+                    mode = "source";
+                else if (cut)
+                    mode = "move";
+                else
+                    mode = content["formatting"].isObject() ? "all" : "formulas";
+            }
+            content.remove("fill");
+            auto rows = content["values"].toArray();
+            int height = rows.size(), width = rows.at(0).toArray().size();
+            if (!cut && modern && height && width && area.height() % height == 0 &&
+                area.width() % width == 0 && (area.height() > height || area.width() > width)) {
+                if (qint64(area.height()) * area.width() > 100000)
+                    throw QString("За один раз можно вставить до 100 000 ячеек.");
+                content["fill"] = Obj{{"rows", area.height()}, {"columns", area.width()}};
             }
             change({{"op", "paste_range"},
                     {"sheet", cells->sheet.name},
                     {"at", at},
-                    {"content", clip["content"]},
-                    {"mode", mode.isEmpty() ? "source" : mode}});
+                    {"content", content},
+                    {"mode", mode}});
             return;
         }
+        if (mode == "formulas")
+            throw QString("Для переноса формул со сдвигом скопируйте ячейки в Green.");
         if (data->hasHtml() && mode != "input" && (mode != "values" || !data->hasText())) {
             auto content = htmlCells(data->html(), mode == "values");
             if (!content.isEmpty()) {
@@ -536,6 +764,7 @@ class Green : public OfficeWindow {
             menu->addAction(label, this, [this, mode] { attempt([&] { paste(mode); }); });
         };
         option("Значения с оформлением", "source");
+        option("Формулы и значения без оформления", "formulas");
         option("Только значения или текст     Ctrl+Shift+V", "values");
         option("Только оформление", "formats");
         option("Вставить с формулами без сдвига ссылок", "input");
@@ -556,6 +785,11 @@ class Green : public OfficeWindow {
         message(remove ? "Разрыв снят" : "Разрыв установлен");
     }
     void formulaBar();
+    void searchBar();
+    void renderWorkbook(const Action &operation);
+    void printWorkbook(bool preview);
+    void savePdf(const QString &name);
+    void previewWorkbook();
     void tools();
     void gridSetup();
 
@@ -563,10 +797,148 @@ public:
     Green() : OfficeWindow("Green") {
         tools();
         formulaBar();
+        searchBar();
         gridSetup();
     }
     friend class GreenTest;
 };
+// Do not retain consent past a single modal preview or export. Page requests
+// within the dialog share the PDF cached by the Rust rendering session.
+void Green::renderWorkbook(const Action &operation) {
+    auto configure = [&](QString engine) {
+        worker.run([&](Engine &e) {
+            e.file({{"op", "configure_rendering"}, {"settings", Obj{{"engine", engine}}}});
+        });
+    };
+    try {
+        configure("libreoffice");
+        operation();
+    } catch (...) {
+        configure("native");
+        throw;
+    }
+    configure("native");
+}
+
+void Green::printWorkbook(bool preview) {
+    if (!commitPending())
+        return;
+    if (info["format"] != "xlsx")
+        throw QString("Для просмотра и экспорта в PDF нужна книга XLSX без макросов.");
+    if (QMessageBox::question(this, "Внешняя обработка книги",
+                              "Green передаст копию книги с текущими правками установленному LibreOffice. "
+                              "Открывайте так только книги из доверенных источников. Продолжить?",
+                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    if (preview)
+        renderWorkbook([this] { previewWorkbook(); });
+    else {
+        auto name = destination("pdf");
+        if (!name.isEmpty())
+            renderWorkbook([&] { savePdf(name); });
+    }
+}
+
+void Green::savePdf(const QString &name) {
+    QByteArray pdf;
+    worker.run([&](Engine &e) { pdf = e.output("pdf"); });
+    writeBytes(name, pdf);
+    message("PDF сохранён");
+}
+
+void Green::previewWorkbook() {
+    int total = 0;
+    worker.run([&](Engine &e) { total = e.request({{"op", "pages"}}).toInt(); });
+    if (total < 1)
+        throw QString("В книге нет страниц для печати.");
+    QDialog dialog(this);
+    dialog.setWindowTitle("Предварительный просмотр книги");
+    dialog.resize(QSize(900, 800).boundedTo(screen()->availableGeometry().size()));
+    auto box = new QVBoxLayout(&dialog);
+    auto area = new QScrollArea;
+    auto page = new QLabel;
+    area->setWidget(page);
+    area->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
+    box->addWidget(area);
+    auto controls = row(nullptr, 8);
+    box->addLayout(controls);
+    auto prev = new QPushButton("Назад"), next = new QPushButton("Далее");
+    auto save = new QPushButton(glyph("file-down", accent), "Сохранить PDF…");
+    auto done = new QPushButton("Закрыть");
+    auto number = new QSpinBox;
+    number->setRange(1, total);
+    number->setKeyboardTracking(false);
+    controls->addWidget(prev);
+    controls->addWidget(number);
+    controls->addWidget(new QLabel(QString("из %1").arg(total)));
+    controls->addWidget(next);
+    controls->addStretch();
+    controls->addWidget(save);
+    controls->addWidget(done);
+    int current = 1;
+    auto loadPage = [&](int n) {
+        QByteArray png;
+        worker.run([&](Engine &e) { png = e.output("png", n - 1); });
+        QPixmap image;
+        if (!image.loadFromData(png, "PNG"))
+            throw QString("Не удалось прочитать изображение страницы.");
+        page->setPixmap(image.scaledToWidth(qMin(image.width(), qMax(1, dialog.width() - 52)),
+                                            Qt::SmoothTransformation));
+        page->adjustSize();
+        area->verticalScrollBar()->setValue(0);
+        prev->setEnabled(n > 1);
+        next->setEnabled(n < total);
+        current = n;
+    };
+    connect(number, QOverload<int>::of(&QSpinBox::valueChanged), &dialog, [&](int n) {
+        if (!attempt([&] { loadPage(n); })) {
+            QSignalBlocker guard(number);
+            number->setValue(current);
+        }
+    });
+    connect(prev, &QPushButton::clicked, number, &QSpinBox::stepDown);
+    connect(next, &QPushButton::clicked, number, &QSpinBox::stepUp);
+    connect(done, &QPushButton::clicked, &dialog, &QDialog::accept);
+    connect(save, &QPushButton::clicked, &dialog, [this] {
+        attempt([this] {
+            auto name = destination("pdf");
+            if (!name.isEmpty())
+                savePdf(name);
+        });
+    });
+    loadPage(1);
+    dialog.exec();
+}
+
+void Green::searchBar() {
+    auto line = row(findBar, 6);
+    line->setContentsMargins(10, 4, 10, 4);
+    findTerm->addAction(glyph("search", accent), QLineEdit::LeadingPosition);
+    findTerm->setPlaceholderText("Найти на листе");
+    findTerm->setClearButtonEnabled(true);
+    line->addWidget(findTerm, 1);
+    button(line, "chevron-up", "Найти предыдущее (Shift+Enter)", [this] { findCell(true); });
+    button(line, "chevron-down", "Найти следующее (Enter)", [this] { findCell(false); });
+    line->addWidget(includeFormulas);
+    line->addWidget(exact);
+    line->addWidget(matchCase);
+    auto closeFind = [this] {
+        findBar->hide();
+        grid->setFocus();
+    };
+    button(line, "x", "Закрыть поиск (Esc)", closeFind);
+    connect(findTerm, &QLineEdit::returnPressed, this, [this] { attempt([this] { findCell(false); }); });
+    auto escape = new QShortcut(Qt::Key_Escape, findBar);
+    escape->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escape, &QShortcut::activated, this, closeFind);
+    auto previous = new QShortcut(QKeySequence("Shift+Return"), findTerm);
+    previous->setContext(Qt::WidgetShortcut);
+    connect(previous, &QShortcut::activated, this, [this] { attempt([this] { findCell(true); }); });
+    shortcut(QKeySequence::Find, [this] { openSearch(); });
+    body->addWidget(findBar);
+    findBar->hide();
+}
+
 void Green::formulaBar() {
     auto bar = new QWidget;
     bar->setObjectName("formulaBar");
@@ -574,7 +946,7 @@ void Green::formulaBar() {
     line->setContentsMargins(10, 3, 10, 4);
     location->setFixedWidth(110);
     location->setAlignment(Qt::AlignCenter);
-    location->setToolTip("Перейти к ячейке (Ctrl+G)");
+    location->setToolTip("Ячейка или диапазон, например B2:D10 (Ctrl+G)");
     line->addWidget(location);
     auto cancel = [this] {
         if (!returnToFormula())
@@ -595,7 +967,7 @@ void Green::formulaBar() {
     auto fx = new QLabel("ƒx");
     fx->setStyleSheet("font: italic bold 18px 'Liberation Serif'; color:#107354; padding:0 7px;");
     line->addWidget(fx);
-    formula->setPlaceholderText("Введите значение или формулу, например =SUM(A1:A10)");
+    formula->setPlaceholderText("Введите значение или формулу, например =СУММ(A1:A10)");
     line->addWidget(formula, 1);
     connect(location, &QLineEdit::returnPressed, this, [this] { goTo(); });
     grid->bind(formula);
@@ -668,6 +1040,9 @@ void Green::gridSetup() {
     grid->horizontalHeader()->setResizeContentsPrecision(60);
     grid->verticalHeader()->setResizeContentsPrecision(16);
     grid->setContextMenuPolicy(Qt::CustomContextMenu);
+    grid->fill = [this](QRect source, QRect target) {
+        attempt([&] { extend(source, target); });
+    };
     cells->write = [this](int r, int c, Array m) { return write(r, c, m); };
     cells->report = [this](QString error) { message(error); };
     connect(grid, &QTableView::customContextMenuRequested, this, [this](QPoint p) {
@@ -685,6 +1060,8 @@ void Green::gridSetup() {
                        [this] { attempt([this] { paste("values"); }); });
         pasteOptions(menu.addMenu("Специальная вставка"));
         menu.addSeparator();
+        menu.addAction("Заполнить вниз\tCtrl+D", [this] { attempt([this] { fillSelection(true); }); });
+        menu.addAction("Заполнить вправо\tCtrl+R", [this] { attempt([this] { fillSelection(false); }); });
         menu.addAction(glyph("eraser"), "Очистить значения", [this] { attempt([this] { clearRange(); }); });
         menu.exec(grid->viewport()->mapToGlobal(p));
     });
@@ -702,11 +1079,32 @@ void Green::gridSetup() {
     key(QKeySequence::Italic, [this] { italic->click(); });
     key(QKeySequence::Underline, [this] { underline->click(); });
     key(QKeySequence("Alt+="), [this] { aggregate("SUM"); });
+    key(QKeySequence("Ctrl+D"), [this] { fillSelection(true); });
+    key(QKeySequence("Ctrl+R"), [this] { fillSelection(false); });
+    for (int direction : {Qt::Key_Home, Qt::Key_End, Qt::Key_Left, Qt::Key_Right, Qt::Key_Up, Qt::Key_Down}) {
+        key(QKeySequence(Qt::CTRL | direction), [this, direction] { jump(direction, false); });
+        key(QKeySequence(Qt::CTRL | Qt::SHIFT | direction), [this, direction] { jump(direction, true); });
+    }
+    key(QKeySequence("Ctrl+`"), [this] { showFormulas->click(); });
+    shortcut(QKeySequence("Ctrl+PgUp"), [this] {
+        if (sheets->currentIndex() > 0)
+            sheets->setCurrentIndex(sheets->currentIndex() - 1);
+    });
+    shortcut(QKeySequence("Ctrl+PgDown"), [this] {
+        if (sheets->currentIndex() + 1 < sheets->count())
+            sheets->setCurrentIndex(sheets->currentIndex() + 1);
+    });
+    shortcut(QKeySequence("Shift+F11"), [this] {
+        if (commitPending())
+            addSheet();
+    });
     stats.setSingleShot(true);
     connect(&stats, &QTimer::timeout, this, [this] { summarize(); });
     connect(grid->selectionModel(), &QItemSelectionModel::currentChanged, this, [this] { sync(); });
-    connect(grid->selectionModel(), &QItemSelectionModel::selectionChanged, this,
-            [this] { stats.start(120); });
+    connect(grid->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        grid->viewport()->update();
+        stats.start(120);
+    });
     body->addWidget(grid, 1);
     auto bottom = new QWidget;
     bottom->setObjectName("sheetBar");
@@ -722,10 +1120,34 @@ void Green::gridSetup() {
     button(line, "plus", "Добавить лист", [this] { addSheet(); });
     line->addStretch();
     connect(sheets, &QTabBar::currentChanged, this, [this](int i) { switchSheet(i); });
+    connect(sheets, &QTabBar::tabBarDoubleClicked, this, [this](int i) {
+        auto name = sheets->tabData(i).toString();
+        if (i >= 0)
+            attempt([&] { promptRename(name); });
+    });
+    sheets->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(sheets, &QTabBar::customContextMenuRequested, this, [this](QPoint p) {
+        int i = sheets->tabAt(p);
+        if (i < 0)
+            return;
+        const auto name = sheets->tabData(i).toString();
+        QMenu menu(this);
+        menu.addAction(glyph("sheet"), "Переименовать…",
+                       [this, name] { attempt([&] { promptRename(name); }); });
+        menu.addAction(glyph("plus"), "Добавить лист…", [this] {
+            attempt([this] {
+                if (commitPending())
+                    addSheet();
+            });
+        });
+        menu.exec(sheets->mapToGlobal(p));
+    });
     body->addWidget(bottom);
 }
 
 void Green::tools() {
+    fileAction("printer", "Предварительный просмотр…", QKeySequence::Print, [this] { printWorkbook(true); });
+    fileAction("file-down", "Экспорт в PDF…", {}, [this] { printWorkbook(false); });
     auto home = tab("Главная");
     pasteOptions(clipboardGroup(home, [this] { paste(); }, [this] { copy(true); }, [this] { copy(); }));
     auto font = group(home, "Шрифт");
@@ -784,10 +1206,30 @@ void Green::tools() {
     numbers->addItem("Процентный", 9);
     numbers->addItem("Проценты, 0,00", 10);
     numbers->addItem("Дата", 14);
+    numbers->addItem("Время", 21);
+    numbers->addItem("Дата и время", 22);
+    numbers->addItem("Длительность", 46);
+    numbers->addItem("Экспоненциальный", 11);
+    numbers->addItem("Текстовый", 49);
+    numbers->addItem("Другой формат…", -1);
     numbers->setFixedWidth(156);
     number->addWidget(numbers);
-    connect(numbers, QOverload<int>::of(&QComboBox::activated), this,
-            [this] { attempt([this] { style("number_format", numbers->currentData().toInt()); }); });
+    connect(numbers, QOverload<int>::of(&QComboBox::activated), this, [this] {
+        attempt([this] {
+            int id = numbers->currentData().toInt();
+            if (id >= 0)
+                return style("number_format", id);
+            auto idx = grid->currentIndex();
+            auto fmt = cells->sheet.format(idx.row(), idx.column());
+            bool ok = false;
+            auto code = QInputDialog::getText(this, "Числовой формат", "Код формата Excel",
+                                              QLineEdit::Normal, fmt["number_format_code"].toString("#,##0.00"),
+                                              &ok);
+            if (ok && !code.trimmed().isEmpty())
+                style("number_format_code", code);
+        });
+        sync();
+    });
     line = row();
     number->addLayout(line);
     button(line, "hash", "Числовой формат", [this] { style("number_format", 4); });
@@ -815,7 +1257,14 @@ void Green::tools() {
         },
         true);
     button(group(home, "Вычисления"), "sigma", "Автосумма", [this] { aggregate("SUM"); }, true);
-    button(group(home, "Правка"), "eraser", "Очистить", [this] { clearRange(); }, true);
+    auto edits = row();
+    group(home, "Правка")->addLayout(edits);
+    auto fill = column();
+    edits->addLayout(fill);
+    button(fill, "chevron-down", "Заполнить вниз (Ctrl+D)", [this] { fillSelection(true); });
+    button(fill, "columns-3", "Заполнить вправо (Ctrl+R)", [this] { fillSelection(false); });
+    button(edits, "eraser", "Очистить", [this] { clearRange(); }, true);
+    button(edits, "search", "Найти", [this] { openSearch(); }, true);
     button(group(home, "Книга"), "sheet", "Новый лист", [this] { addSheet(); }, true);
 
     auto formulas = tab("Формулы");
@@ -830,6 +1279,13 @@ void Green::tools() {
     fn("Чисел", "COUNT", "hash");
     fn("Минимум", "MIN", "chevron-down");
     fn("Максимум", "MAX", "chevron-up");
+    showFormulas = button(
+        group(formulas, "Проверка"), "square-function", "Показать формулы",
+        [this] {
+            cells->showFormulas = showFormulas->isChecked();
+            grid->viewport()->update();
+        },
+        true, true);
     auto sheet = tab("Разметка");
     auto dimensions = group(sheet, "Размеры в файле");
     line = row();
@@ -885,6 +1341,17 @@ void Green::tools() {
     });
     auto view = tab("Вид");
     viewGroup(view);
+    auto panes = row();
+    group(view, "Закрепление областей")->addLayout(panes);
+    button(panes, "table-2", "По выделению", [this] {
+        auto current = grid->currentIndex();
+        if (current.row() == 0 && current.column() == 0)
+            throw QString("Выберите ячейку ниже или правее закрепляемой области.");
+        freeze(current.row(), current.column());
+    }, true);
+    button(panes, "rows-3", "Верхняя строка", [this] { freeze(1, 0); }, true);
+    button(panes, "columns-3", "Первый столбец", [this] { freeze(0, 1); }, true);
+    button(panes, "x", "Снять закрепление", [this] { freeze(0, 0); }, true);
     button(
         group(view, "Показать"), "grid-3x3", "Сетка", [this] { grid->setShowGrid(!grid->showGrid()); }, true,
         true)

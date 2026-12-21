@@ -10,12 +10,16 @@ using Array = QJsonArray;
 class Engine {
     std::unique_ptr<RoHandle, decltype(&ro_destroy_v1)> handle{ro_create_v1(), ro_destroy_v1};
     QByteArray call(int op, const Obj &body);
+    QByteArray callBytes(int op, const QByteArray &input);
 
 public:
     QJsonValue request(const Obj &command);
     Obj file(const Obj &command);
     QByteArray output(const QString &format, int page = 0);
+    static QStringList extensions(bool word);
+    static bool requiresImport(const QString &path);
     Obj open(const QString &path, const QString &format);
+    void openBytes(const QByteArray &document);
     void save(const QString &path);
 };
 
