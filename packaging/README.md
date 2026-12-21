@@ -16,9 +16,9 @@ sh packaging/check-rpm.sh target/rpm/RPMS/x86_64/*.rpm
 
 При передаче `CARGO_TARGET_DIR` укажите соответствующий каталог `release` вторым аргументом `bundle.py`. Пакет собирается из проверенных бинарных файлов. Имя архива и версия в spec должны соответствовать версии в Cargo.toml. Подпись пакета автоматически не создаётся.
 
-## Сборка настольных редакторов alpha.10
+## Сборка настольных редакторов alpha.11
 
-Общий RPM с Blue и Green собирается из тега `v0.1.0-alpha.10`. Пакет по первому рецепту содержит только ядро. Для поставки с графическими приложениями выполните в корне исходников следующие команды.
+Общий RPM с Blue и Green собирается из тега `v0.1.0-alpha.11`. Пакет по первому рецепту содержит только ядро. Для поставки с графическими приложениями выполните в корне исходников следующие команды.
 
 ```sh
 sh packaging/alt104.sh
@@ -44,7 +44,9 @@ sh desktop/test.sh
 ```sh
 docker build -t office-build -f packaging/p10.Dockerfile packaging
 bash packaging/desktop-ci.sh
-bash packaging/artifacts.sh
+python3 -m venv target/fixtures
+target/fixtures/bin/python -m pip install openpyxl==3.1.5
+PYTHON=target/fixtures/bin/python bash packaging/artifacts.sh
 ```
 
 При сборке образа APT выбирает пакеты по подписанному репозиторию Альт. Загрузчик получает RPM по HTTPS и передаёт их APT для установки. Для самих тестов сеть отключена. Результаты для публикации появятся в `target/artifacts`. Запускайте сборку из чистого дерева общего релиза. Ветка редактора содержит только свой интерфейс.

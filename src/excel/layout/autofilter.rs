@@ -422,6 +422,18 @@ fn adjust_rows(
     Ok(manual)
 }
 
+fn mask_xml(rejected: &BTreeSet<u32>, manual: &BTreeSet<u32>) -> String {
+    let mut tag = format!("<!--{OWN}");
+    for row in rejected {
+        if manual.contains(row) {
+            tag.push('m');
+        }
+        tag += &format!("{row},");
+    }
+    tag += "-->";
+    tag
+}
+
 fn filter_xml(
     rect: Rect,
     filters: &[Filter],
@@ -447,14 +459,7 @@ fn filter_xml(
         s += "</filters></filterColumn>";
     }
     if !filters.is_empty() {
-        s += &format!("<!--{OWN}");
-        for r in rejected {
-            if manual.contains(r) {
-                s.push('m');
-            }
-            s += &format!("{r},");
-        }
-        s += "-->";
+        s += &mask_xml(rejected, manual);
     }
     s += "</autoFilter>";
     s
@@ -575,6 +580,12 @@ fn database_name(xml: &str, sheet: &str, old: Option<Rect>, next: Option<Rect>) 
     }
 }
 
+fn preserve_hidden(row: Node<'_, '_>) -> bool {
+    row.has_attribute("outlineLevel")
+        || row.has_attribute("collapsed")
+        || row.has_attribute("customHeight")
+}
+
 fn managed_rows(
     old: Option<State>,
     data: Node<'_, '_>,
@@ -594,10 +605,7 @@ fn managed_rows(
             // original criteria. Never unhide collapsed outline groups.
             let mut rows = excluded(data, s.rect, &s.filters, shared)?;
             for row in data.children().filter(|n| n.has_tag_name("row")) {
-                if row.has_attribute("outlineLevel")
-                    || row.has_attribute("collapsed")
-                    || row.has_attribute("customHeight")
-                {
+                if preserve_hidden(row) {
                     rows.remove(&row_id(row)?);
                 }
             }
@@ -613,23 +621,55 @@ pub(in crate::excel) fn filtered_rows(
     root: Node<'_, '_>,
     filter: Node<'_, '_>,
     zip: &mut package::Archive<'_>,
-) -> Result<BTreeSet<u32>> {
+) -> Result<(BTreeSet<u32>, String)> {
     let data = require(root, "sheetData")?;
     let old = state(filter)?;
+    let imported = old.rejected.is_none();
     let managed = match old.rejected {
         Some(rows) => rows,
         None => excluded(data, old.rect, &old.filters, &strings(zip)?)?,
     };
     let mut filtered = BTreeSet::new();
+    let mut manual = BTreeSet::new();
     for row in data.children().filter(|n| n.has_tag_name("row")) {
         if flag(row.attribute("hidden"))? {
             let id = row_id(row)?;
             if managed.contains(&id) {
                 filtered.insert(id);
+                if imported && preserve_hidden(row) {
+                    manual.insert(id);
+                }
             }
         }
     }
-    Ok(filtered)
+    // Snapshot the inferred mask before any edits. If the criteria value
+    // changes while a row is filtered out, reopening must still recognize
+    // the row as filtered. Preserve the producer's original rule verbatim.
+    let original = if imported {
+        append(filter, &mask_xml(&filtered, &manual), None)?
+    } else {
+        source(filter).to_owned()
+    };
+    Ok((filtered, original))
+}
+
+// Workbooks without visibility-dependent formulas do not use the calculation
+// projection. Check these while the sheet XML is already available for access
+// validation, once before the first write. Leave advanced rules untouched.
+pub(in crate::excel) fn needs_mask(xml: &str) -> bool {
+    xml.contains("filterColumn") && !xml.contains(OWN)
+}
+
+pub(in crate::excel) fn snapshot_import(
+    root: Node<'_, '_>,
+    zip: &mut package::Archive<'_>,
+) -> Option<String> {
+    let filter = child(root, "autoFilter")?;
+    child(filter, "filterColumn")?;
+    let (_, tag) = filtered_rows(root, filter, zip).ok()?;
+    let mut xml = root.document().input_text().to_owned();
+    xml.replace_range(filter.range(), &tag);
+    Some(xml)
 }
 
 // A total on a different sheet can refer to this filter. In addition to

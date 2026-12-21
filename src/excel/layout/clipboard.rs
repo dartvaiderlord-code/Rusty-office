@@ -1,6 +1,6 @@
 //! Numeric style IDs are workbook-local. Keep the exact IDs when the style
 //! table matches, otherwise import the supported, validated formatting subset.
-pub(super) mod references;
+pub(in crate::excel) mod references;
 
 use super::*;
 use crate::{excel, recovery::digest};

@@ -145,7 +145,7 @@ pub(in crate::excel::layout) fn protected_end(bytes: &[u8], start: usize) -> Res
     Err(invalid("unclosed formula string or reference"))
 }
 
-pub(super) fn translate(expr: &str, from: Address, to: Address) -> Result<String> {
+pub(in crate::excel) fn translate(expr: &str, from: Address, to: Address) -> Result<String> {
     if from == to {
         return Ok(expr.to_owned());
     }

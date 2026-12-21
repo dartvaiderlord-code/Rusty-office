@@ -54,4 +54,14 @@ JSON
 "$office" make-template "$work/filtered.xlsx" "$work/filtered.xltx"
 "$office" from-template "$work/filtered.xltx" "$work/report.xlsx"
 
+"$office" edit "$work/patched.docx" "$work/review.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[{"op":"patch_comment","paragraph":1,"from":"Сроки поставок на июль","start":0,"end":5,"id":1,"text":"Уточнить дату","author":"Анна"}]}
+JSON
+"$office" edit "$work/review.docx" "$work/no-note.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[{"op":"patch_comment","paragraph":1,"from":"Сроки поставок на июль","start":0,"end":5,"id":1,"expected_text":"Уточнить дату","text":null}]}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/sorted.xlsx" - >/dev/null <<'JSON'
+{"op":"sort_range","sheet":"Заказы","range":"A1:D3","column":2,"header":true,"descending":false}
+JSON
+
 dotnet run --project scripts/validate-ooxml -c Release -- "$work"/*.docx "$work"/*.xlsx "$work"/*.dotx "$work"/*.xltx "$@"

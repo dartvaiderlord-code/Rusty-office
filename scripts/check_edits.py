@@ -71,6 +71,76 @@ def make_document(path, workbook):
     doc.save(path)
 
 
+def check_review(binary, root, source):
+    draft, accepted = root / "Примечание.docx", root / "После проверки.docx"
+    paragraph = "Итого 📦 <А & Б>"
+    note = {"op": "patch_comment", "paragraph": 0, "from": paragraph,
+            "start": 6, "end": 7, "id": 15, "text": "Проверить & сверить", "author": "Борис"}
+    request(binary, source, {"op": "word", "edits": [note]}, draft)
+    check_parts(source, draft, {"word/document.xml", "word/comments.xml"},
+                ("word/media/", "word/embeddings/", "word/comments.xml", "word/header"))
+    edited = docx.Document(draft)
+    assert edited.paragraphs[0].text == paragraph
+    assert edited.comments.get(15).text == note["text"]
+    assert edited.comments.get(15).author == note["author"]
+    assert len(edited.comments) == 2
+    p = edited.paragraphs[0]._p
+    assert len(p.xpath('./w:commentRangeStart[@w:id="15"]')) == 1
+    assert len(p.xpath('./w:commentRangeEnd[@w:id="15"]')) == 1
+    assert len(p.xpath('./w:r/w:commentReference[@w:id="15"]')) == 1
+    assert p.xpath('./w:commentRangeStart[@w:id="15"]/following-sibling::w:r[1]/w:t/text()') == ["📦"]
+    deletion = {**note, "text": None, "expected_text": note["text"]}
+    del deletion["author"]
+    request(binary, draft, {"op": "word", "edits": [{**deletion, "expected_text": "changed"}]},
+            accepted, reject=True)
+    request(binary, draft, {"op": "word", "edits": [deletion]}, accepted)
+    check_parts(draft, accepted, {"word/document.xml", "word/comments.xml"}, ("word/embeddings/",))
+    after = docx.Document(accepted)
+    assert after.paragraphs[0].text == paragraph and after.paragraphs[0].runs[0].bold
+    assert [comment.text for comment in after.comments] == ["Сверить накладную"]
+    assert not after.paragraphs[0]._p.xpath('.//w:commentReference')
+    print("DOCX added and removed a comment on an emoji, preserved existing comment and parts OK")
+
+
+def check_sort(binary, root):
+    source, output = root / "Строки.xlsx", root / "Сортировка.xlsx"
+    book = openpyxl.Workbook()
+    tab = book.active
+    tab.title = "Sales"
+    tab.append(["Order", "Units", "Rate", "Total"])
+    items = [("Иван", 42, 3), ("Мария", 8, 2), ("Юлия", 8, 12), ("Лев", 5, 15)]
+    for row, (name, count, rate) in enumerate(items, 2):
+        tab.append([name, count, rate])
+        tab.cell(row, 2).number_format = "00000"
+        tab.cell(row, 1).font = Font(name="Arial", bold=name == "Юлия")
+        tab.cell(row, 6, f"Fixed {row}")
+    book.save(source)
+    raw = source.read_bytes()
+    formula = {"op": "excel", "edits": [
+        {"sheet": "Sales", "at": "D2",
+         "values": [[{"formula": f"=$B{r}*C{r}"}] for r in range(2, 6)]},
+        {"sheet": "Sales", "at": "F6", "values": [[{"formula": "=D2+D3"}]]}
+    ]}
+    original = root / "Суммы.xlsx"
+    request(binary, source, formula, original)
+    sort = {"op": "sort_range", "sheet": "Sales", "range": "A1:D5",
+            "column": 2, "descending": False, "header": True}
+    request(binary, original, {**sort, "revision": 99}, output, reject=True)
+    request(binary, original, sort, output)
+    tab = openpyxl.load_workbook(output).active
+    totals = openpyxl.load_workbook(output, data_only=True).active
+    assert tab["A1"].value == "Order" and source.read_bytes() == raw
+    for row, (name, count, rate) in enumerate(sorted(items, key=lambda x: x[1]), 2):
+        assert tab.cell(row, 1).value == name, (row, tab.cell(row, 1).value)
+        assert bool(tab.cell(row, 1).font.bold) == (name == "Юлия")
+        assert tab.cell(row, 2).number_format == "00000" and tab.cell(row, 2).value == count
+        assert tab.cell(row, 4).value == f"=$B{row}*C{row}"
+        assert tab.cell(row, 6).value == f"Fixed {row}"
+        assert totals.cell(row, 4).value == count * rate, (row, totals.cell(row, 4).value)
+    assert totals["F6"].value == 91, totals["F6"].value
+    print("XLSX stable sort, cell styles, relative references, totals and adjacent cells OK")
+
+
 def check_word(binary, root, workbook):
     source, output = root / "письмо.docx", root / "копия.docx"
     make_document(source, workbook)
@@ -98,6 +168,7 @@ def check_word(binary, root, workbook):
     assert edited.sections[0].header.paragraphs[0].text == "Отдел снабжения"
     assert len(edited.inline_shapes) == 1
     assert [comment.text for comment in edited.comments] == ["Сверить накладную"]
+    check_review(binary, root, output)
     # Insert another inline image between two styled runs. Preserve the
     # existing drawing, comments, header, and the embedded workbook.
     inserted = root / "иллюстрация.docx"
@@ -278,3 +349,4 @@ if __name__ == "__main__":
         folder = Path(temp)
         check_word(executable, folder, check_excel(executable, folder))
         check_filter(executable, folder)
+        check_sort(executable, folder)

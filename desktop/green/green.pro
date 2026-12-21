@@ -10,3 +10,6 @@ HEADERS += conditional.h
 HEADERS += filter_dialog.h
 SOURCES += validation.cpp
 HEADERS += validation.h
+HEADERS += sort_dialog.h
+HEADERS += charts.h
+SOURCES += charts.cpp chart_view.cpp

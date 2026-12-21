@@ -1,9 +1,11 @@
 #include "office.h"
 #include "sheet.h"
+#include "charts.h"
 
 #include "grid.h"
 #include "navigation.h"
 #include "filter_dialog.h"
+#include "sort_dialog.h"
 
 static QString reference(const QItemSelectionRange &range) {
     return address(range.top(), range.left()) + ":" + address(range.bottom(), range.right());
@@ -24,6 +26,7 @@ class Green : public OfficeWindow {
     QComboBox *family = nullptr;
     QComboBox *points = new QComboBox, *numbers = new QComboBox;
     QToolButton *bold, *italic, *underline, *showFormulas;
+    QToolButton *sortAscending, *sortDescending;
     QToolButton *toggleFilters, *chooseValues, *resetFilters, *repeatFilters;
     QLabel *recalcNotice = new QLabel("Пересчитайте книгу в Excel. Результаты формул, включая массивы и промежуточные итоги, могут отсутствовать или устареть.");
     QTimer stats;
@@ -164,12 +167,67 @@ class Green : public OfficeWindow {
             others.append(replacement);
         setFilter(area, others);
     }
+    void applySort(QRect area, int column, bool header, bool descending) {
+        if (cells->locked)
+            throw QString("Сортировка на этом листе запрещена.");
+        const int rows = area.height() - int(header);
+        if (!area.isValid() || area.left() < 0 || area.top() < 0 || area.bottom() >= Rows ||
+            area.right() >= Columns || column < area.left() || column > area.right() ||
+            rows < 2 || qint64(area.width()) * rows > 100000)
+            throw QString("Проверьте диапазон и столбец сортировки.");
+        if (filterMasksRows)
+            throw QString("Сначала снимите условия фильтра на вкладке «Данные».");
+        if (grid->filterArea.isValid() && grid->filterArea.intersects(area) &&
+            (header ? area : area.adjusted(0, -1, 0, 0)) != grid->filterArea)
+            throw QString("Выберите весь диапазон фильтра с заголовками или снимите фильтр.");
+        for (int r = area.top() + int(header); r <= area.bottom(); ++r)
+            if (grid->isRowHidden(r))
+                throw QString("В диапазоне есть скрытые строки. Покажите их перед сортировкой.");
+        for (auto v : cells->sheet.layout["merges"].toArray()) {
+            auto pair = v.toString().split(':');
+            if (pair.size() == 2 && QRect(position(pair.first()), position(pair.last())).intersects(area))
+                throw QString("Сначала разделите объединённые ячейки в диапазоне сортировки.");
+        }
+        const auto ref = SortDialog::reference(area);
+        change({{"op", "sort_range"}, {"sheet", cells->sheet.name}, {"range", ref},
+                {"column", column + 1}, {"header", header}, {"descending", descending}});
+        auto cursor = cells->index(area.top() + int(header), column);
+        grid->selectionModel()->setCurrentIndex(cursor, QItemSelectionModel::NoUpdate);
+        grid->selectionModel()->select(QItemSelection(cells->index(area.top(), area.left()),
+                                                     cells->index(area.bottom(), area.right())),
+                                       QItemSelectionModel::ClearAndSelect);
+        grid->scrollTo(cursor);
+        message(QString("Диапазон %1 отсортирован по столбцу %2").arg(ref, columnName(column)));
+    }
+    void sortRange(bool descending) {
+        if (!commitPending() || cells->locked)
+            return;
+        if (filterMasksRows)
+            throw QString("Сначала снимите условия фильтра на вкладке «Данные».");
+        const auto selected = selection();
+        if (!selected.isValid())
+            throw QString("Выберите данные для сортировки.");
+        QRect area(QPoint(selected.left(), selected.top()), QPoint(selected.right(), selected.bottom()));
+        const auto &index = indexForSheet();
+        if (area.width() == 1 && area.height() == 1) {
+            const auto origin = area.topLeft();
+            if (grid->filterArea.contains(origin))
+                area = grid->filterArea;
+            else
+                worker.run([&](Engine &) { area = index.region(origin); });
+        }
+        SortDialog dialog(this, index, area, grid->currentIndex().column(), descending);
+        if (dialog.exec() == QDialog::Accepted)
+            applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending());
+    }
     void updateInfo(const Obj &value) {
         info = value;
         undoButton->setEnabled(info["can_undo"].toBool());
         redoButton->setEnabled(info["can_redo"].toBool());
         cells->locked = info["read_only"].toBool() || cells->sheet.layout["protected"].toBool();
         updateFilters();
+        sortAscending->setEnabled(!cells->locked);
+        sortDescending->setEnabled(!cells->locked);
         recalcNotice->setVisible(info["requires_excel_recalc"].toBool());
         replaceOne->setEnabled(!cells->locked);
         replaceAll->setEnabled(!cells->locked);
@@ -632,6 +690,16 @@ class Green : public OfficeWindow {
         findTerm->setFocus();
         findTerm->selectAll();
     }
+    QBitArray hiddenRows() const {
+        if (!grid->verticalHeader()->sectionsHidden())
+            return {};
+        // Copy the visibility mask before handing search to the worker.
+        QBitArray hidden(Rows);
+        for (int r : customRows)
+            if (grid->isRowHidden(r))
+                hidden.setBit(r);
+        return hidden;
+    }
     void findCell(bool backwards) {
         if (findTerm->text().isEmpty()) {
             findTerm->setFocus();
@@ -641,7 +709,7 @@ class Green : public OfficeWindow {
         const auto pos = indexForSheet().find({idx.column(), idx.row()}, findTerm->text(), backwards,
                                               includeFormulas->isChecked(), exact->isChecked(),
                                               matchCase->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive,
-                                              replaceBar->isVisible());
+                                              replaceBar->isVisible(), hiddenRows());
         if (pos.x() < 0) {
             message("Совпадений на этом листе нет");
             return;
@@ -666,16 +734,19 @@ class Green : public OfficeWindow {
         const auto &index = indexForSheet();
         Array edits;
         QPoint next(-1, -1);
+        const auto hidden = hiddenRows();
         worker.run([&](Engine &) {
-            edits = index.replacements(sheet, current, term, replacement, all, whole, sensitivity);
+            edits = index.replacements(sheet, current, term, replacement, all, whole, sensitivity, hidden);
             if (!all)
-                next = index.find(current, term, false, false, whole, sensitivity, true);
+                next = index.find(current, term, false, false, whole, sensitivity, true, hidden);
         });
         if (!edits.isEmpty()) {
             change({{"op", "excel"}, {"edits", edits}});
-            message(QString("Изменено ячеек — %1").arg(edits.size()));
+            message(QString("Изменено ячеек — %1").arg(edits.size()) +
+                    (hidden.isEmpty() ? QString() : ". Скрытые строки пропущены."));
         } else if (next.x() < 0 || next == current) {
-            message("Нет текстовых ячеек для замены");
+            message(hidden.isEmpty() ? "Нет текстовых ячеек для замены"
+                                     : "В видимых строках нет текстовых ячеек для замены");
         } else {
             message("Найдено совпадение. Нажмите «Заменить», чтобы изменить эту ячейку.");
         }
@@ -775,6 +846,18 @@ class Green : public OfficeWindow {
         worker.run([&](Engine &e) { content = e.request(request).toObject(); });
         return content;
     }
+    // A dense paste cannot skip hidden rows without changing the mapping
+    // of relative references. Check the actual footprint before any write.
+    void requireVisibleRows(int first, int count) const {
+        if (first < 0 || count < 0 || first > Rows - count)
+            throw QString("Диапазон выходит за пределы листа.");
+        if (!grid->verticalHeader()->sectionsHidden())
+            return;
+        for (int r = first; r < first + count; ++r)
+            if (grid->isRowHidden(r))
+                throw QString("Строка %1 скрыта. Снимите условия фильтра или выберите непрерывный "
+                              "диапазон видимых строк. Изменения не внесены.").arg(r + 1);
+    }
     // Keep source cells outside the write. Repeating the block in Rust makes
     // the whole gesture a single undo step, without touching the clipboard.
     void extend(QRect source, QRect target) {
@@ -783,6 +866,8 @@ class Green : public OfficeWindow {
         if (qint64(target.width()) * target.height() > 100000 ||
             qint64(source.width()) * source.height() > 100000)
             throw QString("За один раз можно заполнить до 100 000 ячеек.");
+        requireVisibleRows(source.top(), source.height());
+        requireVisibleRows(target.top(), target.height());
         const auto all = source.united(target);
         for (auto ref : cells->sheet.layout["merges"].toArray()) {
             const auto parts = ref.toString().split(':');
@@ -947,7 +1032,9 @@ class Green : public OfficeWindow {
             const bool cut = clip["cut"].toBool();
             const bool modern = content["origin"].isString();
             if (mode == "input" || (mode.isEmpty() && cut && !modern)) {
-                write(area.top(), area.left(), clip["input"].toArray());
+                auto input = clip["input"].toArray();
+                requireVisibleRows(area.top(), input.size());
+                write(area.top(), area.left(), input);
                 return;
             }
             if (mode.isEmpty()) {
@@ -968,7 +1055,9 @@ class Green : public OfficeWindow {
                 if (qint64(area.height()) * area.width() > 100000)
                     throw QString("За один раз можно вставить до 100 000 ячеек.");
                 content["fill"] = Obj{{"rows", area.height()}, {"columns", area.width()}};
+                height = area.height();
             }
+            requireVisibleRows(area.top(), height);
             change({{"op", "paste_range"},
                     {"sheet", cells->sheet.name},
                     {"at", at},
@@ -981,6 +1070,7 @@ class Green : public OfficeWindow {
         if (data->hasHtml() && mode != "input" && (mode != "values" || !data->hasText())) {
             auto content = htmlCells(data->html(), mode == "values");
             if (!content.isEmpty()) {
+                requireVisibleRows(area.top(), content["values"].toArray().size());
                 change({{"op", "paste_range"},
                         {"sheet", cells->sheet.name},
                         {"at", at},
@@ -994,11 +1084,12 @@ class Green : public OfficeWindow {
         auto text = data->text();
         if (text.isEmpty())
             return;
+        text.replace("\r\n", "\n").replace('\r', '\n');
+        requireVisibleRows(area.top(), text.count('\n') + int(!text.endsWith('\n')));
         if (mode == "values") {
             change({{"op", "paste_tsv"}, {"sheet", cells->sheet.name}, {"at", at}, {"text", text}});
             return;
         }
-        text.replace("\r\n", "\n");
         if (text.endsWith('\n'))
             text.chop(1);
         auto lines = text.split('\n');
@@ -1064,6 +1155,7 @@ public:
         gridSetup();
     }
     friend class GreenTest;
+    friend class GreenSortTest;
 };
 // Do not retain consent past a single modal preview or export. Page requests
 // within the dialog share the PDF cached by the Rust rendering session.
@@ -1583,6 +1675,12 @@ void Green::tools() {
         },
         true, true);
     auto data = tab("Данные");
+    auto sortLine = row();
+    group(data, "Сортировка")->addLayout(sortLine);
+    sortAscending = button(sortLine, "arrow-down-a-z", "По возрастанию", [this] { sortRange(false); }, true);
+    sortDescending = button(sortLine, "arrow-up-z-a", "По убыванию", [this] { sortRange(true); }, true);
+    sortAscending->setToolTip("Сортировать диапазон от А до Я или от меньшего к большему");
+    sortDescending->setToolTip("Сортировать диапазон от Я до А или от большего к меньшему");
     auto filterLine = row();
     group(data, "Фильтр по столбцам")->addLayout(filterLine);
     toggleFilters = button(filterLine, "green-filter", "Фильтр", [this] { toggleFilter(); }, true, true);
@@ -1653,6 +1751,10 @@ void Green::tools() {
     });
     auto view = tab("Вид");
     viewGroup(view);
+    button(group(view, "Объекты листа"), "green-chart", "Диаграммы", [this] {
+        if (commitPending())
+            SheetCharts::show(this, worker, cells->sheet.name);
+    }, true);
     auto panes = row();
     group(view, "Закрепление областей")->addLayout(panes);
     button(panes, "table-2", "По выделению", [this] {

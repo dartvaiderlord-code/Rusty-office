@@ -1,6 +1,7 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
 mod arrays;
 mod compat;
+mod sort;
 mod visibility;
 pub(crate) use arrays::requires_excel_recalc;
 pub mod layout;
@@ -154,7 +155,7 @@ pub(crate) fn open(format: Format, data: Arc<[u8]>) -> Result<Book> {
 impl Book {
     pub(crate) fn authored_bytes(&self, data: &[u8]) -> Result<Vec<u8>> {
         if self.visibility.is_some() {
-            visibility::refresh(&self.workbook, None, data)
+            Ok(visibility::refresh(&self.workbook, None, data)?.bytes)
         } else {
             Ok(self.workbook.to_preserved_xlsx_bytes()?.bytes)
         }
@@ -162,7 +163,8 @@ impl Book {
 
     pub(crate) fn filter_caches(&self, before: &Self, data: Arc<[u8]>) -> Result<Arc<[u8]>> {
         if self.visibility.is_some() || before.visibility.is_some() {
-            return Ok(visibility::refresh(&self.workbook, Some(&before.workbook), &data)?.into());
+            let refreshed = visibility::refresh(&self.workbook, Some(&before.workbook), &data)?;
+            return Ok(refreshed.bytes.into());
         }
         Ok(data)
     }
@@ -387,15 +389,16 @@ fn inject(data: &[u8], formulas: Formulas) -> Result<Vec<u8>> {
 // Check each edited sheet once per loaded model. A layout change, undo or
 // redo reloads the package and invalidates the cache.
 impl Book {
-    fn check_access(&mut self, data: &[u8], edits: &[Edit]) -> Result<()> {
+    fn check_access(&mut self, data: &[u8], edits: &[Edit]) -> Result<Option<Arc<[u8]>>> {
         if edits
             .iter()
             .all(|e| self.editable_sheets.contains(&e.sheet))
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut zip = ZipArchive::new(Cursor::new(data))?;
         let paths = sheets(&mut zip)?;
+        let mut updates = HashMap::new();
         for edit in edits {
             if self.editable_sheets.contains(&edit.sheet) {
                 continue;
@@ -406,7 +409,8 @@ impl Book {
             let xml = package::xml(&mut zip, path, 128 << 20)?;
             // Fast path for large ordinary sheets. A literal in a text cell
             // only triggers XML inspection and cannot disable editing.
-            if xml.contains("sheetProtection") {
+            let imported = self.visibility.is_none() && layout::autofilter::needs_mask(&xml);
+            if imported || xml.contains("sheetProtection") {
                 let doc = roxmltree::Document::parse(&xml)?;
                 let root = doc.root_element();
                 if root.children().any(|n| {
@@ -415,10 +419,19 @@ impl Book {
                 }) {
                     return Err(invalid("protected worksheet"));
                 }
+                if imported
+                    && let Some(marked) = layout::autofilter::snapshot_import(root, &mut zip)
+                {
+                    updates.insert(path.clone(), marked);
+                }
             }
             self.editable_sheets.insert(edit.sheet.clone());
         }
-        Ok(())
+        if updates.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(package::patch(data, updates)?.into()))
+        }
     }
 }
 
@@ -428,7 +441,15 @@ pub(crate) fn apply(
     mut model: Box<Book>,
     edits: &[Edit],
 ) -> Result<(Box<Book>, Vec<u8>, Calculation)> {
-    model.check_access(data, edits)?;
+    let marked = model.check_access(data, edits)?;
+    if let Some(source) = &marked {
+        // Only the first edit of an imported list needs a new preserving
+        // source. Further edits reuse it, including the recorded row mask.
+        let mut next = open(format, source.clone())?;
+        next.editable_sheets = std::mem::take(&mut model.editable_sheets);
+        *model = next;
+    }
+    let data = marked.as_deref().unwrap_or(data);
     let book = &mut model.workbook;
     if let Some(view) = &model.visibility {
         *book = load(view.private.clone())?;
@@ -455,7 +476,7 @@ pub(crate) fn apply(
         *book = next;
         result = book.to_preserved_xlsx_bytes()?;
     }
-    let report = Calculation {
+    let mut report = Calculation {
         formulas: result.formula_cells,
         errors: result.summary.errors,
         requires_excel_recalc: false,
@@ -471,7 +492,9 @@ pub(crate) fn apply(
         view.private = result.bytes.into();
         let data = view.restore(&view.private)?;
         view.hydrate(book)?;
-        visibility::refresh(book, None, &data)?
+        let refreshed = visibility::refresh(book, None, &data)?;
+        report.errors = refreshed.errors;
+        refreshed.bytes
     } else {
         result.bytes
     };
@@ -481,6 +504,9 @@ pub(crate) fn apply(
     } else {
         workbook_type(&bytes, format)?
     };
+    if model.visibility.is_some() {
+        report.requires_excel_recalc = requires_excel_recalc(&output)?;
+    }
     model.array_views.clear();
     Ok((model, output, report))
 }

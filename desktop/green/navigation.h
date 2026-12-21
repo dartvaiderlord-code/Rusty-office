@@ -136,6 +136,30 @@ public:
         return {};
     }
 
+    // Look for adjacent columns over the same records before sorting.
+    // Sorting one field alone would silently separate it from each record.
+    QRect expandColumns(QRect area) const {
+        if (!area.isValid())
+            return {};
+        QBitArray used(Columns);
+        auto first = std::lower_bound(occupied.cbegin(), occupied.cend(), area.top(),
+                                      [](const Entry &e, int row) { return e.at.y() < row; });
+        for (auto it = first; it != occupied.cend() && it->at.y() <= area.bottom(); ++it)
+            used.setBit(it->at.x());
+        while (area.left() > 0 && used.testBit(area.left() - 1))
+            area.setLeft(area.left() - 1);
+        while (area.right() + 1 < Columns && used.testBit(area.right() + 1))
+            area.setRight(area.right() + 1);
+        return area;
+    }
+
+    QString heading(int row, int column) const {
+        const auto id = key({column, row});
+        const auto it = std::lower_bound(occupied.cbegin(), occupied.cend(), id,
+                                         [](const Entry &e, qint64 k) { return key(e.at) < k; });
+        return it != occupied.cend() && key(it->at) == id ? it->value.simplified().left(64) : QString();
+    }
+
     struct Choice {
         QString raw, label;
         bool number = false;
@@ -216,11 +240,11 @@ public:
     }
 
     QPoint find(QPoint from, const QString &term, bool backwards, bool formulas, bool exact,
-                Qt::CaseSensitivity sensitivity, bool textOnly = false) const {
+                Qt::CaseSensitivity sensitivity, bool textOnly = false, const QBitArray &hidden = {}) const {
         QPoint wrapped(-1, -1);
         for (int i = 0; i < occupied.size(); ++i) {
             const auto &entry = occupied.at(backwards ? occupied.size() - i - 1 : i);
-            if (textOnly && !entry.text)
+            if ((textOnly && !entry.text) || (!hidden.isEmpty() && hidden.testBit(entry.at.y())))
                 continue;
             const auto &text = formulas && !entry.formula.isEmpty() ? entry.formula : entry.value;
             if (exact ? text.compare(term, sensitivity) != 0 : !text.contains(term, sensitivity))
@@ -236,13 +260,14 @@ public:
     // Build sparse edits before changing the workbook. Never round-trip
     // intervening cells or pass replacement strings through formula parsing.
     Array replacements(const QString &sheet, QPoint current, const QString &term, const QString &replacement,
-                       bool all, bool exact, Qt::CaseSensitivity sensitivity) const {
+                       bool all, bool exact, Qt::CaseSensitivity sensitivity, const QBitArray &hidden = {}) const {
         Array edits;
         if (term.isEmpty())
             return edits;
         qint64 bytes = 0;
         for (const auto &entry : occupied) {
-            if (!entry.text || (!all && entry.at != current))
+            if (!entry.text || (!all && entry.at != current) ||
+                (!hidden.isEmpty() && hidden.testBit(entry.at.y())))
                 continue;
             const auto &text = entry.value;
             if (exact && text.size() != term.size())
