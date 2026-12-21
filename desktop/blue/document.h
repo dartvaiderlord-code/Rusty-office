@@ -41,7 +41,18 @@ struct WordData {
 
 WordData readWord(Engine &engine, const QString &path);
 void displayWord(QTextDocument *document, const WordData &data);
-Array wordEdits(QTextDocument *document, const Obj &metadata);
+struct WordDraft {
+    struct Picture {
+        int paragraph, run;
+        QSize extent;
+        QImage image;
+    };
+    Array edits;
+    QVector<Picture> pictures;
+    Array encodedPictures() const;
+};
+WordDraft wordEdits(QTextDocument *document, const Obj &metadata);
+QImage loadPictureFile(const QString &path);
 QTextTableFormat tableStyle();
 
 Obj documentPage(QTextDocument *document);

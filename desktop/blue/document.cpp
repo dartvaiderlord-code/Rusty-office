@@ -63,6 +63,31 @@ namespace {
 const QString relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const QString strictRelNs = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 
+QImage decodePicture(QByteArray &bytes, qint64 &pixelsLeft, bool orient) {
+    QByteArray codec;
+    if (bytes.startsWith("\x89PNG\r\n\x1a\n"))
+        codec = "png";
+    else if (bytes.startsWith("\xff\xd8\xff"))
+        codec = "jpeg";
+    else
+        return {};
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer, codec);
+    reader.setAutoDetectImageFormat(false);
+    auto size = reader.size();
+    qint64 pixels = qint64(size.width()) * size.height();
+    if (size.isEmpty() || size.width() > 4096 || size.height() > 4096 ||
+        pixels > 8'000'000 || pixels > pixelsLeft)
+        return {};
+    pixelsLeft -= pixels;
+    reader.setAutoTransform(orient);
+    auto image = reader.read();
+    if (image.isNull() || (image.size() != size && (!orient || image.size() != size.transposed())))
+        return {};
+    return image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+}
+
 // Decode in the worker. Never hand a file name or producer-supplied URL to
 // Qt. Only package-local pictures in the main document story are supported.
 class InlinePictures {
@@ -85,27 +110,10 @@ class InlinePictures {
             return -1;
         }
         bytesLeft -= bytes.size();
-        QByteArray codec;
-        if (bytes.startsWith("\x89PNG\r\n\x1a\n"))
-            codec = "png";
-        else if (bytes.startsWith("\xff\xd8\xff"))
-            codec = "jpeg";
-        else
+        auto image = decodePicture(bytes, pixelsLeft, false);
+        if (image.isNull())
             return -1;
-        QBuffer buffer(&bytes);
-        buffer.open(QIODevice::ReadOnly);
-        QImageReader reader(&buffer, codec);
-        reader.setAutoDetectImageFormat(false);
-        auto size = reader.size();
-        qint64 pixels = qint64(size.width()) * size.height();
-        if (size.isEmpty() || size.width() > 4096 || size.height() > 4096 ||
-            pixels > 8'000'000 || pixels > pixelsLeft)
-            return -1;
-        pixelsLeft -= pixels;
-        auto image = reader.read();
-        if (image.isNull() || image.size() != size)
-            return -1;
-        images.append(image.convertToFormat(QImage::Format_ARGB32_Premultiplied));
+        images.append(image);
         return loaded[path] = images.size() - 1;
     }
 
@@ -183,6 +191,50 @@ QString imageName(int index) {
     return QString("blue-picture:/%1").arg(index);
 }
 } // namespace
+
+QImage loadPictureFile(const QString &path) {
+    QFile file(path);
+    if (!QFileInfo(path).isFile() || !file.open(QIODevice::ReadOnly))
+        throw QString("Не удалось открыть выбранный рисунок.");
+    auto bytes = file.read((8 << 20) + 1);
+    if (file.error() != QFileDevice::NoError || bytes.size() > (8 << 20) || !file.atEnd())
+        throw QString("Не удалось прочитать файл. Допустимый размер рисунка — до 8 МиБ.");
+    qint64 pixels = 8'000'000;
+    auto image = decodePicture(bytes, pixels, true);
+    if (image.isNull())
+        throw QString("Выберите PNG или JPEG до 8 мегапикселей и не более 4096 пикселей по каждой стороне.");
+    return image;
+}
+
+Array WordDraft::encodedPictures() const {
+    Array result;
+    if (pictures.size() > 256)
+        throw QString("В одном документе можно сохранить до 256 рисунков.");
+    qint64 pixels = 0;
+    int bytes = 0;
+    for (const auto &item : pictures) {
+        const auto &image = item.image;
+        pixels += qint64(image.width()) * image.height();
+        if (pixels > 20'000'000)
+            throw QString("Суммарное разрешение рисунков превышает 20 мегапикселей.");
+        QByteArray png;
+        QBuffer buffer(&png);
+        // Only encode pixels. Drop any file-specific metadata, paths and
+        // orientation tags (orientation has already been applied on import).
+        QImage view(image.constBits(), image.width(), image.height(), image.bytesPerLine(), image.format());
+        if (!buffer.open(QIODevice::WriteOnly) || image.isNull() || !view.save(&buffer, "PNG"))
+            throw QString("Не удалось записать рисунок в PNG. Изменения остались в редакторе.");
+        if (png.size() > (8 << 20))
+            throw QString("После преобразования в PNG рисунок превышает 8 МиБ. Выберите меньший файл.");
+        bytes += png.size();
+        if (bytes > (32 << 20))
+            throw QString("Суммарный размер рисунков в PNG превышает 32 МиБ.");
+        result.append(Obj{{"paragraph", item.paragraph}, {"run", item.run},
+                          {"width_px", item.extent.width()}, {"height_px", item.extent.height()},
+                          {"png", QString::fromLatin1(png.toBase64())}});
+    }
+    return result;
+}
 
 WordData readWord(Engine &engine, const QString &path) {
     WordData data;
@@ -438,11 +490,13 @@ Obj fontInfo(QTextCharFormat fmt) {
     return font;
 }
 
-// Send the entire snapshot as one transaction, never one kernel call per key.
-Array wordEdits(QTextDocument *doc, const Obj &metadata) {
+// Collect on the GUI thread. All PNG encoding and the two-step build run
+// on a disposable worker handle before any save to disk.
+WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
     auto setup = documentPage(doc);
     bool numbers = setup.take("page_numbers").toBool();
-    Array edits;
+    WordDraft draft;
+    auto &edits = draft.edits;
     for (QString key : {"header", "footer"}) {
         const auto text = setup.take(key).toString(metadata[key].toString());
         if (!text.isEmpty())
@@ -462,6 +516,8 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
                     auto cell = table->cellAt(i, j);
                     auto range = cell.firstCursorPosition();
                     range.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+                    if (range.selectedText().contains(QChar::ObjectReplacementCharacter))
+                        throw QString("Перенесите рисунки и уравнения за пределы таблицы перед сохранением.");
                     cells.append(range.selectedText().replace(QChar::ParagraphSeparator, '\n'));
                 }
                 rows.append(cells);
@@ -477,14 +533,28 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
                        : align & Qt::AlignJustify ? "justify"
                                                   : "left";
         bool numbered = block.textList() != nullptr;
-        bool first = true;
+        bool first = true, hasMath = false;
+        int runs = 0, initialPictures = draft.pictures.size();
         for (auto f = block.begin(); !f.atEnd(); ++f) {
             auto frag = f.fragment();
-            if (frag.charFormat().isImageFormat())
+            if (frag.charFormat().isImageFormat()) {
+                auto image = frag.charFormat().toImageFormat();
+                if (!image.name().startsWith("blue-picture:/") ||
+                    frag.text().count(QChar::ObjectReplacementCharacter) != frag.length())
+                    throw QString("Рисунок не поддерживается. Изменения остались в редакторе.");
+                auto resource = doc->resource(QTextDocument::ImageResource, QUrl(image.name()));
+                auto pixels = resource.value<QImage>();
+                if (pixels.isNull())
+                    throw QString("Рисунок недоступен. Изменения остались в редакторе.");
+                for (int n = 0; n < frag.length(); ++n)
+                    draft.pictures.append(WordDraft::Picture{index, runs,
+                        QSize(qMax(1, qRound(image.width())), qMax(1, qRound(image.height()))), pixels});
                 continue;
+            }
             auto text = frag.text().replace(QChar::LineSeparator, '\n');
             if (equations::isEquation(frag.charFormat()) &&
                 text.contains(QChar::ObjectReplacementCharacter)) {
+                hasMath = true;
                 if (first) {
                     bool newPage = fmt.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore;
                     edits.append(
@@ -500,6 +570,7 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
                 }
                 continue;
             }
+            ++runs;
             auto font = fontInfo(frag.charFormat());
             if (first && numbered) {
                 edits.append(
@@ -518,6 +589,8 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
                 edits.append(Obj{{"op", "append_run"}, {"paragraph", index}, {"text", text}, {"font", font}});
             first = false;
         }
+        if (hasMath && draft.pictures.size() != initialPictures)
+            throw QString("Разместите рисунок и уравнение в разных абзацах.");
         bool newPage = fmt.pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore;
         if (first)
             edits.append(Obj{{"op", "paragraph"}, {"text", ""}, {"align", side}, {"new_page", newPage}});
@@ -549,7 +622,7 @@ Array wordEdits(QTextDocument *doc, const Obj &metadata) {
             edits.append(Obj{{"op", "paragraph_format"}, {"paragraph", index}, {"format", format}});
         ++index;
     }
-    return edits;
+    return draft;
 }
 
 int paragraph::level(const QString &style) {

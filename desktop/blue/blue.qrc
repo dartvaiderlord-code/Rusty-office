@@ -1,1 +1,4 @@
-<RCC><qresource prefix="/"><file alias="app.svg">rusty-office-blue.svg</file></qresource></RCC>
+<RCC><qresource prefix="/">
+  <file alias="app.svg">rusty-office-blue.svg</file>
+  <file alias="icons/blue-picture.svg">picture.svg</file>
+</qresource></RCC>

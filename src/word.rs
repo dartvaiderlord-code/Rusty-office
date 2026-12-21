@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod equations;
 mod format;
 pub mod pages;
+pub mod pictures;
 mod preserve;
 use crate::{Result, invalid, namespaces, package};
 pub use format::{ParagraphFormat, Script};

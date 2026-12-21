@@ -41,6 +41,11 @@ class TextEditor : public QTextEdit {
         return QTextEdit::createMimeDataFromSelection();
     }
     void mouseDoubleClickEvent(QMouseEvent *event) override {
+        auto picture = pictureAt(cursorForPosition(event->pos()));
+        if (!isReadOnly() && !picture.isNull()) {
+            resizePicture(picture);
+            return;
+        }
         auto found = equations::nearby(cursorForPosition(event->pos()));
         if (!isReadOnly() && !found.isNull() && editEquation) {
             editEquation(found);
@@ -208,6 +213,49 @@ public:
     int currentPage() const {
         return 1 + qMax(0, cursorRect().center().y() + verticalScrollBar()->value()) / pageHeight;
     }
+    QSize pictureArea() const {
+        auto frame = document()->rootFrame()->frameFormat();
+        int w = viewport()->width() - qCeil(frame.leftMargin() + frame.rightMargin()) - 4;
+        int h = pageHeight - qCeil(frame.topMargin() + frame.bottomMargin()) - 12;
+        return {qBound(1, w, 3200), qBound(1, h, 3200)};
+    }
+    static QTextCursor pictureAt(QTextCursor cursor) {
+        auto doc = cursor.document();
+        int at = cursor.position();
+        for (int pos : {at, at - 1}) {
+            if (pos < 0 || pos >= doc->characterCount() - 1 ||
+                doc->characterAt(pos) != QChar::ObjectReplacementCharacter)
+                continue;
+            cursor.setPosition(pos);
+            cursor.setPosition(pos + 1, QTextCursor::KeepAnchor);
+            if (cursor.charFormat().isImageFormat())
+                return cursor;
+        }
+        return {};
+    }
+    void resizePicture(QTextCursor cursor) {
+        if (isReadOnly() || cursor.isNull())
+            return;
+        auto image = cursor.charFormat().toImageFormat();
+        if (image.width() <= 0 || image.height() <= 0)
+            return;
+        const double ratio = image.height() / image.width();
+        auto area = pictureArea();
+        int max = qMax(1, qMin(area.width(), qFloor(area.height() / ratio)));
+        bool ok = false;
+        // The text editor lives inside a zoomed QGraphicsProxyWidget. Keep
+        // the modal dialog on the desktop, independent of document zoom.
+        int width = QInputDialog::getInt(QApplication::activeWindow(), "Размер рисунка",
+                                         "Ширина в пикселях с сохранением пропорций",
+                                         qMin(max, qRound(image.width())), 1, max, 1, &ok);
+        if (!ok)
+            return;
+        image.setWidth(width);
+        image.setHeight(qMax(1, qRound(width * ratio)));
+        cursor.setCharFormat(image);
+        setTextCursor(cursor);
+        setFocus();
+    }
     void tableActions(QMenu *menu, QTextCursor cursor) {
         auto table = cursor.currentTable();
         if (!table || isReadOnly())
@@ -260,6 +308,10 @@ public:
     QMenu *buildMenu(QPoint pos) {
         auto menu = createStandardContextMenu(pos);
         tableActions(menu, cursorForPosition(pos));
+        auto picture = pictureAt(cursorForPosition(pos));
+        if (!isReadOnly() && !picture.isNull())
+            menu->addAction(glyph("scaling"), "Размер рисунка…", this,
+                            [this, picture] { resizePicture(picture); });
         auto found = equations::nearby(cursorForPosition(pos));
         if (!isReadOnly() && !found.isNull() && editEquation)
             menu->addAction("Изменить уравнение…", this, [this, found] { editEquation(found); });
@@ -379,6 +431,7 @@ class Blue : public OfficeWindow {
     Obj metadata;
     QByteArray hash;
     bool imported = false;
+    qint64 picturePixels = 0;
     std::optional<WordSnapshot> source;
     QWidget *findBar = new QWidget;
     QLineEdit *needle = new QLineEdit;
@@ -408,7 +461,9 @@ class Blue : public OfficeWindow {
         });
         hash = data.hash;
         metadata = data.info;
-        metadata["has_inline_images"] = !data.images.isEmpty();
+        picturePixels = 0;
+        for (const auto &image : data.images)
+            picturePixels += qint64(image.width()) * image.height();
         imported = !name.isEmpty();
         edit->setReadOnly(metadata["read_only"].toBool());
         displayWord(edit->document(), data);
@@ -735,9 +790,11 @@ class Blue : public OfficeWindow {
     }
     // Work on a second engine so failed edits, previews and unsuccessful writes
     // never mutate the last saved package, including its non-displayed parts.
-    void build(Engine &engine, const Array &edits) {
+    void build(Engine &engine, const WordDraft &draft) {
         engine.open({}, "docx");
-        engine.request({{"op", "word"}, {"edits", edits}});
+        engine.request({{"op", "word"}, {"edits", draft.edits}});
+        if (!draft.pictures.isEmpty())
+            engine.request({{"op", "insert_pictures"}, {"pictures", draft.encodedPictures()}});
     }
     void patch(Engine &engine, Engine &current, const Array &edits) {
         engine.openBytes(current.output("original"));
@@ -794,8 +851,9 @@ class Blue : public OfficeWindow {
                     throw QString("Эти правки требуют упрощённой копии. Выберите «Сохранить как» и новое имя.");
                 if (QMessageBox::warning(this, "Упрощённая копия",
                                          "Blue не может сохранить эти правки в исходной разметке. "
-                                         "В копии могут пропасть рисунки, поля, примечания, исправления "
-                                         "и оформление ячеек. Создать упрощённую копию?",
+                                         "Рисунки, видимые в тексте, будут записаны как PNG. Плавающие "
+                                         "и скрытые рисунки, поля, примечания, исправления и оформление "
+                                         "ячеек могут пропасть. Создать упрощённую копию?",
                                          QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel)
                     != QMessageBox::Yes)
                     throw QString("Сохранение отменено. Правки остались в редакторе.");
@@ -813,20 +871,19 @@ class Blue : public OfficeWindow {
             showComments();
         }
         imported = false;
-        warning->setVisible(preserved || metadata["has_inline_images"].toBool());
+        warning->setVisible(preserved);
         if (preserved)
             warning->setText("Сохранена копия с исходной разметкой. В редакторе видны не все объекты.");
-        else if (metadata["has_inline_images"].toBool())
-            warning->setText("Упрощённая копия записана без рисунков. Они могут оставаться видны до закрытия документа.");
         edit->document()->setModified(false);
     }
-    QByteArray render(const QString &format, int page = 0) {
-        QByteArray data;
+    // Page count and raster/PDF export must use exactly the same projection.
+    void withOutput(const std::function<void(Engine &)> &use) {
         if (!modified) {
-            worker.run([&](Engine &current) { data = current.output(format, page); });
-            return data;
+            worker.run(use);
+            return;
         }
         if (source) {
+            bool rendered = false;
             auto changes = source->changes(WordSnapshot(edit->document()));
             if (changes)
                 worker.run([&](Engine &current) {
@@ -836,18 +893,23 @@ class Blue : public OfficeWindow {
                     } catch (const QString &) {
                         return;
                     }
-                    data = temp.output(format, page);
+                    use(temp);
+                    rendered = true;
                 });
-            if (!data.isEmpty())
-                return data;
-            warning->setText("Упрощённый вывод. Рисунки, поля и часть оформления могут отсутствовать.");
+            if (rendered)
+                return;
+            warning->setText("Упрощённый вывод. Плавающие рисунки, поля и часть оформления могут отсутствовать.");
         }
-        const auto edits = wordEdits(edit->document(), metadata);
+        const auto draft = wordEdits(edit->document(), metadata);
         worker.run([&](Engine &) {
             Engine temp;
-            build(temp, edits);
-            data = temp.output(format, page);
+            build(temp, draft);
+            use(temp);
         });
+    }
+    QByteArray render(const QString &format, int page = 0) {
+        QByteArray data;
+        withOutput([&](Engine &doc) { data = doc.output(format, page); });
         return data;
     }
     void preview() {
@@ -869,14 +931,8 @@ class Blue : public OfficeWindow {
         line->addWidget(info);
         line->addWidget(next);
         line->addStretch();
-        auto edits = modified ? wordEdits(edit->document(), metadata) : Array{};
         int index = 0, total = 0;
-        worker.run([&](Engine &current) {
-            Engine temp;
-            if (!edits.isEmpty())
-                build(temp, edits);
-            total = (edits.isEmpty() ? current : temp).request({{"op", "pages"}}).toInt();
-        });
+        withOutput([&](Engine &doc) { total = doc.request({{"op", "pages"}}).toInt(); });
         auto showPage = [&](int n) {
             QPixmap image;
             if (!image.loadFromData(render("png", n)))
@@ -968,6 +1024,10 @@ class Blue : public OfficeWindow {
             return;
         if (cursor.currentTable() || cursor.hasComplexSelection())
             throw QString("Уравнения доступны в основном тексте вне таблицы.");
+        auto block = cursor.block();
+        for (auto f = block.begin(); !f.atEnd(); ++f)
+            if (f.fragment().charFormat().isImageFormat())
+                throw QString("Разместите рисунок и уравнение в разных абзацах.");
         QString source = cursor.selectedText();
         if (source == QString(QChar::ObjectReplacementCharacter) &&
             equations::isEquation(cursor.charFormat()))
@@ -981,6 +1041,59 @@ class Blue : public OfficeWindow {
             paper->reveal();
         }
         paper->focusEditor();
+    }
+    void picture(QString filename = {}) {
+        if (edit->isReadOnly())
+            return;
+        auto cursor = edit->textCursor();
+        if (metadata["format"] != "docx")
+            throw QString("Вставка рисунков доступна в DOCX.");
+        if (cursor.currentTable() || cursor.currentList() || cursor.hasComplexSelection() ||
+            cursor.document()->findBlock(cursor.selectionStart()) !=
+                cursor.document()->findBlock(cursor.selectionEnd()))
+            throw QString("Выберите место внутри одного обычного абзаца вне таблицы и списка.");
+        auto block = cursor.block();
+        for (auto f = block.begin(); !f.atEnd(); ++f)
+            if (equations::isEquation(f.fragment().charFormat()))
+                throw QString("Разместите рисунок и уравнение в разных абзацах.");
+        if (filename.isEmpty())
+            filename = QFileDialog::getOpenFileName(this, "Вставить рисунок", {},
+                                                    "Рисунки (*.png *.jpg *.jpeg *.PNG *.JPG *.JPEG)");
+        if (filename.isEmpty())
+            return;
+
+        auto draft = wordEdits(edit->document(), metadata);
+        QImage image;
+        worker.run([&](Engine &) {
+            image = loadPictureFile(filename);
+            // Deleting an object doesn't release its resource until the undo
+            // history is discarded. Also bound this retained memory.
+            if (picturePixels + qint64(image.width()) * image.height() > 40'000'000)
+                throw QString("В памяти редактора слишком много рисунков. Сохраните документ и откройте его снова.");
+            auto pending = draft;
+            pending.pictures.append(WordDraft::Picture{0, 0, image.size(), image});
+            pending.encodedPictures();
+        });
+        auto size = image.size();
+        auto area = edit->pictureArea();
+        if (size.width() > area.width() || size.height() > area.height())
+            size.scale(area, Qt::KeepAspectRatio);
+
+        QTextImageFormat format;
+        format.setName("blue-picture:/" + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        format.setWidth(qMax(1, size.width()));
+        format.setHeight(qMax(1, size.height()));
+        edit->document()->addResource(QTextDocument::ImageResource, QUrl(format.name()), image);
+        picturePixels += qint64(image.width()) * image.height();
+        auto previous = cursor.charFormat();
+        cursor.beginEditBlock();
+        cursor.removeSelectedText();
+        cursor.insertImage(format);
+        cursor.endEditBlock();
+        cursor.setCharFormat(previous.isImageFormat() ? QTextCharFormat() : previous);
+        edit->setTextCursor(cursor);
+        paper->focusEditor();
+        paper->reveal();
     }
     void table() {
         if (edit->isReadOnly() || edit->textCursor().currentTable())
@@ -1295,6 +1408,7 @@ class Blue : public OfficeWindow {
         auto newEquation = [this] { equation(edit->textCursor()); };
         button(group(insert, "Математика"), "sigma", "Уравнение", newEquation, true);
         shortcut(QKeySequence("Alt+="), newEquation);
+        button(group(insert, "Иллюстрации"), "blue-picture", "Рисунок", [this] { picture(); }, true);
         button(group(insert, "Таблицы"), "table-2", "Таблица", [this] { table(); }, true);
         button(
             group(insert, "Текст"), "calendar-days", "Дата",
