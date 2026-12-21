@@ -298,6 +298,7 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
                 if (para["equations"].toArray().isEmpty()) {
                     para["text"] = layout.value("text");
                     para["runs"] = layout.value("runs");
+                    para["comments"] = layout.value("comments");
                     if (!placements.isEmpty())
                         para["pictures"] = placements;
                 }
@@ -375,6 +376,11 @@ void displayWord(QTextDocument *doc, const WordData &data) {
     for (int i = 0; i < data.images.size(); ++i)
         doc->addResource(QTextDocument::ImageResource, QUrl(imageName(i)), data.images.at(i));
     QTextCursor c(doc);
+    QMap<int, Obj> notes;
+    for (auto item : data.info["comment_entries"].toArray()) {
+        const auto note = item.toObject();
+        notes.insert(note.value("id").toInt(-1), note);
+    }
     bool next = false;
     int tableIndex = 0;
     QTextList *list = nullptr;
@@ -504,6 +510,20 @@ void displayWord(QTextDocument *doc, const WordData &data) {
         }
         if (inserted)
             c.setPosition(end + inserted);
+        if (!inserted && c.block().position() == start && c.block().text() == text) {
+            for (auto item : block.value("comments").toArray()) {
+                const auto range = item.toObject();
+                auto note = notes.value(range["id"].toInt(-1));
+                if (note.isEmpty())
+                    continue;
+                auto anchor = c;
+                anchor.setPosition(start + range["start"].toInt());
+                anchor.setPosition(start + range["end"].toInt(), QTextCursor::KeepAnchor);
+                QTextCharFormat annotation;
+                annotation.setProperty(paragraph::Comment, note);
+                anchor.mergeCharFormat(annotation);
+            }
+        }
     }
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
@@ -574,6 +594,8 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
             continue;
         }
         auto block = it.currentBlock();
+        if (!patchComments({}, wordComments(block), index, block.text(), block.text(), draft.comments))
+            throw QString("У примечания должен быть один непрерывный фрагмент обычного текста.");
         if (!patchLinks({}, wordLinks(block), index, block.text(), draft.links))
             throw QString("Разместите ссылки в обычных абзацах без рисунков и уравнений.");
         auto fmt = block.blockFormat();

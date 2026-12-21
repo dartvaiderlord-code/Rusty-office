@@ -261,7 +261,9 @@ public:
         Style base = defaults;
         Obj direct;
         QString plain, target, linkId, linkedText, unlinkedText;
-        Array runs;
+        Array runs, comments;
+        int note = -1, noteStart = 0;
+        bool complexComments = false;
         bool started = false, inRun = false;
         int depth = 1;
         while (depth && !xml.atEnd()) {
@@ -278,7 +280,25 @@ public:
             ++depth;
             if (xml.namespaceUri() != ns)
                 continue;
-            if (allowLinks && depth == 2 && xml.name() == "hyperlink" &&
+            if (allowLinks && depth == 2 &&
+                (xml.name() == "commentRangeStart" || xml.name() == "commentRangeEnd")) {
+                bool ok = false;
+                int id = attr(xml, "id").toInt(&ok);
+                if (!ok || id < 0)
+                    complexComments = true;
+                else if (xml.name() == "commentRangeStart") {
+                    if (note >= 0)
+                        complexComments = true;
+                    note = id;
+                    noteStart = plain.size();
+                } else {
+                    if (id != note || noteStart == plain.size())
+                        complexComments = true;
+                    else
+                        comments.append(Obj{{"id", id}, {"start", noteStart}, {"end", plain.size()}});
+                    note = -1;
+                }
+            } else if (allowLinks && depth == 2 && xml.name() == "hyperlink" &&
                 attr(xml, "anchor").isEmpty() && attr(xml, "docLocation").isEmpty()) {
                 auto attrs = xml.attributes();
                 auto id = attrs.value("http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -341,7 +361,8 @@ public:
             inherit(base, direct.value("style").toString(normal));
             merge(base.paragraph, direct);
         }
-        return {{"runs", runs}, {"format", base.paragraph}, {"text", plain}};
+        return {{"runs", runs}, {"format", base.paragraph}, {"text", plain},
+                {"comments", !complexComments && note < 0 ? comments : Array{}}};
     }
 
     Array table(QXmlStreamReader &xml, const Array &rows) const {

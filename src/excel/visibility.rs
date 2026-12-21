@@ -50,7 +50,7 @@ impl Projection {
             if !filter.children().any(|n| element(n, "filterColumn")) {
                 continue;
             }
-            let rows = layout::autofilter::filtered_rows(root, filter, &mut zip)?;
+            let (rows, original) = layout::autofilter::filtered_rows(root, filter, &mut zip)?;
             let area = filter
                 .attribute("ref")
                 .ok_or_else(|| invalid("missing AutoFilter ref"))?;
@@ -66,7 +66,7 @@ impl Projection {
             filters.push(Filter {
                 sheet,
                 path,
-                original: xml[filter.range()].to_owned(),
+                original,
                 placeholder,
                 rows,
             });
@@ -128,9 +128,19 @@ impl Projection {
     }
 }
 
+pub(super) struct Refreshed {
+    pub bytes: Vec<u8>,
+    pub errors: usize,
+}
+
 // Visibility also changes ordinary dependents, e.g. =Sheet2!B7*2. Update
 // scalar formula caches without invoking a writer on the hydrated engine.
-pub(super) fn refresh(book: &Workbook, before: Option<&Workbook>, data: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn refresh(
+    book: &Workbook,
+    before: Option<&Workbook>,
+    data: &[u8],
+) -> Result<Refreshed> {
+    let mut errors = 0;
     let mut zip = ZipArchive::new(Cursor::new(data))?;
     let mut updates = HashMap::new();
     for (sheet, path) in sheets(&mut zip)? {
@@ -141,17 +151,23 @@ pub(super) fn refresh(book: &Workbook, before: Option<&Workbook>, data: &[u8]) -
             let Some(f) = cell.children().find(|&n| element(n, "f")) else {
                 continue;
             };
-            if !matches!(f.attribute("t"), None | Some("normal" | "shared")) {
-                continue;
-            }
             let address = cell
                 .attribute_node("r")
                 .ok_or_else(|| invalid("missing formula address"))?;
             let pos = Address::parse(address.value())?;
+            let current = book.get_value(&sheet, pos.row, pos.column);
+            // The preserving writer calculated without the filter mask.
+            // Count errors from the hydrated values, including dependents
+            // and formulas without a publishable scalar cache.
+            if matches!(&current, Some(Literal::Error(_))) {
+                errors += 1;
+            }
+            if !matches!(f.attribute("t"), None | Some("normal" | "shared")) {
+                continue;
+            }
             let Some(cache) = cell.children().find(|&n| element(n, "v")) else {
                 continue;
             };
-            let current = book.get_value(&sheet, pos.row, pos.column);
             // Do not materialize caches invalidated by deferred calculation
             // (e.g. unknown array coverage), or touch unrelated formulas.
             if before.is_some_and(|old| old.get_value(&sheet, pos.row, pos.column) == current) {
@@ -161,7 +177,13 @@ pub(super) fn refresh(book: &Workbook, before: Option<&Workbook>, data: &[u8]) -
                 Some(Literal::Number(n)) if n.is_finite() => ("n", n.to_string()),
                 Some(Literal::Int(n)) => ("n", n.to_string()),
                 Some(Literal::Boolean(b)) => ("b", u8::from(b).to_string()),
-                Some(Literal::Text(s)) if !s.chars().any(char::is_control) => ("str", s),
+                Some(Literal::Text(s))
+                    if !s
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
+                {
+                    ("str", s)
+                }
                 Some(Literal::Error(e)) => ("e", e.to_string()),
                 _ => continue,
             };
@@ -179,7 +201,9 @@ pub(super) fn refresh(book: &Workbook, before: Option<&Workbook>, data: &[u8]) -
                     .namespace()
                     .ok_or_else(|| invalid("missing formula namespace"))?;
                 let span = cache.range();
-                let escaped = quick_xml::escape::escape(&raw);
+                // XML normalizes literal CR to LF. Preserve carriage returns
+                // as character references and keep valid line breaks and tabs.
+                let escaped = quick_xml::escape::escape(&raw).replace('\r', "&#13;");
                 edits.push((span, format!(r#"<v xmlns="{ns}">{escaped}</v>"#)));
             }
         }
@@ -187,5 +211,8 @@ pub(super) fn refresh(book: &Workbook, before: Option<&Workbook>, data: &[u8]) -
             updates.insert(path, splice(&xml, edits)?);
         }
     }
-    package::patch(data, updates)
+    Ok(Refreshed {
+        bytes: package::patch(data, updates)?,
+        errors,
+    })
 }

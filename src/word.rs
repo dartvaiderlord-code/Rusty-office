@@ -139,6 +139,18 @@ pub struct FormatSpan {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Add, edit or remove a classic Word comment over a guarded range.
+    PatchComment {
+        paragraph: usize,
+        from: String,
+        start: usize,
+        end: usize,
+        id: Option<i32>,
+        author: Option<String>,
+        expected_text: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        text: Option<String>,
+    },
     /// Insert, retarget or remove a hyperlink after text and formatting.
     PatchLink {
         paragraph: usize,
@@ -379,7 +391,8 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
-            | Edit::PatchLink { .. } => unreachable!(),
+            | Edit::PatchLink { .. }
+            | Edit::PatchComment { .. } => unreachable!(),
             Edit::Paragraph {
                 text,
                 style,

@@ -8,8 +8,10 @@
             qFatal("Failed: %s (%d)", #expr, __LINE__);                                                      \
     } while (false)
 
+#include "sort_test.h"
 #include "conditional_test.h"
 #include "validation_test.h"
+#include "chart_test.h"
 
 static void checkNumberFormats() {
     using NumberFormat::display;
@@ -48,6 +50,7 @@ public:
     static void run(Green &win, const QString &examples) {
         checkNumberFormats();
         checkConditionalFormats();
+        checkSheetCharts();
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
         auto file = tmp.filePath("Заказы.xlsx");
@@ -619,6 +622,7 @@ public:
         win.toggleFilter();
         REQUIRE(win.filterInfo()["range"] == "B2:C6");
         qInfo() << "AutoFilter OK";
+        GreenSortTest::run(win, tmp);
         qInfo() << "Green OK";
     }
 };

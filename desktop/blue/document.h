@@ -10,7 +10,8 @@ enum Property {
     KeepNext,
     KeepTogether,
     WidowControl,
-    LinkId
+    LinkId,
+    Comment
 };
 int level(const QString &style);
 } // namespace paragraph
@@ -26,6 +27,13 @@ WordLinks wordLinks(const QTextBlock &block);
 bool patchLinks(const WordLinks &before, const WordLinks &after, int paragraph,
                 const QString &text, Array &edits);
 
+// Each run in an annotated range carries the same JSON record. This keeps
+// the label, author and text in the native character-format undo history.
+using WordComments = QMap<int, Obj>;
+WordComments wordComments(const QTextBlock &block);
+bool patchComments(const WordComments &before, const WordComments &after, int paragraph,
+                   const QString &oldText, const QString &text, Array &edits);
+
 // Qt creates empty paragraphs around tables. Track OOXML indices separately,
 // never infer them from the document's block numbers or the visible text.
 struct WordSnapshot {
@@ -40,6 +48,7 @@ struct WordSnapshot {
         QStringList pieces;
         QVector<QTextCharFormat> formats;
         WordLinks links;
+        WordComments comments;
     };
     Obj setup;
     QVector<Block> blocks;
@@ -62,7 +71,7 @@ struct WordDraft {
         QSize extent;
         QImage image;
     };
-    Array edits, cellFormats, links;
+    Array edits, cellFormats, links, comments;
     void formatCell(const QTextBlock &block, int table, int row, int column);
     QVector<Picture> pictures;
     Array encodedPictures() const;

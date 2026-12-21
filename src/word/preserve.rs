@@ -1,5 +1,6 @@
 //! Targeted text and formatting edits against the imported package. Never serialize the projected
 //! model back to disk: producer extensions and relationship IDs can be lost.
+mod comments;
 mod format;
 mod links;
 use super::Edit;
@@ -36,6 +37,7 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
             | Edit::PatchLink { .. }
+            | Edit::PatchComment { .. }
     )
 }
 
@@ -43,9 +45,14 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     let mut pending = HashMap::new();
     let mut formatting = HashMap::new();
     let mut links = false;
+    let mut comments = false;
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchComment { .. } => {
+                comments = true;
+                continue;
+            }
             Edit::PatchLink { .. } => {
                 links = true;
                 continue;
@@ -139,7 +146,14 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
         }
     }
     if links {
-        return links::apply(edited.as_deref().unwrap_or(bytes), strict, edits);
+        edited = Some(links::apply(
+            edited.as_deref().unwrap_or(bytes),
+            strict,
+            edits,
+        )?);
+    }
+    if comments {
+        return comments::apply(edited.as_deref().unwrap_or(bytes), strict, edits);
     }
     Ok(edited.unwrap_or_else(|| bytes.to_vec()))
 }

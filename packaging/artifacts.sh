@@ -12,7 +12,10 @@ cp target/desktop/test-blue/blue.png target/desktop/test-green/green.png "$out"
 "$cli" new-excel "$out/example-orders.xlsx" Заказы
 "$cli" edit "$out/example-orders.xlsx" "$out/example-orders.xlsx" examples/excel.json
 "$cli" edit "$out/example-orders.xlsx" "$out/example-orders.xlsx" examples/layout.json
+"$cli" new-word target/example-draft.docx examples/word.json
+"$cli" edit target/example-draft.docx "$out/example-review.docx" examples/review.json
+"${PYTHON:-python3}" scripts/chart_fixture.py "$out/example-charts.xlsx" --demo
 cd "$out"
-test "$(find . -maxdepth 1 -type f | wc -l)" = 7
+test "$(find . -maxdepth 1 -type f | wc -l)" = 9
 sha256sum *.zip *.tar.gz *.rpm *.png *.docx *.xlsx > SHA256SUMS.txt
 sha256sum --check SHA256SUMS.txt

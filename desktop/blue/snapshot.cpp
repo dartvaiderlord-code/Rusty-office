@@ -8,11 +8,13 @@ WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
         b.paragraph = block.blockFormat();
         b.defaultFont = block.charFormat();
         b.links = wordLinks(block);
+        b.comments = wordComments(block);
         if (auto list = block.textList())
             b.list = list->formatIndex();
         for (auto f = block.begin(); !f.atEnd(); ++f) {
             auto fragment = f.fragment();
             auto fmt = fragment.charFormat();
+            fmt.clearProperty(paragraph::Comment);
             if (!b.formats.isEmpty() && b.formats.last() == fmt)
                 b.pieces.last().append(fragment.text());
             else {
@@ -144,7 +146,8 @@ bool compare(const Block &a, const Block &b, Array &edits) {
     if (a.index != b.index || a.row != b.row || a.column != b.column || a.table != b.table ||
         a.cell != b.cell || a.list != b.list || a.multiple != b.multiple)
         return false;
-    if (a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces)
+    if (a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces &&
+        a.comments == b.comments)
         return true;
     if (a.index < 0 || a.multiple)
         return false;
@@ -217,6 +220,8 @@ bool compare(const Block &a, const Block &b, Array &edits) {
         options["from"] = QString(text).remove(QChar::ObjectReplacementCharacter);
         edits.append(options);
     }
+    if (!patchComments(a.comments, b.comments, cell ? -1 : a.index, from, text, edits))
+        return false;
     // Text edits with matching fragments keep their wrappers in place.
     // Never attempt to infer new hyperlink boundaries after reflowing runs.
     if (from != text && !a.links.isEmpty())
