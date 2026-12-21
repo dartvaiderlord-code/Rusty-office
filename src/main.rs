@@ -89,6 +89,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if matches!(
                 req,
                 Request::InsertPictures { .. }
+                    | Request::ShiftCells { .. }
+                    | Request::ReviewDecision { .. }
+                    | Request::TrackChange { .. }
+                    | Request::EditChart { .. }
+                    | Request::PivotTable { .. }
+                    | Request::RefreshPivot { .. }
+                    | Request::SortRange { .. }
                     | Request::AddSheet { .. }
                     | Request::RenameSheet { .. }
                     | Request::ChangeLayout { .. }

@@ -91,6 +91,16 @@ try {
     Set-FixtureContent $excelIn $excelOut '{"op":"excel","edits":[{"sheet":"Sales","at":"B2","values":[[7]]}]}'
     Set-FixtureContent $excelOut $sorted '{"op":"sort_range","sheet":"Sales","range":"A1:D3","column":2,"header":true,"descending":false}'
     Set-FixtureContent $sorted $filtered '{"op":"change_layout","sheet":"Sales","changes":[{"action":"auto_filter","range":"A1:D3","filters":[{"column":1,"values":["North"],"blank":false}]}]}'
+    $tracked = Join-Path $work 'tracked.docx'
+    $accepted = Join-Path $work 'accepted.docx'
+    $chart = Join-Path $work 'chart.xlsx'
+    $pivot = Join-Path $work 'pivot.xlsx'
+    $expanded = Join-Path $work 'expanded.xlsx'
+    Set-FixtureContent $wordIn $tracked '{"op":"track_change","change":{"paragraph":0,"from":"Order 310","start":6,"end":9,"text":"312","author":"Review"}}'
+    Set-FixtureContent $tracked $accepted '{"op":"review_decision","accept":true}'
+    Set-FixtureContent $excelOut $expanded '{"op":"shift_cells","sheet":"Sales","axis":"row","index":3,"count":2,"delete":false}'
+    Set-FixtureContent $excelOut $chart '{"op":"edit_chart","sheet":"Sales","chart":{"action":"create","kind":"column","title":"Orders","range":"A1:B3","anchor":"F1"}}'
+    Set-FixtureContent $excelOut $pivot '{"op":"pivot_table","pivot":{"sheet":"Sales","range":"A1:D3","target":"Summary","row":1,"value":2,"function":"sum"}}'
     if ($CheckCommands) {
         $value = Invoke-OfficeCli info $filtered | ConvertFrom-Json
         if ($value.result.sheets[0] -ne 'Sales') { throw 'Fixture did not round-trip.' }
@@ -112,6 +122,41 @@ try {
             $sheet.Range('A2').Value2 -ne 'South' -or !$sheet.Range('A2').EntireRow.Hidden -or
             $sheet.Range('A3').EntireRow.Hidden -or !$sheet.Range('A1').Font.Bold) {
             throw 'Unexpected values, filter, formula or styles after opening edited XLSX in Excel.'
+        }
+        $doc.Close(0)
+        $doc = $word.Documents.Open($tracked, $false, $true, $false)
+        if ($doc.Revisions.Count -lt 1 -or $doc.Revisions.Item(1).Author -ne 'Review') {
+            throw 'Missing tracked text change in Word.'
+        }
+        $doc.AcceptAllRevisions()
+        if ($doc.Content.Text.Trim() -ne 'Order 312') { throw 'Word accepted different text.' }
+        $doc.Close(0)
+        $doc = $word.Documents.Open($accepted, $false, $true, $false)
+        if ($doc.Content.Text.Trim() -ne 'Order 312' -or $doc.Revisions.Count -ne 0) {
+            throw 'Word did not see the accepted text.'
+        }
+        $book.Close($false)
+        $book = $excel.Workbooks.Open($expanded, 0, $true)
+        $sheet = $book.Worksheets.Item('Sales')
+        $sheet.Calculate()
+        if ($sheet.Range('D5').Formula -ne '=B5*C5' -or $sheet.Range('D5').Value2 -ne 20) {
+            throw 'Incorrect reference after row insertion.'
+        }
+        $book.Close($false)
+        $book = $excel.Workbooks.Open($chart, 0, $true)
+        $sheet = $book.Worksheets.Item('Sales')
+        if ($sheet.ChartObjects().Count -ne 1 -or $sheet.ChartObjects(1).Chart.ChartTitle.Text -ne 'Orders') {
+            throw 'Excel did not read the generated chart.'
+        }
+        $book.Close($false)
+        $book = $excel.Workbooks.Open($pivot, 0, $true)
+        $sheet = $book.Worksheets.Item('Summary')
+        if ($sheet.PivotTables().Count -ne 1 -or $sheet.Range('B4').Value2 -ne 11) {
+            throw 'Incorrect pivot table or totals in Excel.'
+        }
+        $book.Worksheets.Item('Sales').Range('B2').Value2 = 9.0
+        if (!$sheet.PivotTables(1).RefreshTable() -or $sheet.Range('B4').Value2 -ne 13) {
+            throw 'Excel could not refresh the generated PivotCache.'
         }
         Write-Output "Round trip passed on Word $($word.Version) and Excel $($excel.Version)."
     }

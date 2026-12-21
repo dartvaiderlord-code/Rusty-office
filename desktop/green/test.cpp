@@ -9,6 +9,7 @@
     } while (false)
 
 #include "sort_test.h"
+#include "structure_test.h"
 #include "conditional_test.h"
 #include "validation_test.h"
 #include "chart_test.h"
@@ -51,6 +52,7 @@ public:
         checkNumberFormats();
         checkConditionalFormats();
         checkSheetCharts();
+        checkChartEditing();
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
         auto file = tmp.filePath("Заказы.xlsx");
@@ -58,6 +60,7 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        GreenStructureTest::run(win, tmp);
         checkValidationLists(win, win.grid, win.cells);
         QTest::qWait(150);
         auto grid = win.grid;

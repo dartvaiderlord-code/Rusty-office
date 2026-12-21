@@ -1,0 +1,11 @@
+{
+  "op": "edit_chart",
+  "sheet": "Заказы",
+  "chart": {
+    "action": "create",
+    "kind": "column",
+    "title": "Заказы по месяцам",
+    "range": "A1:B3",
+    "anchor": "F2"
+  }
+}

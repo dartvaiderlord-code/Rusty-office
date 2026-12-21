@@ -1,7 +1,10 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
 mod arrays;
+pub mod charts;
 mod compat;
+pub mod pivot;
 mod sort;
+pub mod structure;
 mod visibility;
 pub(crate) use arrays::requires_excel_recalc;
 pub mod layout;

@@ -76,6 +76,151 @@ class BlueTest {
         return png;
     }
 
+    static void checkReview(Blue &win, const QTemporaryDir &tmp) {
+        REQUIRE(win.openFile({}));
+        const QString original = "📦 Заказ принят";
+        auto input = tmp.filePath("Заказ.docx");
+        auto tracked = tmp.filePath("На согласовании.docx");
+        auto accepted = tmp.filePath("Одобрено.docx");
+        auto rejected = tmp.filePath("Отклонено.docx");
+        win.edit->insertPlainText(original);
+        REQUIRE(win.saveFile(input) && win.openFile(input));
+        win.edit->setTextCursor(win.edit->document()->find("Заказ"));
+        auto range = reviewRange(win.edit->textCursor(), true);
+        REQUIRE(range["start"] == 2 && range["end"] == 7);
+        std::optional<ReviewSession> review;
+        win.templateSnapshot([&](Engine &doc) { review.emplace(win.worker, doc); });
+        REQUIRE(review->changes().isEmpty());
+        QTimer::singleShot(20, &win, [] {
+            auto dialog = QApplication::activeModalWidget();
+            REQUIRE(dialog && dialog->objectName() == "proposal");
+            auto text = dialog->findChild<QLineEdit *>("proposedText");
+            auto author = dialog->findChild<QLineEdit *>("author");
+            auto record = dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+            REQUIRE(text && author && text->text() == "Заказ" && !record->isEnabled());
+            author->setText("Ольга");
+            text->setText("Отчёт");
+            REQUIRE(record->isEnabled());
+            record->click();
+        });
+        REQUIRE(win.propose(*review));
+        REQUIRE(review->changes().size() == 2);
+        REQUIRE(review->changes().first().toObject()["author"] == "Ольга");
+        bool refused = false;
+        try {
+            review->saveCopy(input, win.path);
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused);
+        review->saveCopy(tracked, win.path);
+        Engine inspect;
+        inspect.open(tracked, "docx");
+        REQUIRE(inspect.request({{"op", "review_changes"}}).toArray().size() == 2);
+        {
+            ReviewDialog dialog(&win, *review, true, [] {});
+            auto rows = dialog.findChild<QTreeWidget *>("reviewList");
+            REQUIRE(rows && rows->topLevelItemCount() == 2);
+            auto click = [&](QString label) {
+                for (auto button : dialog.findChildren<QPushButton *>())
+                    if (button->text() == label) {
+                        REQUIRE(button->isEnabled());
+                        button->click();
+                        return;
+                    }
+                qFatal("Missing review command");
+            };
+            auto search = dialog.findChild<QLineEdit *>();
+            REQUIRE(search);
+            search->setText("отчёт");
+            REQUIRE(rows->topLevelItemCount() == 1);
+            click("Принять");
+            REQUIRE(review->changes().size() == 1);
+            search->clear();
+            click("Отменить");
+            REQUIRE(rows->topLevelItemCount() == 2);
+            click("Повторить");
+            REQUIRE(rows->topLevelItemCount() == 1);
+            click("Отменить");
+            click("Принять все");
+            REQUIRE(review->changes().isEmpty());
+            review->saveCopy(accepted, win.path);
+            click("Отменить");
+            click("Отклонить все");
+            REQUIRE(review->changes().isEmpty() && !review->canRedo());
+            review->saveCopy(rejected, win.path);
+        }
+        REQUIRE(!win.modified && win.edit->toPlainText() == original);
+        REQUIRE(win.openFile(accepted) && win.edit->toPlainText() == "📦 Отчёт принят");
+        REQUIRE(win.openFile(rejected) && win.edit->toPlainText() == original);
+        REQUIRE(win.openFile(input) && win.edit->toPlainText() == original);
+
+        // A ruler gesture at zoom creates one undoable paragraph operation.
+        win.scale(125);
+        QTest::qWait(50);
+        auto frame = win.edit->document()->rootFrame()->frameFormat();
+        auto start = win.paper->mapFromScene(QPointF(0, 0)).x() +
+                     qRound((frame.leftMargin() + win.edit->frameWidth()) * 1.25);
+        QTest::mousePress(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start, 5));
+        QTest::mouseRelease(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start + 47, 5));
+        auto fmt = win.edit->textCursor().blockFormat();
+        REQUIRE(qAbs(fmt.textIndent() - 96. / 2.54) < .1);
+        REQUIRE(win.source && win.source->changes(WordSnapshot(win.edit->document())));
+        win.history(false);
+        REQUIRE(!win.modified && qFuzzyIsNull(win.edit->textCursor().blockFormat().textIndent()));
+        win.scale(win.percent());
+
+        // Stage multiple unsaved text changes against the saved package.
+        // Neither partial failure nor review undo touches the editor's undo.
+        auto saved = tmp.filePath("До правок.docx");
+        auto resolution = tmp.filePath("После правок.docx");
+        const QString before = "📦 Заказ принят\nДоставка завтра";
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText(before);
+        REQUIRE(win.saveFile(saved) && win.openFile(saved));
+        auto doc = win.edit->document();
+        doc->find("Заказ").insertText("Отчёт");
+        doc->find("завтра").insertText("сегодня");
+        const auto after = win.edit->toPlainText();
+        REQUIRE(win.modified && after == "📦 Отчёт принят\nДоставка сегодня");
+        auto changes = typedChanges(*win.source, WordSnapshot(doc));
+        REQUIRE(changes.size() == 2 && changes.at(0).toObject()["start"] == 2);
+        REQUIRE(changes.at(0).toObject()["single_run"].toBool());
+        auto requests = trackedRequests(changes, "Олег");
+        win.worker.run([&](Engine &current) { review.emplace(win.worker, current); });
+        auto invalid = requests;
+        invalid[1] = requests.at(0);
+        refused = false;
+        try {
+            review->applySeries(invalid);
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused && !review->dirty() && review->changes().isEmpty());
+        review->applySeries(requests);
+        REQUIRE(review->changes().size() == 4);
+        review->undo();
+        REQUIRE(!review->dirty() && review->changes().isEmpty());
+        review->redo();
+        review->apply({{"op", "review_decision"}, {"accept", true}});
+        review->saveCopy(resolution, saved);
+        REQUIRE(win.modified && win.edit->toPlainText() == after);
+        QTextCharFormat style;
+        style.setFontItalic(true);
+        doc->find("Отчёт").mergeCharFormat(style);
+        refused = false;
+        try {
+            typedChanges(*win.source, WordSnapshot(doc));
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused);
+        while (doc->isUndoAvailable())
+            win.history(false);
+        REQUIRE(!win.modified && win.edit->toPlainText() == before);
+        REQUIRE(win.openFile(resolution) && win.edit->toPlainText() == after);
+    }
+
 public:
     static void run(Blue &win, const QString &examples) {
         QTemporaryDir tmp;
@@ -122,6 +267,7 @@ public:
         REQUIRE(win.needsCopy());
         win.history(false);
         REQUIRE(!win.modified);
+        checkReview(win, tmp);
         QFile input(examples + "/word.json");
         REQUIRE(input.open(QIODevice::ReadOnly));
         Engine engine;
@@ -677,6 +823,12 @@ public:
         win.outlineButton->click();
         REQUIRE(win.outline->topLevelItemCount() == 1);
         REQUIRE(win.outline->topLevelItem(0)->childCount() == 1);
+        win.outlineSearch->setText("УПЛАТА");
+        REQUIRE(!win.outline->topLevelItem(0)->isHidden());
+        REQUIRE(!win.outline->topLevelItem(0)->child(0)->isHidden());
+        win.outlineSearch->setText("несуществующий раздел");
+        REQUIRE(win.outline->topLevelItem(0)->isHidden());
+        win.outlineSearch->clear();
         auto headers = documentPage(doc);
         headers["header"] = "Закупки";
         headers["footer"] = "Проект";
@@ -779,5 +931,9 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     configureApp(app, "Blue");
     Blue window;
-    BlueTest::run(window, app.arguments().at(1));
+    try {
+        BlueTest::run(window, app.arguments().at(1));
+    } catch (const QString &error) {
+        qFatal("Blue test failed: %s", qPrintable(error));
+    }
 }
