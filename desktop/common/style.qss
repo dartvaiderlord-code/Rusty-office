@@ -21,7 +21,7 @@ QTabBar::tear {width:0;}
 #tools {border-bottom:1px solid #d4dce6;}
 #group {border-right:1px solid #dfe5ed;}
 #groupTitle {color:#627183; font-size:12px;}
-#big {font-size:13px; padding:3px 7px;}
+#big {font-size:13px; padding:3px 5px;}
 QLineEdit, QComboBox, QSpinBox { background:white; border:1px solid #d5dde6; border-radius:4px; padding:4px 6px; selection-background-color:@accent; }
 QComboBox {padding-right:17px;}
 QComboBox QLineEdit {border:0; padding:0;}

@@ -37,6 +37,10 @@ pub enum Request {
     },
     Comments,
     Pages,
+    InsertPictures {
+        revision: Option<u64>,
+        pictures: Vec<word::pictures::Picture>,
+    },
     EquationPreview {
         latex: String,
     },
@@ -150,6 +154,11 @@ impl Session {
                 info
             }
             Request::Text => json!(self.word()?.text()),
+            Request::InsertPictures { revision, pictures } => {
+                self.check(revision)?;
+                self.insert_pictures(&pictures)?;
+                json!(pictures.len())
+            }
             Request::EquationPreview { latex } => word::equations::preview(&latex)?,
             Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
             Request::Table { index } => word::table(self.word()?, index)?,

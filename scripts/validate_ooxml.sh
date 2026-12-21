@@ -17,6 +17,11 @@ done
 ]}
 JSON
 
+"$office" edit "$work/patched.docx" "$work/picture.docx" - >/dev/null <<'JSON'
+{"op":"insert_pictures","pictures":[{"paragraph":1,"run":1,"width_px":32,"height_px":24,
+"png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}
+JSON
+
 "$office" new-excel "$work/blank.xlsx" Заказы
 "$office" edit "$work/blank.xlsx" "$work/orders.xlsx" examples/excel.json >/dev/null
 "$office" edit "$work/orders.xlsx" "$work/layout.xlsx" examples/layout.json >/dev/null

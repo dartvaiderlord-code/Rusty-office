@@ -165,8 +165,20 @@ pub fn patch(bytes: &[u8], changes: HashMap<String, String>) -> Result<Vec<u8>> 
 
 pub fn patch_with_new_part(
     bytes: &[u8],
-    mut changes: HashMap<String, String>,
+    changes: HashMap<String, String>,
     new_part: Option<(&str, &str)>,
+) -> Result<Vec<u8>> {
+    patch_with_parts(
+        bytes,
+        changes,
+        new_part.map(|(name, data)| (name, data.as_bytes())),
+    )
+}
+
+pub fn patch_with_parts<'a>(
+    bytes: &[u8],
+    mut changes: HashMap<String, String>,
+    new_parts: impl IntoIterator<Item = (&'a str, &'a [u8])>,
 ) -> Result<Vec<u8>> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     let mut out = ZipWriter::new(Cursor::new(Vec::new()));
@@ -183,12 +195,12 @@ pub fn patch_with_new_part(
     if !changes.is_empty() {
         return Err(invalid("attempted to patch a missing part"));
     }
-    if let Some((name, content)) = new_part {
+    for (name, content) in new_parts {
         if zip.index_for_name(name).is_some() {
             return Err(invalid("duplicate package part"));
         }
         out.start_file(name, SimpleFileOptions::default())?;
-        out.write_all(content.as_bytes())?;
+        out.write_all(content)?;
     }
     let data = out.finish()?.into_inner();
     check_size(data.len())?;
