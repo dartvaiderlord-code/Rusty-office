@@ -23,7 +23,6 @@ class Grid : public QTableView {
     QWidget *fixedTop = nullptr, *fixedLeft = nullptr;
     QList<QRect> merged;
     int pinnedExtent(QHeaderView *header) const;
-    int sectionAt(QHeaderView *header, int point) const;
     int sectionStart(QHeaderView *header, int index) const;
     void updateHeaders();
     void paintPanes(QPainter &painter);
@@ -61,6 +60,7 @@ protected:
 public:
     Grid();
     bool showValidationList();
+    int sectionAt(QHeaderView *header, int point) const;
     void setPanes(const Obj &pane, const QList<QRect> &spans);
     QRect visualRect(const QModelIndex &idx) const override;
     QModelIndex indexAt(const QPoint &point) const override;

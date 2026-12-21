@@ -42,14 +42,20 @@ fn shift_rows_preserves_styles_and_updates_cross_sheet_formula_caches() -> Resul
     assert_eq!(doc.bytes(), &*after);
     let text = part(&doc, "xl/worksheets/sheet1.xml")?;
     let xml = roxmltree::Document::parse(&text)?;
-    let moved = xml.descendants().find(|n| n.has_tag_name("c") && n.attribute("r") == Some("B5")).unwrap();
+    let moved = xml
+        .descendants()
+        .find(|n| n.has_tag_name("c") && n.attribute("r") == Some("B5"))
+        .unwrap();
     assert!(moved.has_attribute("s"));
     assert_eq!(moved.parent().unwrap().attribute("ht"), Some("27"));
     assert_eq!(styles, part(&doc, "xl/styles.xml")?);
     assert!(text.contains("SUM($B$2:B5)"));
     assert!(part(&doc, "xl/worksheets/sheet2.xml")?.contains("Sheet1!$B$6+A1"));
     assert!(part(&doc, "xl/workbook.xml")?.contains("$A$1:$B$5"));
-    assert_eq!(excel::layout::inspect(doc.bytes(), "Sheet1")?["auto_filter"]["range"], "A1:B5");
+    assert_eq!(
+        excel::layout::inspect(doc.bytes(), "Sheet1")?["auto_filter"]["range"],
+        "A1:B5"
+    );
     let mut reopened = Session::from_bytes(after.clone())?;
     let cells = excel::range(reopened.workbook()?, "Sheet2", "B1", 1, 1)?;
     assert_eq!(cells[0][0]["value"].as_f64(), Some(23.));
@@ -69,7 +75,9 @@ fn columns_resize_merged_areas_and_keep_column_properties() -> Result<()> {
     let ws = file.add_worksheet();
     ws.merge_range(0, 0, 0, 2, "Title", &Format::new())?;
     ws.set_column_width(2, 23)?;
-    ws.write(1, 0, 4)?.write(1, 2, 9)?.write_formula(1, 3, "=A2+$C2")?;
+    ws.write(1, 0, 4)?
+        .write(1, 2, 9)?
+        .write_formula(1, 3, "=A2+$C2")?;
     let mut doc = Session::from_workbook(&mut file)?;
     doc.shift_cells("Sheet1", Axis::Column, 2, 2, false)?;
     let xml = part(&doc, "xl/worksheets/sheet1.xml")?;
@@ -90,7 +98,8 @@ fn columns_resize_merged_areas_and_keep_column_properties() -> Result<()> {
 #[test]
 fn structural_failures_are_atomic() -> Result<()> {
     let mut file = Workbook::new();
-    file.add_worksheet().merge_range(0, 0, 1, 1, "Title", &Format::new())?;
+    file.add_worksheet()
+        .merge_range(0, 0, 1, 1, "Title", &Format::new())?;
     let mut doc = Session::from_workbook(&mut file)?;
     let before = doc.snapshot();
     for (axis, at, count, delete) in [

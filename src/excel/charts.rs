@@ -19,14 +19,33 @@ const CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.cha
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Kind { Column, Bar, Line, Pie }
+pub enum Kind {
+    Column,
+    Bar,
+    Line,
+    Pie,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ChartEdit {
-    Create { kind: Kind, range: String, #[serde(default)] title: String, anchor: String },
-    Replace { index: usize, kind: Kind, range: String, #[serde(default)] title: String },
-    Delete { index: usize },
+    Create {
+        kind: Kind,
+        range: String,
+        #[serde(default)]
+        title: String,
+        anchor: String,
+    },
+    Replace {
+        index: usize,
+        kind: Kind,
+        range: String,
+        #[serde(default)]
+        title: String,
+    },
+    Delete {
+        index: usize,
+    },
 }
 
 struct Names {
@@ -40,11 +59,25 @@ struct Names {
 impl Names {
     fn new(strict: bool) -> Self {
         let (sheet, r, base) = if strict {
-            (namespaces::SHEET.0, namespaces::R_STRICT, "http://purl.oclc.org/ooxml/drawingml")
+            (
+                namespaces::SHEET.0,
+                namespaces::R_STRICT,
+                "http://purl.oclc.org/ooxml/drawingml",
+            )
         } else {
-            (namespaces::SHEET.1, namespaces::R_NORMAL, "http://schemas.openxmlformats.org/drawingml/2006")
+            (
+                namespaces::SHEET.1,
+                namespaces::R_NORMAL,
+                "http://schemas.openxmlformats.org/drawingml/2006",
+            )
         };
-        Self { sheet, r, xdr: format!("{base}/spreadsheetDrawing"), a: format!("{base}/main"), c: format!("{base}/chart") }
+        Self {
+            sheet,
+            r,
+            xdr: format!("{base}/spreadsheetDrawing"),
+            a: format!("{base}/main"),
+            c: format!("{base}/chart"),
+        }
     }
 }
 
@@ -66,66 +99,112 @@ fn label(book: &Workbook, sheet: &str, row: u32, col: u32) -> Result<String> {
     Ok(escape(text.as_str()).into_owned())
 }
 
-fn chart_xml(book: &Workbook, sheet: &str, ns: &Names, kind: Kind, title: &str, range: &str) -> Result<String> {
-    let (a,b) = range.split_once(':').ok_or_else(||invalid("expected A1:B3 chart range"))?;
-    let (a,b) = (Address::parse(a)?, Address::parse(b)?);
+fn chart_xml(
+    book: &Workbook,
+    sheet: &str,
+    ns: &Names,
+    kind: Kind,
+    title: &str,
+    range: &str,
+) -> Result<String> {
+    let (a, b) = range
+        .split_once(':')
+        .ok_or_else(|| invalid("expected A1:B3 chart range"))?;
+    let (a, b) = (Address::parse(a)?, Address::parse(b)?);
     let rows = b.row.saturating_sub(a.row);
     let cols = b.column.saturating_sub(a.column);
-    if !(1..=8192).contains(&rows) || !(1..=24).contains(&cols) ||
-       (rows+1)*(cols+1)>100_000 || (kind == Kind::Pie && cols != 1) {
+    if !(1..=8192).contains(&rows)
+        || !(1..=24).contains(&cols)
+        || (rows + 1) * (cols + 1) > 100_000
+        || (kind == Kind::Pie && cols != 1)
+    {
         return Err(invalid("invalid chart size or number of series"));
     }
-    if title.chars().count()>255 || title.chars().any(char::is_control) {
+    if title.chars().count() > 255 || title.chars().any(char::is_control) {
         return Err(invalid("invalid chart title"));
     }
     let tab = escape(sheet.replace('\'', "''")).into_owned();
-    let start = a.row+1;
-    let mut labels=String::new();
+    let start = a.row + 1;
+    let mut labels = String::new();
     for row in start..=b.row {
-        let value = label(book,sheet,row,a.column)?;
+        let value = label(book, sheet, row, a.column)?;
         if !value.is_empty() {
-            labels.push_str(&format!(r#"<c:pt idx="{}"><c:v>{value}</c:v></c:pt>"#, row-start));
+            labels.push_str(&format!(
+                r#"<c:pt idx="{}"><c:v>{value}</c:v></c:pt>"#,
+                row - start
+            ));
         }
         if labels.len() * cols as usize > 3 << 20 {
             return Err(invalid("chart labels exceed cache limit"));
         }
     }
-    let categories = format!(r#"<c:cat><c:strRef><c:f>'{tab}'!{}:{}</c:f><c:strCache><c:ptCount val="{rows}"/>{labels}</c:strCache></c:strRef></c:cat>"#,cell(start,a.column),cell(b.row,a.column));
-    let heading = if title.is_empty() { r#"<c:autoTitleDeleted val="1"/>"#.to_string() } else {
-        format!(r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>"#, escape(title))
+    let categories = format!(
+        r#"<c:cat><c:strRef><c:f>'{tab}'!{}:{}</c:f><c:strCache><c:ptCount val="{rows}"/>{labels}</c:strCache></c:strRef></c:cat>"#,
+        cell(start, a.column),
+        cell(b.row, a.column)
+    );
+    let heading = if title.is_empty() {
+        r#"<c:autoTitleDeleted val="1"/>"#.to_string()
+    } else {
+        format!(
+            r#"<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>"#,
+            escape(title)
+        )
     };
     let (tag, options) = match kind {
-        Kind::Column => ("barChart",r#"<c:barDir val="col"/><c:grouping val="clustered"/>"#),
-        Kind::Bar => ("barChart",r#"<c:barDir val="bar"/><c:grouping val="clustered"/>"#),
-        Kind::Line => ("lineChart",r#"<c:grouping val="standard"/>"#),
-        Kind::Pie => ("pieChart",r#"<c:varyColors val="1"/>"#),
+        Kind::Column => (
+            "barChart",
+            r#"<c:barDir val="col"/><c:grouping val="clustered"/>"#,
+        ),
+        Kind::Bar => (
+            "barChart",
+            r#"<c:barDir val="bar"/><c:grouping val="clustered"/>"#,
+        ),
+        Kind::Line => ("lineChart", r#"<c:grouping val="standard"/>"#),
+        Kind::Pie => ("pieChart", r#"<c:varyColors val="1"/>"#),
     };
-    let mut xml = format!(r#"<c:chartSpace xmlns:c="{}" xmlns:a="{}" xmlns:r="{}"><c:chart>{heading}<c:plotArea><c:layout/><c:{tag}>{options}"#,ns.c, ns.a, ns.r);
+    let mut xml = format!(
+        r#"<c:chartSpace xmlns:c="{}" xmlns:a="{}" xmlns:r="{}"><c:chart>{heading}<c:plotArea><c:layout/><c:{tag}>{options}"#,
+        ns.c, ns.a, ns.r
+    );
     for index in 0..cols {
-        let col = a.column+index+1;
-        let name = label(book,sheet,a.row,col)?;
-        let mut points=String::new();
-        let mut usable=false;
+        let col = a.column + index + 1;
+        let name = label(book, sheet, a.row, col)?;
+        let mut points = String::new();
+        let mut usable = false;
         for row in start..=b.row {
-            let number = match book.get_value(sheet,row,col) {
+            let number = match book.get_value(sheet, row, col) {
                 None | Some(Literal::Empty) => continue,
                 Some(Literal::Int(i)) => i as f64,
                 Some(Literal::Number(n)) if n.is_finite() => n,
                 Some(Literal::Text(s)) if s.is_empty() => continue,
-                _ => return Err(invalid(format!("expected a number at {}", cell(row,col)))),
+                _ => return Err(invalid(format!("expected a number at {}", cell(row, col)))),
             };
-            if kind==Kind::Pie && number<0.0 {return Err(invalid("negative pie value"));}
-            usable |= kind!=Kind::Pie || number>0.0;
-            points.push_str(&format!(r#"<c:pt idx="{}"><c:v>{number}</c:v></c:pt>"#,row-start));
+            if kind == Kind::Pie && number < 0.0 {
+                return Err(invalid("negative pie value"));
+            }
+            usable |= kind != Kind::Pie || number > 0.0;
+            points.push_str(&format!(
+                r#"<c:pt idx="{}"><c:v>{number}</c:v></c:pt>"#,
+                row - start
+            ));
         }
-        if !usable {return Err(invalid("empty chart series"));}
+        if !usable {
+            return Err(invalid("empty chart series"));
+        }
         xml.push_str(&format!(r#"<c:ser><c:idx val="{index}"/><c:order val="{index}"/><c:tx><c:strRef><c:f>'{tab}'!{}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{name}</c:v></c:pt></c:strCache></c:strRef></c:tx>{categories}<c:val><c:numRef><c:f>'{tab}'!{}:{}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="{rows}"/>{points}</c:numCache></c:numRef></c:val></c:ser>"#,cell(a.row,col),cell(start,col),cell(b.row,col)));
-        if xml.len() > (4 << 20)-2048 { return Err(invalid("chart XML exceeds cache limit")); }
+        if xml.len() > (4 << 20) - 2048 {
+            return Err(invalid("chart XML exceeds cache limit"));
+        }
     }
-    if kind==Kind::Pie {
+    if kind == Kind::Pie {
         xml.push_str("</c:pieChart>");
     } else {
-        let (category,value) = if kind==Kind::Bar {("l","b")} else {("b","l")};
+        let (category, value) = if kind == Kind::Bar {
+            ("l", "b")
+        } else {
+            ("b", "l")
+        };
         xml.push_str(&format!(r#"<c:axId val="1"/><c:axId val="2"/></c:{tag}><c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{category}"/><c:crossAx val="2"/><c:crosses val="autoZero"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="{value}"/><c:majorGridlines/><c:crossAx val="1"/><c:crosses val="autoZero"/><c:crossBetween val="between"/></c:valAx>"#));
     }
     xml.push_str(r#"</c:plotArea><c:legend><c:legendPos val="r"/><c:overlay val="0"/></c:legend><c:plotVisOnly val="1"/><c:dispBlanksAs val="gap"/></c:chart></c:chartSpace>"#);
@@ -133,246 +212,445 @@ fn chart_xml(book: &Workbook, sheet: &str, ns: &Names, kind: Kind, title: &str, 
     Ok(xml)
 }
 
-fn anchor(ns:&Names, address:&str, id:&str, shape:u32) ->Result<String> {
-    let p=Address::parse(address)?;
-    Ok(format!(r#"<xdr:oneCellAnchor xmlns:xdr="{}" xmlns:a="{}" xmlns:c="{}" xmlns:r="{}"><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="6096000" cy="3429000"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{shape}" name="Chart {shape}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{}"><c:chart r:id="{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>"#, ns.xdr,ns.a,ns.c,ns.r,p.column-1,p.row-1,ns.c))
+fn anchor(ns: &Names, address: &str, id: &str, shape: u32) -> Result<String> {
+    let p = Address::parse(address)?;
+    Ok(format!(
+        r#"<xdr:oneCellAnchor xmlns:xdr="{}" xmlns:a="{}" xmlns:c="{}" xmlns:r="{}"><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="6096000" cy="3429000"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{shape}" name="Chart {shape}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{}"><c:chart r:id="{id}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor>"#,
+        ns.xdr,
+        ns.a,
+        ns.c,
+        ns.r,
+        p.column - 1,
+        p.row - 1,
+        ns.c
+    ))
 }
 
 fn rel_path(part: &str) -> String {
-    let (dir,file) = part.rsplit_once('/').unwrap_or(("",part));
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
     format!("{dir}/_rels/{file}.rels")
 }
 
-fn rel_xml(zip: &mut package::Archive<'_>, path:&str) -> Result<String> {
+fn rel_xml(zip: &mut package::Archive<'_>, path: &str) -> Result<String> {
     if zip.index_for_name(path).is_none() {
         return Ok(format!(r#"<Relationships xmlns="{REL}"></Relationships>"#));
     }
-    package::xml(zip,path,2 << 20)
+    package::xml(zip, path, 2 << 20)
 }
 
-fn resolve(dir:&str, target:&str) -> Result<String> {
-    if target.contains([':', '\\', '?', '#', '%']) { return Err(invalid("unsupported chart target")); }
+fn resolve(dir: &str, target: &str) -> Result<String> {
+    if target.contains([':', '\\', '?', '#', '%']) {
+        return Err(invalid("unsupported chart target"));
+    }
     let mut parts = Vec::new();
-    if !target.starts_with('/') { parts.extend(dir.split('/')); }
+    if !target.starts_with('/') {
+        parts.extend(dir.split('/'));
+    }
     for p in target.split('/') {
         match p {
-            ""|"."=>(),
-            ".."=> {parts.pop().ok_or_else(||invalid("invalid chart target"))?;}
-            _=>parts.push(p),
+            "" | "." => (),
+            ".." => {
+                parts.pop().ok_or_else(|| invalid("invalid chart target"))?;
+            }
+            _ => parts.push(p),
         }
     }
     Ok(parts.join("/"))
 }
 
-fn linked(node:Node<'_, '_>, links:Node<'_, '_>, ns:&Names, dir:&str, kind:&str) -> Result<(String,std::ops::Range<usize>)> {
-    let id=node.attribute((ns.r,"id")).ok_or_else(||invalid("missing chart or drawing id"))?;
-    let mut found=links.children().filter(|n| n.has_tag_name((REL,"Relationship")) && n.attribute("Id")==Some(id));
-    let link=found.next().ok_or_else(||invalid("missing relationship"))?;
-    let expected = format!("{}/{kind}",ns.r);
-    if found.next().is_some() || link.attribute("Type")!=Some(expected.as_str()) || link.attribute("TargetMode").is_some_and(|m|m!="Internal") {
+fn linked(
+    node: Node<'_, '_>,
+    links: Node<'_, '_>,
+    ns: &Names,
+    dir: &str,
+    kind: &str,
+) -> Result<(String, std::ops::Range<usize>)> {
+    let id = node
+        .attribute((ns.r, "id"))
+        .ok_or_else(|| invalid("missing chart or drawing id"))?;
+    let mut found = links
+        .children()
+        .filter(|n| n.has_tag_name((REL, "Relationship")) && n.attribute("Id") == Some(id));
+    let link = found
+        .next()
+        .ok_or_else(|| invalid("missing relationship"))?;
+    let expected = format!("{}/{kind}", ns.r);
+    if found.next().is_some()
+        || link.attribute("Type") != Some(expected.as_str())
+        || link
+            .attribute("TargetMode")
+            .is_some_and(|m| m != "Internal")
+    {
         return Err(invalid("unsupported chart or drawing relationship"));
     }
-    let path=resolve(dir,link.attribute("Target").ok_or_else(||invalid("missing target"))?)?;
+    let path = resolve(
+        dir,
+        link.attribute("Target")
+            .ok_or_else(|| invalid("missing target"))?,
+    )?;
     let prefix = format!("xl/{kind}s/");
-    if !path.strip_prefix(&prefix).is_some_and(|file| file.ends_with(".xml") && !file.contains('/')) {
+    if !path
+        .strip_prefix(&prefix)
+        .is_some_and(|file| file.ends_with(".xml") && !file.contains('/'))
+    {
         return Err(invalid("nonstandard chart or drawing location"));
     }
-    Ok((path,link.range()))
+    Ok((path, link.range()))
 }
 
 // Never replace a part that another sheet, shape or chart also references.
-fn exclusive(zip:&mut package::Archive<'_>, part:&str) -> Result<()> {
-    let mut count=0;
+fn exclusive(zip: &mut package::Archive<'_>, part: &str) -> Result<()> {
+    let mut count = 0;
     for i in 0..zip.len() {
-        let path=zip.by_index_raw(i)?.name()?.into_owned();
-        if !path.ends_with(".rels") { continue; }
-        let dir=path.rsplit_once("/_rels/").map_or("",|(dir,_)|dir);
-        let xml=package::xml(zip,&path,2<<20)?;
-        let doc=Document::parse(&xml)?;
-        for n in doc.root_element().children().filter(|n|n.has_tag_name("Relationship") && n.attribute("TargetMode")!=Some("External")) {
-            if let Some(target)=n.attribute("Target") && let Ok(value)=resolve(dir,target) && value.eq_ignore_ascii_case(part) {
-                count+=1;
+        let path = zip.by_index_raw(i)?.name()?.into_owned();
+        if !path.ends_with(".rels") {
+            continue;
+        }
+        let dir = path.rsplit_once("/_rels/").map_or("", |(dir, _)| dir);
+        let xml = package::xml(zip, &path, 2 << 20)?;
+        let doc = Document::parse(&xml)?;
+        for n in doc.root_element().children().filter(|n| {
+            n.has_tag_name("Relationship") && n.attribute("TargetMode") != Some("External")
+        }) {
+            if let Some(target) = n.attribute("Target")
+                && let Ok(value) = resolve(dir, target)
+                && value.eq_ignore_ascii_case(part)
+            {
+                count += 1;
             }
         }
     }
-    if count!=1 {return Err(invalid("shared drawing or chart"));}
-    Ok(())
-}
-
-fn append(xml:&mut String,item:&str) -> Result<()> {
-    let doc=Document::parse(xml)?;
-    let root=doc.root_element();
-    let span=root.range();
-    let text=&xml[span.clone()];
-    if text.ends_with("/>") {
-        let tag=text[1..].split([' ', '\n', '\r', '\t', '/']).next().ok_or_else(||invalid("no root tag"))?;
-        let tail=format!(">{item}</{tag}>");
-        xml.replace_range(span.end-2..span.end,&tail);
-    } else {
-        let close=span.start+text.rfind("</").ok_or_else(||invalid("missing end tag"))?;
-        xml.insert_str(close,item);
+    if count != 1 {
+        return Err(invalid("shared drawing or chart"));
     }
     Ok(())
 }
 
-fn add_rel(xml:&mut String,ns:&Names,kind:&str,target:&str) -> Result<String> {
-    let doc=Document::parse(xml)?;
-    if !doc.root_element().has_tag_name((REL,"Relationships")) {return Err(invalid("invalid relationships"));}
-    let used:HashSet<_>=doc.root_element().children().filter_map(|n|n.attribute("Id")).collect();
-    let id=(1..=used.len()+1).map(|i|format!("rId{i}")).find(|id|!used.contains(id.as_str())).ok_or_else(||invalid("relationship limit"))?;
-    append(xml,&format!(r#"<Relationship xmlns="{REL}" Id="{id}" Type="{}/{kind}" Target="../{target}"/>"#,ns.r))?;
+fn append(xml: &mut String, item: &str) -> Result<()> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    let span = root.range();
+    let text = &xml[span.clone()];
+    if text.ends_with("/>") {
+        let tag = text[1..]
+            .split([' ', '\n', '\r', '\t', '/'])
+            .next()
+            .ok_or_else(|| invalid("no root tag"))?;
+        let tail = format!(">{item}</{tag}>");
+        xml.replace_range(span.end - 2..span.end, &tail);
+    } else {
+        let close = span.start + text.rfind("</").ok_or_else(|| invalid("missing end tag"))?;
+        xml.insert_str(close, item);
+    }
+    Ok(())
+}
+
+fn add_rel(xml: &mut String, ns: &Names, kind: &str, target: &str) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    if !doc.root_element().has_tag_name((REL, "Relationships")) {
+        return Err(invalid("invalid relationships"));
+    }
+    let used: HashSet<_> = doc
+        .root_element()
+        .children()
+        .filter_map(|n| n.attribute("Id"))
+        .collect();
+    let id = (1..=used.len() + 1)
+        .map(|i| format!("rId{i}"))
+        .find(|id| !used.contains(id.as_str()))
+        .ok_or_else(|| invalid("relationship limit"))?;
+    append(
+        xml,
+        &format!(
+            r#"<Relationship xmlns="{REL}" Id="{id}" Type="{}/{kind}" Target="../{target}"/>"#,
+            ns.r
+        ),
+    )?;
     Ok(id)
 }
 
-fn allocate(zip:&mut package::Archive<'_>,manifest:&mut String,kind:&str,mime:&str) -> Result<String> {
-    let doc=Document::parse(manifest)?;
-    let mut used:HashSet<_>=doc.root_element().children().filter_map(|n|n.attribute("PartName")).map(|p|p.trim_start_matches('/').to_ascii_lowercase()).collect();
-    for i in 0..zip.len() { used.insert(zip.by_index_raw(i)?.name()?.to_ascii_lowercase()); }
-    let path=(1..=used.len()+1).map(|i|format!("xl/{kind}s/{kind}{i}.xml")).find(|p|!used.contains(p) && !used.contains(&rel_path(p))).ok_or_else(||invalid("package part limit"))?;
-    append(manifest,&format!(r#"<Override xmlns="{TYPES}" PartName="/{path}" ContentType="{mime}"/>"#))?;
+fn allocate(
+    zip: &mut package::Archive<'_>,
+    manifest: &mut String,
+    kind: &str,
+    mime: &str,
+) -> Result<String> {
+    let doc = Document::parse(manifest)?;
+    let mut used: HashSet<_> = doc
+        .root_element()
+        .children()
+        .filter_map(|n| n.attribute("PartName"))
+        .map(|p| p.trim_start_matches('/').to_ascii_lowercase())
+        .collect();
+    for i in 0..zip.len() {
+        used.insert(zip.by_index_raw(i)?.name()?.to_ascii_lowercase());
+    }
+    let path = (1..=used.len() + 1)
+        .map(|i| format!("xl/{kind}s/{kind}{i}.xml"))
+        .find(|p| !used.contains(p) && !used.contains(&rel_path(p)))
+        .ok_or_else(|| invalid("package part limit"))?;
+    append(
+        manifest,
+        &format!(r#"<Override xmlns="{TYPES}" PartName="/{path}" ContentType="{mime}"/>"#),
+    )?;
     Ok(path)
 }
 
 #[derive(Default)]
 struct Changes {
-    parts: BTreeMap<String,String>,
+    parts: BTreeMap<String, String>,
     remove: Option<String>,
 }
 
 impl Changes {
-    fn finish(self, zip:&mut package::Archive<'_>) -> Result<Arc<[u8]>> {
-        let mut out=ZipWriter::new(Cursor::new(Vec::new()));
+    fn finish(self, zip: &mut package::Archive<'_>) -> Result<Arc<[u8]>> {
+        let mut out = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..zip.len() {
-            let part=zip.by_index_raw(i)?;
-            let name=part.name()?.into_owned();
-            if self.remove.as_deref()!=Some(name.as_str()) && !self.parts.contains_key(&name) {
+            let part = zip.by_index_raw(i)?;
+            let name = part.name()?.into_owned();
+            if self.remove.as_deref() != Some(name.as_str()) && !self.parts.contains_key(&name) {
                 out.raw_copy_file(part)?;
             }
         }
-        for (path,xml) in self.parts {
+        for (path, xml) in self.parts {
             Document::parse(&xml)?;
-            out.start_file(path.as_str(),SimpleFileOptions::default())?;
+            out.start_file(path.as_str(), SimpleFileOptions::default())?;
             out.write_all(xml.as_bytes())?;
         }
-        let bytes=out.finish()?.into_inner();
+        let bytes = out.finish()?.into_inner();
         package::inspect(&bytes)?;
         Ok(bytes.into())
     }
 }
 
-fn drawing(zip:&mut package::Archive<'_>, sheet:&str, ns:&Names, changes:&mut Changes, manifest:&mut String)->Result<(String,String)> {
-    let path=sheets(zip)?.remove(sheet).ok_or_else(||invalid("unknown worksheet"))?;
-    if !path.strip_prefix("xl/worksheets/").is_some_and(|p|!p.contains('/')) {return Err(invalid("nonstandard worksheet path"));}
-    let mut xml=package::xml(zip,&path,128<<20)?;
-    let doc=Document::parse(&xml)?;
-    let root=doc.root_element();
-    if !root.has_tag_name((ns.sheet,"worksheet")) || root.descendants().any(|n|n.has_tag_name("sheetProtection")) {
+fn drawing(
+    zip: &mut package::Archive<'_>,
+    sheet: &str,
+    ns: &Names,
+    changes: &mut Changes,
+    manifest: &mut String,
+) -> Result<(String, String)> {
+    let path = sheets(zip)?
+        .remove(sheet)
+        .ok_or_else(|| invalid("unknown worksheet"))?;
+    if !path
+        .strip_prefix("xl/worksheets/")
+        .is_some_and(|p| !p.contains('/'))
+    {
+        return Err(invalid("nonstandard worksheet path"));
+    }
+    let mut xml = package::xml(zip, &path, 128 << 20)?;
+    let doc = Document::parse(&xml)?;
+    let root = doc.root_element();
+    if !root.has_tag_name((ns.sheet, "worksheet"))
+        || root
+            .descendants()
+            .any(|n| n.has_tag_name("sheetProtection"))
+    {
         return Err(invalid("protected or unsupported worksheet"));
     }
-    let rels=rel_path(&path);
-    let mut links=rel_xml(zip,&rels)?;
-    let mut drawings=root.descendants().filter(|n|n.has_tag_name("drawing"));
-    if let Some(n)=drawings.next() {
-        if drawings.next().is_some() || n.parent()!=Some(root) || n.tag_name().namespace()!=Some(ns.sheet) {
+    let rels = rel_path(&path);
+    let mut links = rel_xml(zip, &rels)?;
+    let mut drawings = root.descendants().filter(|n| n.has_tag_name("drawing"));
+    if let Some(n) = drawings.next() {
+        if drawings.next().is_some()
+            || n.parent() != Some(root)
+            || n.tag_name().namespace() != Some(ns.sheet)
+        {
             return Err(invalid("ambiguous drawing"));
         }
-        let rels_doc=Document::parse(&links)?;
-        let (part,_)=linked(n,rels_doc.root_element(),ns,"xl/worksheets","drawing")?;
-        exclusive(zip,&part)?;
-        let content=package::xml(zip,&part,8<<20)?;
-        return Ok((part,content));
+        let rels_doc = Document::parse(&links)?;
+        let (part, _) = linked(n, rels_doc.root_element(), ns, "xl/worksheets", "drawing")?;
+        exclusive(zip, &part)?;
+        let content = package::xml(zip, &part, 8 << 20)?;
+        return Ok((part, content));
     }
-    let part=allocate(zip,manifest,"drawing",DRAWING)?;
-    let id=add_rel(&mut links,ns,"drawing",&part[3..])?;
-    let item=format!(r#"<drawing xmlns="{}" xmlns:r="{}" r:id="{id}"/>"#,ns.sheet,ns.r);
-    let next=root.children().find(|n|n.is_element() && matches!(n.tag_name().name(),"legacyDrawing"|"legacyDrawingHF"|"picture"|"oleObjects"|"controls"|"webPublishItems"|"tableParts"|"extLst")).map(|n|n.range().start);
-    if let Some(index)=next { xml.insert_str(index,&item); } else { append(&mut xml,&item)?; }
-    changes.parts.insert(path,xml);
-    changes.parts.insert(rels,links);
-    Ok((part,format!(r#"<xdr:wsDr xmlns:xdr="{}"></xdr:wsDr>"#,ns.xdr)))
+    let part = allocate(zip, manifest, "drawing", DRAWING)?;
+    let id = add_rel(&mut links, ns, "drawing", &part[3..])?;
+    let item = format!(
+        r#"<drawing xmlns="{}" xmlns:r="{}" r:id="{id}"/>"#,
+        ns.sheet, ns.r
+    );
+    let next = root
+        .children()
+        .find(|n| {
+            n.is_element()
+                && matches!(
+                    n.tag_name().name(),
+                    "legacyDrawing"
+                        | "legacyDrawingHF"
+                        | "picture"
+                        | "oleObjects"
+                        | "controls"
+                        | "webPublishItems"
+                        | "tableParts"
+                        | "extLst"
+                )
+        })
+        .map(|n| n.range().start);
+    if let Some(index) = next {
+        xml.insert_str(index, &item);
+    } else {
+        append(&mut xml, &item)?;
+    }
+    changes.parts.insert(path, xml);
+    changes.parts.insert(rels, links);
+    Ok((
+        part,
+        format!(r#"<xdr:wsDr xmlns:xdr="{}"></xdr:wsDr>"#, ns.xdr),
+    ))
 }
 
-fn validate_chart(zip:&mut package::Archive<'_>,path:&str,ns:&Names)->Result<()> {
-    exclusive(zip,path)?;
-    if zip.index_for_name(&rel_path(path)).is_some() {return Err(invalid("chart has dependent parts"));}
-    let xml=package::xml(zip,path,4<<20)?;
-    let doc=Document::parse(&xml)?;
-    let mut plots=doc.descendants().filter(|n|n.is_element() && n.tag_name().name().ends_with("Chart"));
-    if !doc.root_element().has_tag_name((ns.c.as_str(),"chartSpace")) ||
-        !plots.next().is_some_and(|n|matches!(n.tag_name().name(),"barChart"|"lineChart"|"pieChart")) ||
-        plots.next().is_some() || doc.descendants().any(|n| n.has_tag_name("pivotSource") || n.has_tag_name("externalData") || (n.has_tag_name("grouping") && matches!(n.attribute("val"),Some("stacked"|"percentStacked")))) {
+fn validate_chart(zip: &mut package::Archive<'_>, path: &str, ns: &Names) -> Result<()> {
+    exclusive(zip, path)?;
+    if zip.index_for_name(&rel_path(path)).is_some() {
+        return Err(invalid("chart has dependent parts"));
+    }
+    let xml = package::xml(zip, path, 4 << 20)?;
+    let doc = Document::parse(&xml)?;
+    let mut plots = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name().ends_with("Chart"));
+    if !doc
+        .root_element()
+        .has_tag_name((ns.c.as_str(), "chartSpace"))
+        || !plots
+            .next()
+            .is_some_and(|n| matches!(n.tag_name().name(), "barChart" | "lineChart" | "pieChart"))
+        || plots.next().is_some()
+        || doc.descendants().any(|n| {
+            n.has_tag_name("pivotSource")
+                || n.has_tag_name("externalData")
+                || (n.has_tag_name("grouping")
+                    && matches!(n.attribute("val"), Some("stacked" | "percentStacked")))
+        })
+    {
         return Err(invalid("unsupported or compound chart"));
     }
     Ok(())
 }
 
 impl Session {
-    pub fn edit_chart(&mut self, sheet:&str, edit:&ChartEdit)->Result<Value> {
-        if self.is_read_only() || self.format().is_word() { return Err(invalid("expected editable workbook")); }
-        let bytes=self.snapshot();
-        let mut zip=ZipArchive::new(Cursor::new(bytes.as_ref()))?;
-        let ns=Names::new(self.is_strict());
-        let mut changes=Changes::default();
-        let mut manifest=package::xml(&mut zip,MANIFEST,4<<20)?;
-        let (part,mut xml)=drawing(&mut zip,sheet,&ns,&mut changes,&mut manifest)?;
-        let rels=rel_path(&part);
-        let mut links=rel_xml(&mut zip,&rels)?;
-        let doc=Document::parse(&xml)?;
-        let root=doc.root_element();
-        if !root.has_tag_name((ns.xdr.as_str(),"wsDr")) {return Err(invalid("invalid drawing"));}
-        let rels_doc=Document::parse(&links)?;
-        let mut refs=Vec::new();
-        let mut used=HashSet::new();
-        for n in root.descendants().filter(|n|n.has_tag_name("chart")) {
-            let (path,rel)=linked(n,rels_doc.root_element(),&ns,"xl/drawings","chart")?;
-            if !n.has_tag_name((ns.c.as_str(),"chart")) || !used.insert(path.clone()) || refs.len()>=32 {
+    pub fn edit_chart(&mut self, sheet: &str, edit: &ChartEdit) -> Result<Value> {
+        if self.is_read_only() || self.format().is_word() {
+            return Err(invalid("expected editable workbook"));
+        }
+        let bytes = self.snapshot();
+        let mut zip = ZipArchive::new(Cursor::new(bytes.as_ref()))?;
+        let ns = Names::new(self.is_strict());
+        let mut changes = Changes::default();
+        let mut manifest = package::xml(&mut zip, MANIFEST, 4 << 20)?;
+        let (part, mut xml) = drawing(&mut zip, sheet, &ns, &mut changes, &mut manifest)?;
+        let rels = rel_path(&part);
+        let mut links = rel_xml(&mut zip, &rels)?;
+        let doc = Document::parse(&xml)?;
+        let root = doc.root_element();
+        if !root.has_tag_name((ns.xdr.as_str(), "wsDr")) {
+            return Err(invalid("invalid drawing"));
+        }
+        let rels_doc = Document::parse(&links)?;
+        let mut refs = Vec::new();
+        let mut used = HashSet::new();
+        for n in root.descendants().filter(|n| n.has_tag_name("chart")) {
+            let (path, rel) = linked(n, rels_doc.root_element(), &ns, "xl/drawings", "chart")?;
+            if !n.has_tag_name((ns.c.as_str(), "chart"))
+                || !used.insert(path.clone())
+                || refs.len() >= 32
+            {
                 return Err(invalid("unsupported or shared chart"));
             }
-            let owner=n.ancestors().find(|a|a.parent()==Some(root)).ok_or_else(||invalid("missing chart anchor"))?;
-            let plain = matches!(owner.tag_name().name(),"oneCellAnchor"|"twoCellAnchor"|"absoluteAnchor") && owner.children().any(|n|n.has_tag_name((ns.xdr.as_str(),"graphicFrame"))) && owner.descendants().filter(|n|n.has_tag_name("chart")).count()==1;
-            refs.push((path,rel,owner.range(),plain));
+            let owner = n
+                .ancestors()
+                .find(|a| a.parent() == Some(root))
+                .ok_or_else(|| invalid("missing chart anchor"))?;
+            let plain = matches!(
+                owner.tag_name().name(),
+                "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor"
+            ) && owner
+                .children()
+                .any(|n| n.has_tag_name((ns.xdr.as_str(), "graphicFrame")))
+                && owner
+                    .descendants()
+                    .filter(|n| n.has_tag_name("chart"))
+                    .count()
+                    == 1;
+            refs.push((path, rel, owner.range(), plain));
         }
-        let index=match edit {
-            ChartEdit::Create{kind,range,title,anchor:at}=>{
-                if refs.len()>=32 {return Err(invalid("chart limit"));}
-                let index=refs.len();
-                let shape=root.descendants().filter(|n|n.has_tag_name("cNvPr")).filter_map(|n|n.attribute("id")?.parse::<u32>().ok()).max().unwrap_or(0).checked_add(1).ok_or_else(||invalid("shape id limit"))?;
-                let path=allocate(&mut zip,&mut manifest,"chart",CHART)?;
-                let id=add_rel(&mut links,&ns,"chart",&path[3..])?;
-                append(&mut xml,&anchor(&ns,at,&id,shape)?)?;
-                changes.parts.insert(path,chart_xml(self.workbook()?,sheet,&ns,*kind,title,range)?);
-                changes.parts.insert(part,xml);
-                changes.parts.insert(rels,links);
-                changes.parts.insert(MANIFEST.into(),manifest);
+        let index = match edit {
+            ChartEdit::Create {
+                kind,
+                range,
+                title,
+                anchor: at,
+            } => {
+                if refs.len() >= 32 {
+                    return Err(invalid("chart limit"));
+                }
+                let index = refs.len();
+                let shape = root
+                    .descendants()
+                    .filter(|n| n.has_tag_name("cNvPr"))
+                    .filter_map(|n| n.attribute("id")?.parse::<u32>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("shape id limit"))?;
+                let path = allocate(&mut zip, &mut manifest, "chart", CHART)?;
+                let id = add_rel(&mut links, &ns, "chart", &path[3..])?;
+                append(&mut xml, &anchor(&ns, at, &id, shape)?)?;
+                changes.parts.insert(
+                    path,
+                    chart_xml(self.workbook()?, sheet, &ns, *kind, title, range)?,
+                );
+                changes.parts.insert(part, xml);
+                changes.parts.insert(rels, links);
+                changes.parts.insert(MANIFEST.into(), manifest);
                 index
             }
-            ChartEdit::Replace{index,..}|ChartEdit::Delete{index}=>{
-                let (path,rel,span,plain)=refs.get(*index).ok_or_else(||invalid("unknown chart index"))?;
-                validate_chart(&mut zip,path,&ns)?;
+            ChartEdit::Replace { index, .. } | ChartEdit::Delete { index } => {
+                let (path, rel, span, plain) = refs
+                    .get(*index)
+                    .ok_or_else(|| invalid("unknown chart index"))?;
+                validate_chart(&mut zip, path, &ns)?;
                 if !*plain {
                     return Err(invalid("unsupported chart anchor"));
                 }
-                if let ChartEdit::Replace{kind,title,range,..}=edit {
-                    changes.parts.insert(path.clone(),chart_xml(self.workbook()?,sheet,&ns,*kind,title,range)?);
+                if let ChartEdit::Replace {
+                    kind, title, range, ..
+                } = edit
+                {
+                    changes.parts.insert(
+                        path.clone(),
+                        chart_xml(self.workbook()?, sheet, &ns, *kind, title, range)?,
+                    );
                 } else {
-                    let span=span.clone();
-                    let types=Document::parse(&manifest)?;
-                    let name=format!("/{path}");
-                    let entry=types.root_element().children().find(|n|n.has_tag_name("Override") && n.attribute("PartName")==Some(name.as_str()) && n.attribute("ContentType")==Some(CHART)).ok_or_else(||invalid("missing chart type"))?.range();
-                    manifest.replace_range(entry,"");
-                    links.replace_range(rel.clone(),"");
-                    xml.replace_range(span,"");
-                    changes.remove=Some(path.clone());
-                    changes.parts.insert(part,xml);
-                    changes.parts.insert(rels,links);
-                    changes.parts.insert(MANIFEST.into(),manifest);
+                    let span = span.clone();
+                    let types = Document::parse(&manifest)?;
+                    let name = format!("/{path}");
+                    let entry = types
+                        .root_element()
+                        .children()
+                        .find(|n| {
+                            n.has_tag_name("Override")
+                                && n.attribute("PartName") == Some(name.as_str())
+                                && n.attribute("ContentType") == Some(CHART)
+                        })
+                        .ok_or_else(|| invalid("missing chart type"))?
+                        .range();
+                    manifest.replace_range(entry, "");
+                    links.replace_range(rel.clone(), "");
+                    xml.replace_range(span, "");
+                    changes.remove = Some(path.clone());
+                    changes.parts.insert(part, xml);
+                    changes.parts.insert(rels, links);
+                    changes.parts.insert(MANIFEST.into(), manifest);
                 }
                 *index
             }
         };
-        let data=changes.finish(&mut zip)?;
-        let model=Model::load(self.format,self.strict,data.clone())?;
-        self.commit(model,data)?;
+        let data = changes.finish(&mut zip)?;
+        let model = Model::load(self.format, self.strict, data.clone())?;
+        self.commit(model, data)?;
         Ok(json!({"index":index,"sheet":sheet}))
     }
 }

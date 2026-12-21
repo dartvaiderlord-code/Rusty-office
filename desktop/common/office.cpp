@@ -194,6 +194,72 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
 
 void OfficeWindow::start(QString file) {
     files->addSeparator();
+    fileAction("file-check-2", "Проверить совместимость…", {}, [this] {
+        if (worker.busy() || !commitPending())
+            return;
+        Obj report;
+        templateSnapshot([&](Engine &doc) {
+            report = doc.request({{"op", "compatibility"}}).toObject();
+        });
+        QDialog dialog(this);
+        dialog.setWindowTitle("Проверка совместимости");
+        auto layout = new QVBoxLayout(&dialog);
+        auto type = report["format"].toString().toUpper();
+        if (report["strict"].toBool())
+            type += " Strict";
+        if (report["read_only"].toBool())
+            type += "   •   Только чтение";
+        layout->addWidget(new QLabel(type));
+        auto list = new QTreeWidget;
+        list->setHeaderLabels({"Элемент", "Число", "Что проверить"});
+        list->setRootIsDecorated(false);
+        list->setAlternatingRowColors(true);
+        list->setWordWrap(true);
+        list->setSelectionMode(QAbstractItemView::NoSelection);
+        layout->addWidget(list, 1);
+        auto features = report["features"].toObject();
+        auto show = [&](const char *id, QString name, QString hint) {
+            int count = features[id].toInt();
+            if (count)
+                new QTreeWidgetItem(list, {name, QString::number(count), hint});
+        };
+        show("vba", "Проекты VBA", "Макросы не выполняются. Сохраните исходное расширение файла.");
+        show("activex", "ActiveX", "Проверьте элементы управления в Microsoft Office.");
+        show("embedded", "Вложения", "Встроенные объекты могут не отображаться.");
+        show("external_links", "Внешние ссылки", "Обновите данные связанной книги в Excel.");
+        show("connections", "Источники данных", "Для обновления подключений и модели данных нужен Excel.");
+        show("slicers", "Срезы и шкалы", "Сверьте состояние фильтров в Excel.");
+        show("pivots", "Сводные таблицы", "Green обновляет только поддерживаемые отчёты, созданные здесь.");
+        show("tables", "Таблицы Excel", "Структурные изменения листов могут быть недоступны.");
+        show("special_formulas", "Особые формулы", "Сверьте пересчёт групповых формул, массивов и таблиц подстановки.");
+        show("protected_sheets", "Защищённые листы", "Запись на защищённые листы ограничена.");
+        show("conditional", "Условные форматы", "Некоторые правила и значки могут не отображаться.");
+        show("validations", "Проверки данных", "Сверьте ограничения ввода и выпадающие списки.");
+        show("charts", "Диаграммы", "Сверьте подписи, значения рядов и расположение объектов.");
+        show("revisions", "Исправления", "Вложенные правки, перемещения и изменения стилей требуют проверки в Word.");
+        show("fields", "Поля Word", "Проверьте обновляемые значения и ссылки.");
+        show("controls", "Поля формы", "Проверьте привязки и содержимое полей.");
+        show("equations", "Уравнения", "Сверьте математические символы и положение формул.");
+        show("floating", "Рисунки и фигуры", "Проверьте обтекание и расположение на странице.");
+        show("imported", "Вставки из файлов", "Проверьте импортированное содержимое в Word.");
+        list->resizeColumnToContents(0);
+        list->resizeColumnToContents(1);
+        if (!list->topLevelItemCount()) {
+            list->hide();
+            layout->addWidget(new QLabel("В проверенных частях известных признаков риска не найдено."));
+        }
+        auto note = new QLabel;
+        note->setWordWrap(true);
+        int skipped = report["skipped_parts"].toInt();
+        note->setText((skipped ? QString("Пропущено частей документа — %1. ").arg(skipped) : QString()) +
+                      "Проверка учитывает отдельные элементы разметки. Сверьте результат на копии файла.");
+        layout->addWidget(note);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog.resize(qMin(760, qMax(400, width() - 48)), list->topLevelItemCount() ? 400 : 175);
+        dialog.exec();
+    });
     fileAction("info", "О программе", {}, [this] {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +

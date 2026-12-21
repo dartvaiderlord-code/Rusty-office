@@ -118,43 +118,69 @@ impl Shift {
                     }
                 }
             }
-            let qualified = bytes.get(i) == Some(&b'!');
-            let applies = if qualified {
-                let name = text[begin..i].trim_matches('\'').replace("''", "'");
-                if name.contains([':', '[']) || text[..begin].ends_with(':') {
+            let after = skip_space(bytes, i);
+            let sheet = if bytes.get(after) == Some(&b'!') {
+                let name = sheet_name(&text[begin..i]);
+                if name.contains([':', '[']) || text[..begin].trim_end().ends_with(':') {
                     return Err(invalid("unsupported multi-sheet reference"));
                 }
-                i += 1;
-                Some(name.to_lowercase() == self.sheet)
+                i = skip_space(bytes, after + 1);
+                Some(name)
             } else {
-                local
+                None
             };
-            let start = if qualified { i } else { begin };
-            if qualified {
+            let applies = sheet.as_ref().map(|name| name == &self.sheet).or(local);
+            let start = if sheet.is_some() { i } else { begin };
+            if sheet.is_some() {
                 i = word_end(bytes, start);
             }
-            if bytes.get(i) == Some(&b'(') {
+            let after = skip_space(bytes, i);
+            if bytes.get(after) == Some(&b'(') {
                 continue;
             }
-            let first = Point::parse(&text[start..i]);
-            if bytes.get(i) == Some(&b':') {
-                let last = word_end(bytes, i + 1);
-                if matches!(bytes.get(last), Some(b'!' | b'\'' | b':' | b'('))
-                    || first.is_none()
-                    || Point::parse(&text[i + 1..last]).is_none()
+            let first = &text[start..i];
+            let Some(point) = Point::parse(first) else {
+                if bytes.get(after) == Some(&b':') {
+                    return Err(invalid("unsupported named or 3-D range"));
+                }
+                continue;
+            };
+            // Excel accepts both Data!A2:C7 and Data!A2:Data!C7.
+            // Keep the original delimiter and any surrounding whitespace.
+            let mut delimiter = None;
+            let old = if bytes.get(after) == Some(&b':') {
+                let mut next = skip_space(bytes, after + 1);
+                let end = if bytes.get(next) == Some(&b'\'') {
+                    quoted_end(bytes, next)?
+                } else {
+                    word_end(bytes, next)
+                };
+                let suffix = skip_space(bytes, end);
+                if bytes.get(suffix) == Some(&b'!') {
+                    if sheet.as_ref() != Some(&sheet_name(&text[next..end])) {
+                        return Err(invalid("unsupported multi-sheet reference"));
+                    }
+                    next = skip_space(bytes, suffix + 1);
+                }
+                let last = word_end(bytes, next);
+                if matches!(bytes.get(skip_space(bytes, last)), Some(b'!' | b':' | b'('))
+                    || Point::parse(&text[next..last]).is_none()
                 {
                     return Err(invalid("unsupported range expression"));
                 }
+                delimiter = Some(&text[i..next]);
                 i = last;
-            } else if !matches!(first, Some(Point { shape: Shape::Cell, .. })) {
+                format!("{first}:{}", &text[next..last])
+            } else if point.shape == Shape::Cell {
+                first.to_owned()
+            } else {
                 continue;
-            }
+            };
             if applies == Some(false) {
                 continue;
             }
-            let old = &text[start..i];
-            let new = self.area(old)?;
-            if new.as_deref() == Some(old) {
+            let new = self.area(&old)?;
+            if new.as_ref() == Some(&old) {
                 continue;
             }
             if applies.is_none() {
@@ -164,7 +190,11 @@ impl Shift {
             match new {
                 Some(range) => {
                     output.push_str(&text[begin..start]);
-                    output.push_str(&range);
+                    if let Some(join) = delimiter {
+                        output.push_str(&range.replacen(':', join, 1));
+                    } else {
+                        output.push_str(&range);
+                    }
                 }
                 None => output.push_str("#REF!"),
             }
@@ -176,6 +206,17 @@ impl Shift {
         }
         Ok(output)
     }
+}
+
+fn sheet_name(s: &str) -> String {
+    s.trim_matches('\'').replace("''", "'").to_lowercase()
+}
+
+fn skip_space(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
 }
 
 fn word_end(bytes: &[u8], mut i: usize) -> usize {
@@ -271,6 +312,76 @@ fn replace(node: Node<'_, '_>, attr: &str, value: &str, edits: &mut Changes) -> 
 }
 
 impl Shift {
+    // The calculation chain gives the sheet ID only when it changes. Moving
+    // coordinates preserves the order and dependency levels of surviving
+    // formulas. Removing a member would require rebuilding those levels.
+    fn chain(&self, xml: &str, sheet_id: u32) -> Result<String> {
+        let doc = Document::parse(xml)?;
+        let root = doc.root_element();
+        if !element(root, "calcChain") {
+            return Err(invalid("unexpected calculation chain"));
+        }
+        let mut current = None;
+        let mut edits = Vec::new();
+        for node in root.children().filter(Node::is_element) {
+            if !element(node, "c") {
+                return Err(invalid("unsupported calculation chain extension"));
+            }
+            if node.has_attribute("i") {
+                current = Some(number(node, "i")?);
+            }
+            if current.ok_or_else(|| invalid("calculation chain missing sheet ID"))? != sheet_id {
+                continue;
+            }
+            let old = node.attribute("r").ok_or_else(|| invalid("missing calculation address"))?;
+            Address::parse(old)?;
+            let new = self.area(old)?.ok_or_else(|| invalid("cannot delete a stored calculation chain member"))?;
+            replace(node, "r", &new, &mut edits)?;
+        }
+        splice(xml, edits)
+    }
+
+    fn frozen(&self, node: Node<'_, '_>, edits: &mut Changes) -> Result<()> {
+        let split = if self.axis == Axis::Row { "ySplit" } else { "xSplit" };
+        let Some(value) = node.attribute(split) else {
+            return Ok(());
+        };
+        let n: u32 = value.parse().map_err(|_| invalid("invalid frozen pane"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        if n >= self.limit() {
+            return Err(invalid("pane outside sheet"));
+        }
+        // The start of the scrollable region stays adjacent to the frozen
+        // block unless the user had explicitly scrolled further.
+        let frozen = if n < self.index {
+            n
+        } else if self.delete {
+            n - self.count.min(n - self.index + 1)
+        } else {
+            n + self.count
+        };
+        if frozen == 0 || frozen >= self.limit() {
+            return Err(invalid("unfreeze panes before removing or filling the whole pane"));
+        }
+        replace(node, split, &frozen.to_string(), edits)?;
+        if let Some(top) = node.attribute("topLeftCell") {
+            let mut cell = Address::parse(top)?;
+            let position = match self.axis {
+                Axis::Row => &mut cell.row,
+                Axis::Column => &mut cell.column,
+            };
+            *position = if *position == n + 1 {
+                frozen + 1
+            } else {
+                self.single(*position)?.unwrap_or(self.index).max(frozen + 1)
+            };
+            replace(node, "topLeftCell", &cell.a1(), edits)?;
+        }
+        Ok(())
+    }
+
     /// Keep a group only if at least one member survives the deletion.
     fn group(&self, parent: Node<'_, '_>, edits: &mut Changes) -> Result<()> {
         let start = edits.len();
@@ -315,6 +426,10 @@ impl Shift {
     fn metadata(&self, node: Node<'_, '_>, edits: &mut Changes) -> Result<bool> {
         let tag = node.tag_name().name();
         match tag {
+            "pane" if matches!(node.attribute("state"), Some("frozen" | "frozenSplit")) => {
+                self.frozen(node, edits)?;
+                return Ok(true);
+            }
             "sheetProtection" => return Err(invalid("protected worksheet")),
             "tableParts" | "legacyDrawing" | "drawing" | "oleObjects" | "controls"
             | "scenarios" | "sortState" | "customSheetViews" | "protectedRanges"
@@ -443,7 +558,7 @@ impl Shift {
             let old = text.text().unwrap_or("");
             let new = self.formula(old, local)?;
             if old != new {
-                edits.push((text.range(), quick_xml::escape::escape(&new).into_owned()));
+                edits.push((text.range(), quick_xml::escape::partial_escape(&new).into_owned()));
             }
         }
         if protected && (workbook || !edits.is_empty()) {
@@ -488,7 +603,19 @@ impl crate::Session {
         for i in 0..zip.len() {
             let path = zip.by_index_raw(i)?.name()?.into_owned();
             let lower = path.to_ascii_lowercase();
-            if lower.ends_with("vbaproject.bin") || lower == "xl/calcchain.xml"
+            if lower == "xl/calcchain.xml" {
+                let xml = package::xml(&mut zip, "xl/workbook.xml", 8 << 20)?;
+                let doc = Document::parse(&xml)?;
+                let entry = doc.descendants().find(|n| element(*n, "sheet") && n.attribute("name") == Some(sheet))
+                    .ok_or_else(|| invalid("missing sheet ID"))?;
+                let chain = package::xml(&mut zip, &path, 32 << 20)?;
+                let edited = shift.chain(&chain, number(entry, "sheetId")?)?;
+                if edited != chain {
+                    updates.insert(path, edited);
+                }
+                continue;
+            }
+            if lower.ends_with("vbaproject.bin")
                 || ["xl/pivotcache/", "xl/macrosheets/", "xl/tables/", "xl/charts/",
                     "xl/externallinks/", "xl/threadedcomments/", "xl/querytables/"]
                     .iter().any(|prefix| lower.starts_with(*prefix))
@@ -544,11 +671,32 @@ mod tests {
     }
 
     #[test]
+    fn calc_chain_inherits_sheet_identifiers_and_tracks_moved_cells() -> Result<()> {
+        let xml = r#"<calcChain><c r="B5" i="2"/><c r="A3" i="7"/><c r="B7" l="1"/><c r="B8" i="2"/></calcChain>"#;
+        assert_eq!(rows().chain(xml, 7)?, xml.replace("A3", "A5").replace("B7", "B9"));
+        let delete = Shift { delete: true, ..rows() };
+        assert!(delete.chain(xml, 7).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_pane_preserves_scroll_position_and_rejects_full_removal() -> Result<()> {
+        let xml = r#"<worksheet><sheetViews><sheetView><pane ySplit="4" state="frozen" topLeftCell="B5"/></sheetView></sheetViews></worksheet>"#;
+        assert_eq!(rows().rewrite(xml, true, false)?, xml.replace("B5", "B7").replace("\"4\"", "\"6\""));
+        let delete = Shift { delete: true, index: 1, count: 4, ..rows() };
+        assert!(delete.rewrite(xml, true, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn references_are_tokens_not_substrings() -> Result<()> {
         let shift = rows();
         let original = r#"IF(A3="A3""B4",LOG10($A$3),SUM('Q1''s Data'!B$1:$D4,Other!A3:B4,Rate_A3,1E10))"#;
         let expected = r#"IF(A5="A3""B4",LOG10($A$5),SUM('Q1''s Data'!B$1:$D6,Other!A3:B4,Rate_A3,1E10))"#;
         assert_eq!(shift.formula(original, Some(true))?, expected);
+        let spaced = "LOG10 (A3)+SUM('Q1''s Data'!B2 : 'Q1''s Data'!C4,2 : 5)";
+        assert_eq!(shift.formula(spaced, Some(true))?,
+            "LOG10 (A5)+SUM('Q1''s Data'!B2 : 'Q1''s Data'!C6,2 : 7)");
         let remote = "SUM('Q1''s Data'!$3:7,3:7,A:C,Sheet3!$B5)";
         assert_eq!(shift.formula(remote, Some(false))?, "SUM('Q1''s Data'!$5:9,3:7,A:C,Sheet3!$B5)");
         assert!(shift.formula("SUM(Sheet1:Sheet3!A1)", Some(true)).is_err());

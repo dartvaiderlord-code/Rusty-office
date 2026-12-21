@@ -10,6 +10,7 @@ use std::path::PathBuf;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Info,
+    Compatibility,
     ReviewChanges,
     ReviewDecision {
         revision: Option<u64>,
@@ -152,8 +153,13 @@ impl Session {
 
     pub fn execute(&mut self, req: Request) -> Result<Value> {
         let result = match req {
+            Request::Compatibility => self.compatibility_report()?,
             Request::ReviewChanges => self.review_changes()?,
-            Request::ReviewDecision { revision, id, accept } => {
+            Request::ReviewDecision {
+                revision,
+                id,
+                accept,
+            } => {
                 self.check(revision)?;
                 self.review_decision(id, accept)?
             }
@@ -161,11 +167,22 @@ impl Session {
                 self.check(revision)?;
                 self.track_change(&change)?
             }
-            Request::ShiftCells {revision,sheet,axis,index,count,delete} => {
+            Request::ShiftCells {
+                revision,
+                sheet,
+                axis,
+                index,
+                count,
+                delete,
+            } => {
                 self.check(revision)?;
                 json!(self.shift_cells(&sheet, axis, index, count, delete)?)
             }
-            Request::EditChart { revision, sheet, chart } => {
+            Request::EditChart {
+                revision,
+                sheet,
+                chart,
+            } => {
                 self.check(revision)?;
                 self.edit_chart(&sheet, &chart)?
             }

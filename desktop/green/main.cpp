@@ -214,19 +214,8 @@ class Green : public OfficeWindow {
             return;
         if (filterMasksRows)
             throw QString("Сначала снимите условия фильтра на вкладке «Данные».");
-        const auto selected = selection();
-        if (!selected.isValid())
-            throw QString("Выберите данные для сортировки.");
-        QRect area(QPoint(selected.left(), selected.top()), QPoint(selected.right(), selected.bottom()));
-        const auto &index = indexForSheet();
-        if (area.width() == 1 && area.height() == 1) {
-            const auto origin = area.topLeft();
-            if (grid->filterArea.contains(origin))
-                area = grid->filterArea;
-            else
-                worker.run([&](Engine &) { area = index.region(origin); });
-        }
-        SortDialog dialog(this, index, area, grid->currentIndex().column(), descending);
+        const auto area = dataArea();
+        SortDialog dialog(this, indexForSheet(), area, grid->currentIndex().column(), descending);
         if (dialog.exec() == QDialog::Accepted)
             applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending());
     }

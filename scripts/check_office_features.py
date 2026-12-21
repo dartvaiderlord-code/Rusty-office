@@ -108,3 +108,7 @@ if __name__ == "__main__":
         print("Tracked insertion/deletion, author, accepted and rejected formatting OK")
         chart, pivot = spreadsheet(cli, root)
         print("Cross-sheet shifts, formula caches, four charts, three pivot aggregations OK")
+        for filename, key, count in [(tracked, "revisions", 2), (pivot, "pivots", 1), (chart, "charts", 1)]:
+            data = request(cli, filename, dict(op="compatibility"))
+            assert data["features"][key] == count and data["skipped_parts"] == 0, data
+        print("Compatibility inventory for DOCX and XLSX OK")

@@ -53,11 +53,11 @@ void Green::shiftMenu(QMenu *menu, bool rows) {
 void Green::headerMenu(QHeaderView *header, bool rows) {
     header->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(header, &QWidget::customContextMenuRequested, this, [this, header, rows](QPoint p) {
-        const int i = header->logicalIndexAt(p);
+        const int i = grid->sectionAt(header, rows ? p.y() : p.x());
         if (i < 0 || cells->locked || formulaPending)
             return;
         auto model = grid->selectionModel();
-        if (rows ? !model->isRowSelected(i) : !model->isColumnSelected(i)) {
+        if (rows ? !model->isRowSelected(i, {}) : !model->isColumnSelected(i, {})) {
             const auto index = cells->index(rows ? i : 0, rows ? 0 : i);
             model->setCurrentIndex(index, QItemSelectionModel::ClearAndSelect |
                                    (rows ? QItemSelectionModel::Rows : QItemSelectionModel::Columns));
