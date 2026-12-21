@@ -433,6 +433,7 @@ class Blue : public OfficeWindow {
     QToolButton *commentsButton = nullptr;
     QWidget *commentsPanel = new QWidget;
     QTextEdit *commentText = new QTextEdit;
+    Array unanchoredComments;
     Obj metadata;
     QByteArray hash;
     bool imported = false;
@@ -449,6 +450,7 @@ class Blue : public OfficeWindow {
             edit->redo();
         else
             edit->undo();
+        showComments();
     }
     void scale(int v) override {
         paper->setTransform(QTransform::fromScale(v / 100., v / 100.));
@@ -477,6 +479,13 @@ class Blue : public OfficeWindow {
         source.reset();
         if (!name.isEmpty() && !edit->isReadOnly())
             source.emplace(edit->document());
+        unanchoredComments = {};
+        QSet<int> anchored;
+        for (auto item : currentComments())
+            anchored.insert(item.toObject()["id"].toInt(-1));
+        for (auto item : metadata.value("comment_entries").toArray())
+            if (!anchored.contains(item.toObject()["id"].toInt(-1)))
+                unanchoredComments.append(item);
         edit->moveCursor(QTextCursor::Start);
         rebuildOutline();
         showComments();
@@ -522,31 +531,202 @@ class Blue : public OfficeWindow {
         outline->expandAll();
         outlineHelp->setVisible(!outline->topLevelItemCount());
     }
+    Array currentComments() const {
+        Array entries;
+        for (auto block = edit->document()->begin(); block.isValid(); block = block.next()) {
+            QMap<int, Obj> ordered;
+            for (auto note : wordComments(block)) {
+                int start = block.position() + note.value("start").toInt();
+                note["start"] = start;
+                note["end"] = block.position() + note.value("end").toInt();
+                ordered.insert(start, note);
+            }
+            for (const auto &note : ordered)
+                entries.append(note);
+        }
+        for (auto item : unanchoredComments)
+            entries.append(item);
+        return entries;
+    }
+    void nextComment() {
+        Obj first, next;
+        for (auto item : currentComments()) {
+            auto note = item.toObject();
+            if (!note.contains("start"))
+                continue;
+            if (first.isEmpty())
+                first = note;
+            if (note["start"].toInt() > edit->textCursor().selectionStart()) {
+                next = note;
+                break;
+            }
+        }
+        if (next.isEmpty())
+            next = first;
+        if (next.isEmpty()) {
+            message("Нет примечаний с доступным фрагментом текста.");
+            return;
+        }
+        QTextCursor cursor(edit->document());
+        cursor.setPosition(next["start"].toInt());
+        cursor.setPosition(next["end"].toInt(), QTextCursor::KeepAnchor);
+        edit->setTextCursor(cursor);
+        commentsButton->setChecked(true);
+        showComments();
+        paper->focusEditor();
+        paper->reveal();
+    }
+    void comment(bool remove = false, bool existing = false) {
+        if (edit->isReadOnly())
+            return;
+        auto cursor = edit->textCursor();
+        const auto block = cursor.block();
+        const int start = cursor.selectionStart() - block.position();
+        const int end = cursor.selectionEnd() - block.position();
+        if (cursor.currentTable() || cursor.hasComplexSelection() || start < 0 ||
+            end >= block.length() || block.text().contains(QChar::ObjectReplacementCharacter) ||
+            block.text().contains(QChar::LineSeparator)) {
+            message("Выберите фрагмент одного абзаца без рисунков, уравнений и таблиц.");
+            return;
+        }
+        Obj current;
+        auto overlaps = [&](int a, int b) {
+            return start < b && (start == end ? start >= a : end > a);
+        };
+        for (const auto &link : wordLinks(block))
+            if (overlaps(link.start, link.end)) {
+                message("Выберите фрагмент без гиперссылок.");
+                return;
+            }
+        for (auto note : wordComments(block)) {
+            int a = note.value("start").toInt(), b = note.value("end").toInt();
+            if (!overlaps(a, b))
+                continue;
+            if (start < a || end > b || note.value("disjoint").toBool()) {
+                message("Выберите фрагмент внутри одного примечания.");
+                return;
+            }
+            current = note;
+            current.remove("start");
+            current.remove("end");
+            cursor.setPosition(block.position() + a);
+            cursor.setPosition(block.position() + b, QTextCursor::KeepAnchor);
+            break;
+        }
+        if ((remove || existing) && current.isEmpty()) {
+            message("Установите курсор внутри примечания или выберите «Следующее».");
+            return;
+        }
+        if (cursor.selectedText().trimmed().isEmpty()) {
+            message("Выделите текст, к которому хотите добавить примечание.");
+            return;
+        }
+        Obj note;
+        if (!remove) {
+            const bool adding = current.isEmpty();
+            QDialog dialog(this);
+            dialog.setObjectName("commentEditor");
+            dialog.setWindowTitle(adding ? "Новое примечание" : "Изменить примечание");
+            auto form = new QFormLayout(&dialog);
+            auto anchor = new QLabel;
+            anchor->setTextFormat(Qt::PlainText);
+            anchor->setText(anchor->fontMetrics().elidedText(cursor.selectedText(), Qt::ElideRight, 360));
+            form->addRow("Фрагмент", anchor);
+            auto author = new QLineEdit(adding ? QSettings().value("comments/author", "Rusty Office").toString()
+                                              : current["author"].toString());
+            author->setObjectName("author");
+            author->setReadOnly(!adding);
+            form->addRow("Автор", author);
+            auto body = new QLineEdit(current.value("text").toString());
+            body->setObjectName("commentBody");
+            body->setMinimumWidth(360);
+            form->addRow("Примечание", body);
+            auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            auto ok = buttons->button(QDialogButtonBox::Ok);
+            ok->setText(adding ? "Добавить" : "Применить");
+            auto validate = [=] {
+                auto name = author->text().trimmed().toUtf8();
+                auto text = body->text().trimmed().toUtf8();
+                ok->setEnabled(!text.isEmpty() && text.size() <= 32767 && !text.contains('\t') &&
+                               (!adding || (!name.isEmpty() && name.size() <= 255 && !name.contains('\t'))));
+            };
+            connect(body, &QLineEdit::textChanged, &dialog, validate);
+            connect(author, &QLineEdit::textChanged, &dialog, validate);
+            connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            form->addRow(buttons);
+            validate();
+            body->setFocus();
+            if (dialog.exec() != QDialog::Accepted || !ok->isEnabled())
+                return;
+            note = current;
+            if (adding) {
+                QSet<int> ids;
+                for (auto item : currentComments())
+                    ids.insert(item.toObject()["id"].toInt(-1));
+                for (auto item : metadata.value("comment_entries").toArray())
+                    ids.insert(item.toObject()["id"].toInt(-1));
+                int id = 0;
+                while (ids.contains(id))
+                    ++id;
+                note["id"] = id;
+                note["author"] = author->text().trimmed();
+                QSettings().setValue("comments/author", author->text().trimmed());
+            }
+            note["text"] = body->text().trimmed();
+            if (note == current)
+                return;
+        }
+        QTextCharFormat annotation;
+        annotation.setProperty(paragraph::Comment, note);
+        cursor.mergeCharFormat(annotation);
+        edit->setTextCursor(cursor);
+        commentsButton->setChecked(true);
+        showComments();
+        paper->focusEditor();
+    }
     void showComments() {
         commentsPanel->setVisible(commentsButton->isChecked());
-        if (!commentsButton->isChecked())
+        if (!commentsButton->isChecked()) {
+            edit->setExtraSelections({});
             return;
+        }
         commentText->clear();
         QTextCursor cursor(commentText->document());
         QTextCharFormat author, text;
         author.setFontWeight(QFont::Bold);
         author.setForeground(QColor("#2054ad"));
         text.setForeground(QColor("#233348"));
-        auto entries = metadata["comment_entries"].toArray();
+        auto entries = currentComments();
+        QList<QTextEdit::ExtraSelection> marks;
+        int selected = 0;
         if (entries.isEmpty())
-            cursor.insertText("В сохранённом документе нет примечаний.", text);
+            cursor.insertText("Нет примечаний. Выделите текст и нажмите Ctrl+Alt+M.", text);
         for (auto entry : entries) {
             const auto item = entry.toObject();
             auto name = item["author"].toString();
             if (name.isEmpty())
                 name = "Без подписи";
+            if (item.contains("start")) {
+                QTextEdit::ExtraSelection mark;
+                mark.cursor = QTextCursor(edit->document());
+                mark.cursor.setPosition(item["start"].toInt());
+                mark.cursor.setPosition(item["end"].toInt(), QTextCursor::KeepAnchor);
+                mark.format.setBackground(QColor("#ffedb5"));
+                marks.append(mark);
+                if (mark.cursor.selectionStart() == edit->textCursor().selectionStart())
+                    selected = cursor.position();
+                cursor.insertText("«" + mark.cursor.selectedText().left(64) + "»\n", text);
+            }
             cursor.insertText(name + "\n", author);
             if (!item["date"].toString().isEmpty())
                 cursor.insertText(item["date"].toString() + "\n", text);
             cursor.insertText(item["text"].toString() + "\n\n", text);
         }
-        commentText->moveCursor(QTextCursor::Start);
-        paper->focusEditor();
+        edit->setExtraSelections(marks);
+        cursor.setPosition(selected);
+        commentText->setTextCursor(cursor);
+        commentText->ensureCursorVisible();
     }
     void setupComments(QHBoxLayout *workspace) {
         workspace->addWidget(commentsPanel);
@@ -807,6 +987,8 @@ class Blue : public OfficeWindow {
             engine.request({{"op", "insert_pictures"}, {"pictures", draft.encodedPictures()}});
         if (!draft.links.isEmpty())
             engine.request({{"op", "word"}, {"edits", draft.links}});
+        if (!draft.comments.isEmpty())
+            engine.request({{"op", "word"}, {"edits", draft.comments}});
     }
     void patch(Engine &engine, Engine &current, const Array &edits) {
         engine.openBytes(current.output("original"));
@@ -844,7 +1026,11 @@ class Blue : public OfficeWindow {
                     Engine next;
                     try {
                         patch(next, current, *changes);
-                    } catch (const QString &) {
+                    } catch (const QString &error) {
+                        for (auto edit : *changes)
+                            if (edit.toObject()["op"] == "patch_comment")
+                                throw QString("Не удалось изменить примечание в исходной разметке. "
+                                              "Изменения остались в редакторе.\n") + error;
                         // Only a failed patch permits offering a simplified copy.
                         // A save error must propagate, never retry it as a new document.
                         return;
@@ -879,9 +1065,12 @@ class Blue : public OfficeWindow {
                 save(current, next);
             });
             source.reset();
-            metadata.remove("comment_entries");
-            showComments();
+            unanchoredComments = {};
         }
+        auto comments = currentComments();
+        metadata["comment_entries"] = comments;
+        metadata["comments"] = comments.size();
+        showComments();
         imported = false;
         warning->setVisible(preserved);
         if (preserved)
@@ -1075,6 +1264,11 @@ class Blue : public OfficeWindow {
             cursor.setPosition(block.position() + link.end, QTextCursor::KeepAnchor);
             break;
         }
+        for (auto note : wordComments(block))
+            if (start < note.value("end").toInt() && end > note.value("start").toInt()) {
+                message("Выберите фрагмент без примечаний.");
+                return;
+            }
         if (cursor.selectedText().trimmed().isEmpty()) {
             message("Выделите текст или установите курсор внутри ссылки и нажмите Ctrl+K.");
             return;
@@ -1438,6 +1632,8 @@ class Blue : public OfficeWindow {
                             if (from >= to || original.objectType() != QTextFormat::NoObject)
                                 continue;
                             QTextCharFormat keep;
+                            if (original.hasProperty(paragraph::Comment))
+                                keep.setProperty(paragraph::Comment, original.property(paragraph::Comment));
                             if (original.isAnchor()) {
                                 keep.setAnchor(true);
                                 keep.setAnchorHref(original.anchorHref());
@@ -1615,8 +1811,18 @@ class Blue : public OfficeWindow {
             palette->addAction(QIcon(sample), shade.second, this, [mark, color] { mark(QBrush(color)); });
         }
         auto review = tab("Рецензирование");
-        commentsButton = button(group(review, "Сохранённый документ"), "text-quote", "Примечания",
-                                [this] { showComments(); }, true, true);
+        auto notes = row();
+        group(review, "Примечания")->addLayout(notes);
+        auto addNote = button(notes, "plus", "Новое примечание", [this] { comment(); }, true);
+        addNote->setToolTip("Новое примечание (Ctrl+Alt+M)");
+        shortcut(QKeySequence("Ctrl+Alt+M"), [this] { comment(); });
+        button(notes, "letter-text", "Изменить примечание", [this] { comment(false, true); }, true);
+        button(notes, "x", "Удалить примечание", [this] { comment(true); }, true);
+        button(notes, "chevron-down", "Следующее", [this] { nextComment(); }, true);
+        commentsButton = button(notes, "text-quote", "Примечания", [this] {
+            showComments();
+            paper->focusEditor();
+        }, true, true);
         button(group(review, "Подсчёт"), "hash", "Статистика", [this] { showStatistics(); }, true);
         shortcut(QKeySequence("Ctrl+Shift+G"), [this] { showStatistics(); });
         auto view = tab("Вид");
@@ -1667,6 +1873,8 @@ public:
         });
         connect(&countWords, &QTimer::timeout, this, [this] {
             rebuildOutline();
+            if (commentsButton->isChecked())
+                showComments();
             auto counts = statistics(edit->toPlainText());
             detail->setText(QString("Слов   %1      •      Знаков   %2").arg(counts.words).arg(counts.withSpaces));
         });

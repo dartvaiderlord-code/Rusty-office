@@ -321,8 +321,136 @@ fn imported_filter_recalculates_aggregate_and_subtotal_without_private_metadata(
     assert!(!xml.contains("RustyOffice.AutoFilter.Rows"));
     check_total(&mut doc, "A4", 3.)?;
     check_total(&mut doc, "A5", 3.)?;
+    let imported = doc.snapshot();
+    doc.request(br#"{"op":"excel","edits":[{"sheet":"Sheet1","at":"B2","values":[["B"]]}]}"#)?;
+    check_total(&mut doc, "A5", 3.)?;
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*imported);
+    doc.redo()?;
+    let mut doc = Session::from_bytes(doc.snapshot())?;
+    assert_eq!(hidden(&doc, "Sheet1")?, vec![2]);
+    check_total(&mut doc, "A5", 3.)?;
     filter(&mut doc, "Sheet1", None, json!([]))?;
+    assert!(hidden(&doc, "Sheet1")?.is_empty());
     check_total(&mut doc, "A4", 5.)?;
     check_total(&mut doc, "A5", 5.)?;
+    Ok(())
+}
+
+#[test]
+fn imported_filter_without_totals_remembers_hidden_rows_across_edits() -> Result<()> {
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet
+        .write(0, 0, "Group")?
+        .write(1, 0, "A")?
+        .write(2, 0, "B")?
+        .write(3, 0, "B")?
+        .autofilter(0, 0, 3, 0)?;
+    let rule = rusty_office::rust_xlsxwriter::FilterCondition::new().add_list_filter("B");
+    sheet.filter_column(0, &rule)?;
+    sheet.set_row_hidden(3)?;
+    let mut doc = Session::from_workbook(&mut workbook)?;
+    assert_eq!(hidden(&doc, "Sheet1")?, vec![2, 4]);
+    doc.request(br#"{"op":"excel","edits":[{"sheet":"Sheet1","at":"A2","values":[["B"]]}]}"#)?;
+    doc.request(br#"{"op":"excel","edits":[{"sheet":"Sheet1","at":"A4","values":[["A"]]}]}"#)?;
+    let mut reopened = Session::from_bytes(doc.snapshot())?;
+    assert_eq!(hidden(&reopened, "Sheet1")?, vec![2, 4]);
+    filter(&mut reopened, "Sheet1", None, json!([]))?;
+    assert_eq!(hidden(&reopened, "Sheet1")?, vec![4]);
+    let data = excel::range(reopened.workbook()?, "Sheet1", "A2", 3, 1)?;
+    assert_eq!(data[0][0]["value"], "B");
+    assert_eq!(data[2][0]["value"], "A");
+    Ok(())
+}
+
+#[test]
+fn dependent_multiline_text_cache_tracks_filtered_totals() -> Result<()> {
+    let mut workbook = Workbook::new();
+    let text = "Видно\n12\t<шт.> & итог";
+    workbook
+        .add_worksheet()
+        .write(0, 0, "Count")?
+        .write(1, 0, 12)?
+        .write(2, 0, 15)?
+        .write_formula(3, 0, "=SUBTOTAL(9,A2:A3)")?
+        .write(0, 1, text)?
+        .write(1, 1, "Все")?
+        .write_formula(4, 0, "=IF(A4=12,B1,B2)")?;
+    let mut doc = Session::from_workbook(&mut workbook)?;
+    filter(
+        &mut doc,
+        "Sheet1",
+        Some("A1:A3"),
+        json!([{"column":1,"values":["12"]}]),
+    )?;
+    let mut reopened = Session::from_bytes(doc.snapshot())?;
+    let value = excel::range(reopened.workbook()?, "Sheet1", "A5", 1, 1)?;
+    assert_eq!(value[0][0]["value"], text);
+    let xml = part(reopened.bytes(), "xl/worksheets/sheet1.xml")?;
+    let parsed = roxmltree::Document::parse(&xml)?;
+    let cell = parsed
+        .descendants()
+        .find(|n| n.has_tag_name("c") && n.attribute("r") == Some("A5"))
+        .unwrap();
+    assert_eq!(cell.attribute("t"), Some("str"));
+    let cached = cell
+        .children()
+        .find(|n| n.has_tag_name("v"))
+        .and_then(|n| n.text());
+    assert_eq!(cached, Some(text));
+    Ok(())
+}
+
+#[test]
+fn edit_report_counts_errors_after_hydrating_filtered_totals() -> Result<()> {
+    let mut workbook = Workbook::new();
+    workbook
+        .add_worksheet()
+        .write(0, 0, "Count")?
+        .write(1, 0, 0)?
+        .write(2, 0, 1)?
+        .write_formula(3, 0, "=1/SUBTOTAL(9,A2:A3)")?;
+    let mut doc = Session::from_workbook(&mut workbook)?;
+    filter(
+        &mut doc,
+        "Sheet1",
+        Some("A1:A3"),
+        json!([{"column":1,"values":["0"]}]),
+    )?;
+    // The full sum is one, but only the zero-valued row is visible.
+    let response: Value = serde_json::from_slice(
+        &doc.request(br#"{"op":"excel","edits":[{"sheet":"Sheet1","at":"B2","values":[[7]]}]}"#)?,
+    )?;
+    assert_eq!(response["result"]["errors"], 1);
+    let info: Value = serde_json::from_slice(&doc.request(br#"{"op":"info"}"#)?)?;
+    assert_eq!(
+        response["result"]["requires_excel_recalc"],
+        info["result"]["requires_excel_recalc"]
+    );
+    let mut reopened = Session::from_bytes(doc.snapshot())?;
+    let cell = excel::range(reopened.workbook()?, "Sheet1", "A4", 1, 1)?;
+    assert_eq!(cell[0][0]["value"]["error"], "#DIV/0!");
+    let xml = part(reopened.bytes(), "xl/worksheets/sheet1.xml")?;
+    let parsed = roxmltree::Document::parse(&xml)?;
+    let total = parsed
+        .descendants()
+        .find(|n| n.has_tag_name("c") && n.attribute("r") == Some("A4"))
+        .unwrap();
+    assert_eq!(total.attribute("t"), Some("e"));
+    assert_eq!(
+        total
+            .children()
+            .find(|n| n.has_tag_name("v"))
+            .and_then(|n| n.text()),
+        Some("#DIV/0!")
+    );
+    // The reverse case: the full sum is zero but the visible sum is -1.
+    let response: Value = serde_json::from_slice(
+        &reopened
+            .request(br#"{"op":"excel","edits":[{"sheet":"Sheet1","at":"A2","values":[[-1]]}]}"#)?,
+    )?;
+    assert_eq!(response["result"]["errors"], 0);
+    check_total(&mut reopened, "A4", -1.)?;
     Ok(())
 }

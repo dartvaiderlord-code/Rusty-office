@@ -38,6 +38,8 @@ try {
     $wordOut = Join-Path $work 'edited.docx'
     $excelIn = Join-Path $work 'input.xlsx'
     $excelOut = Join-Path $work 'edited.xlsx'
+    $reviewed = Join-Path $work 'reviewed.docx'
+    $sorted = Join-Path $work 'sorted.xlsx'
     $filtered = Join-Path $work 'filtered.xlsx'
     if ($CheckCommands) {
         # Run the same command sequence in CI, even when Office is unavailable.
@@ -85,15 +87,19 @@ try {
     }
 
     Set-FixtureContent $wordIn $wordOut '{"op":"word","edits":[{"op":"patch_text","paragraph":0,"from":"Order 310","text":"Order 311"},{"op":"patch_format","paragraph":0,"from":"Order 311","spans":[{"start":6,"end":9,"font":{"italic":true}}]}]}'
+    Set-FixtureContent $wordOut $reviewed '{"op":"word","edits":[{"op":"patch_comment","paragraph":0,"from":"Order 311","start":6,"end":9,"id":1,"text":"Confirm this number","author":"Review"}]}'
     Set-FixtureContent $excelIn $excelOut '{"op":"excel","edits":[{"sheet":"Sales","at":"B2","values":[[7]]}]}'
-    Set-FixtureContent $excelOut $filtered '{"op":"change_layout","sheet":"Sales","changes":[{"action":"auto_filter","range":"A1:D3","filters":[{"column":1,"values":["North"],"blank":false}]}]}'
+    Set-FixtureContent $excelOut $sorted '{"op":"sort_range","sheet":"Sales","range":"A1:D3","column":2,"header":true,"descending":false}'
+    Set-FixtureContent $sorted $filtered '{"op":"change_layout","sheet":"Sales","changes":[{"action":"auto_filter","range":"A1:D3","filters":[{"column":1,"values":["North"],"blank":false}]}]}'
     if ($CheckCommands) {
         $value = Invoke-OfficeCli info $filtered | ConvertFrom-Json
         if ($value.result.sheets[0] -ne 'Sales') { throw 'Fixture did not round-trip.' }
         Write-Output 'CLI fixtures passed. No Microsoft applications were launched.'
     } else {
-        $doc = $word.Documents.Open($wordOut, $false, $true, $false)
+        $doc = $word.Documents.Open($reviewed, $false, $true, $false)
         if ($doc.Content.Text.Trim() -ne 'Order 311' -or
+            $doc.Comments.Count -ne 1 -or $doc.Comments.Item(1).Range.Text.Trim() -ne 'Confirm this number' -or
+            $doc.Comments.Item(1).Scope.Text -ne '311' -or
             $doc.Range(0,5).Font.Bold -ne -1 -or $doc.Range(6,9).Font.Italic -ne -1 -or
             $doc.Sections.Item(1).Headers.Item(1).Range.Text.Trim() -ne 'Original header') {
             throw 'Unexpected content or styles after opening edited DOCX in Word.'
@@ -101,9 +107,10 @@ try {
         $book = $excel.Workbooks.Open($filtered, 0, $true)
         $sheet = $book.Worksheets.Item('Sales')
         $sheet.Calculate()
-        if ($sheet.Range('D2').Formula -ne '=B2*C2' -or $sheet.Range('D2').Value2 -ne 21 -or
-            $sheet.Range('D3').Value2 -ne 20 -or !$sheet.Range('A3').EntireRow.Hidden -or
-            $sheet.Range('A2').EntireRow.Hidden -or !$sheet.Range('A1').Font.Bold) {
+        if ($sheet.Range('D2').Formula -ne '=B2*C2' -or $sheet.Range('D2').Value2 -ne 20 -or
+            $sheet.Range('D3').Formula -ne '=B3*C3' -or $sheet.Range('D3').Value2 -ne 21 -or
+            $sheet.Range('A2').Value2 -ne 'South' -or !$sheet.Range('A2').EntireRow.Hidden -or
+            $sheet.Range('A3').EntireRow.Hidden -or !$sheet.Range('A1').Font.Bold) {
             throw 'Unexpected values, filter, formula or styles after opening edited XLSX in Excel.'
         }
         Write-Output "Round trip passed on Word $($word.Version) and Excel $($excel.Version)."

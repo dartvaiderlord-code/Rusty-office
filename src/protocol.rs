@@ -10,6 +10,14 @@ use std::path::PathBuf;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Info,
+    SortRange {
+        revision: Option<u64>,
+        sheet: String,
+        range: String,
+        column: u32,
+        header: bool,
+        descending: bool,
+    },
     RenameSheet {
         revision: Option<u64>,
         sheet: String,
@@ -122,6 +130,17 @@ impl Session {
                 self.check(revision)?;
                 self.change_layout(&sheet, &changes)?;
                 Value::Null
+            }
+            Request::SortRange {
+                revision,
+                sheet,
+                range,
+                column,
+                header,
+                descending,
+            } => {
+                self.check(revision)?;
+                json!(self.sort_range(&sheet, &range, column, header, descending)?)
             }
             Request::RenameSheet {
                 revision,

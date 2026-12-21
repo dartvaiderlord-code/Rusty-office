@@ -339,6 +339,90 @@ public:
         auto freshLink = tmp.filePath("Новая ссылка.docx");
         REQUIRE(win.saveFile(freshLink) && win.openFile(freshLink));
         REQUIRE(win.edit->document()->find("сайт").charFormat().anchorHref() == website);
+        auto reviewCommand = [&](QString title) {
+            for (auto button : win.findChildren<QToolButton *>())
+                if (button->text() == title) {
+                    button->click();
+                    return;
+                }
+            qFatal("Missing command: %s", qPrintable(title));
+        };
+        auto writeComment = [&](QString previous, QString next) {
+            win.activateWindow();
+            win.paper->focusEditor();
+            QTest::qWait(70);
+            QTimer::singleShot(40, &win, [=] {
+                auto dialog = QApplication::activeModalWidget();
+                REQUIRE(dialog && dialog->objectName() == "commentEditor");
+                auto author = dialog->findChild<QLineEdit *>("author");
+                auto text = dialog->findChild<QLineEdit *>("commentBody");
+                auto buttons = dialog->findChild<QDialogButtonBox *>();
+                REQUIRE(author && text && buttons && text->text() == previous);
+                if (previous.isEmpty())
+                    author->setText("Мария");
+                else
+                    REQUIRE(author->isReadOnly() && author->text() == "Мария");
+                auto ok = buttons->button(QDialogButtonBox::Ok);
+                text->setText("  ");
+                REQUIRE(!ok->isEnabled());
+                text->setText(next);
+                REQUIRE(ok->isEnabled());
+                ok->click();
+            });
+            if (previous.isEmpty())
+                QTest::keyClick(win.paper, Qt::Key_M, Qt::ControlModifier | Qt::AltModifier);
+            else
+                reviewCommand("Изменить примечание");
+            REQUIRE(win.modified && win.commentText->toPlainText().contains(next));
+        };
+        REQUIRE(win.openFile({}));
+        win.edit->insertPlainText("📦 Заказ принят");
+        win.edit->setTextCursor(win.edit->document()->find("Заказ"));
+        writeComment({}, "Сверить <сумму> & НДС");
+        REQUIRE(win.currentComments().size() == 1);
+        win.history(false);
+        REQUIRE(win.currentComments().isEmpty() && win.edit->toPlainText() == "📦 Заказ принят");
+        win.history(true);
+        auto memo = tmp.filePath("Примечание.docx");
+        REQUIRE(win.saveFile(memo) && win.openFile(memo));
+        REQUIRE(win.currentComments().size() == 1);
+        reviewCommand("Следующее");
+        REQUIRE(win.edit->textCursor().selectedText() == "Заказ");
+        writeComment("Сверить <сумму> & НДС", "Сумма верна");
+        changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 1);
+        auto notePatch = changes->first().toObject();
+        REQUIRE(notePatch["op"] == "patch_comment" && notePatch["start"].toInt() == 2 &&
+                notePatch["end"].toInt() == 7 && notePatch["expected_text"] == "Сверить <сумму> & НДС");
+        auto editedMemo = tmp.filePath("Примечание исправлено.docx");
+        REQUIRE(win.saveFile(editedMemo) && win.source && win.openFile(editedMemo));
+        REQUIRE(win.commentText->toPlainText().contains("Сумма верна"));
+        reviewCommand("Следующее");
+        reviewCommand("Удалить примечание");
+        REQUIRE(win.currentComments().isEmpty());
+        win.history(false);
+        REQUIRE(win.currentComments().size() == 1 && !win.modified);
+        win.history(true);
+        auto withoutMemo = tmp.filePath("Примечание удалено.docx");
+        REQUIRE(win.saveFile(withoutMemo) && win.source && win.openFile(withoutMemo));
+        REQUIRE(win.currentComments().isEmpty() && win.edit->toPlainText() == "📦 Заказ принят");
+        // The text is still pending when the comment is created.
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->insertPlainText(" сегодня");
+        win.edit->setTextCursor(win.edit->document()->find("сегодня"));
+        writeComment({}, "Указать дату");
+        changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 2);
+        REQUIRE(changes->first().toObject()["op"] == "patch_text");
+        REQUIRE(changes->last().toObject()["op"] == "patch_comment");
+        auto pendingMemo = tmp.filePath("Примечание к правке.docx");
+        REQUIRE(win.saveFile(pendingMemo) && win.source && win.openFile(pendingMemo));
+        reviewCommand("Следующее");
+        REQUIRE(win.edit->textCursor().selectedText() == "сегодня");
+        REQUIRE(win.commentText->toPlainText().contains("Указать дату"));
+        REQUIRE(readWord(engine, memo).info["comment_entries"].toArray().first().toObject()["text"]
+                == "Сверить <сумму> & НДС");
+        win.commentsButton->click();
         auto picture = tmp.filePath("Image.docx");
         auto bytes = pictureSample(picture);
         REQUIRE(win.openFile(picture));

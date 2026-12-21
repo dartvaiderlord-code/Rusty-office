@@ -6,15 +6,27 @@ use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 
-const RELS: &str = "word/_rels/document.xml.rels";
-const PR: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+pub(super) const RELS: &str = "word/_rels/document.xml.rels";
+pub(super) const PR: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 
-struct Request<'a> {
-    from: &'a str,
-    start: usize,
-    end: usize,
-    url: Option<&'a str>,
-    expected: Option<&'a str>,
+pub(super) struct Request<'a> {
+    pub(super) from: &'a str,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) action: Action<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Action<'a> {
+    Link {
+        url: Option<&'a str>,
+        expected: Option<&'a str>,
+    },
+    Comment {
+        id: i32,
+        new: bool,
+        remove: bool,
+    },
 }
 
 fn valid_authority(authority: &str) -> bool {
@@ -90,7 +102,7 @@ fn validate_url(url: &str) -> Result<()> {
 }
 
 #[derive(Default)]
-struct Relationships<'a> {
+pub(super) struct Relationships<'a> {
     ns: &'static str,
     ids: HashSet<&'a str>,
     targets: HashMap<&'a str, &'a str>,
@@ -100,7 +112,7 @@ struct Relationships<'a> {
 }
 
 impl<'a> Relationships<'a> {
-    fn new(root: Node<'a, 'a>, strict: bool) -> Result<Self> {
+    pub(super) fn new(root: Node<'a, 'a>, strict: bool) -> Result<Self> {
         if !root.has_tag_name((PR, "Relationships")) {
             return Err(invalid("invalid Word relationships"));
         }
@@ -168,29 +180,33 @@ impl<'a> Relationships<'a> {
             }
         }
         if !self.added.is_empty() {
-            let source = &rels[root.range()];
-            if source.ends_with("/>") {
-                let name = source[1..]
-                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .next()
-                    .unwrap();
-                edits.push((
-                    root.range().end - 2..root.range().end,
-                    format!(">{}</{name}>", self.added),
-                ));
-            } else {
-                let at = root.range().start
-                    + source
-                        .rfind("</")
-                        .ok_or_else(|| invalid("missing relationships end"))?;
-                edits.push((at..at, self.added));
-            }
+            edits.push(append(rels, root, &self.added)?);
         }
         splice(rels, edits, 4 << 20)
     }
 }
 
-fn splice(xml: &str, edits: Vec<Patch>, limit: usize) -> Result<String> {
+pub(super) fn append(rels: &str, root: Node<'_, '_>, value: &str) -> Result<Patch> {
+    let source = &rels[root.range()];
+    if source.ends_with("/>") {
+        let name = source[1..]
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap();
+        Ok((
+            root.range().end - 2..root.range().end,
+            format!(">{value}</{name}>"),
+        ))
+    } else {
+        let at = root.range().start
+            + source
+                .rfind("</")
+                .ok_or_else(|| invalid("missing relationships end"))?;
+        Ok((at..at, value.to_owned()))
+    }
+}
+
+pub(super) fn splice(xml: &str, edits: Vec<Patch>, limit: usize) -> Result<String> {
     let mut result = String::new();
     let mut pos = 0;
     for (range, replacement) in edits {
@@ -209,10 +225,10 @@ fn splice(xml: &str, edits: Vec<Patch>, limit: usize) -> Result<String> {
     Ok(result)
 }
 
-struct Chunk<'a> {
-    node: Node<'a, 'a>,
-    start: usize,
-    end: usize,
+pub(super) struct Chunk<'a> {
+    pub(super) node: Node<'a, 'a>,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 fn paragraph<'a>(
@@ -310,6 +326,13 @@ fn paragraph<'a>(
             return Err(invalid("select the whole Word hyperlink"));
         }
         let selected = &chunks[start..stop];
+        let (url, expected) = match op.action {
+            Action::Comment { id, new, remove } => {
+                super::comments::anchor(ns, &chunks, start..stop, id, new, remove, edits)?;
+                continue;
+            }
+            Action::Link { url, expected } => (url, expected),
+        };
         let first = selected[0].node;
         if selected.len() == 1 && first.has_tag_name((ns, "hyperlink")) {
             if first.attribute((ns, "anchor")).is_some()
@@ -324,14 +347,14 @@ fn paragraph<'a>(
                 .targets
                 .get(attr.value())
                 .ok_or_else(|| invalid("missing Word link relationship"))?;
-            if op.expected.is_some_and(|expected| expected != old) {
+            if expected.is_some_and(|expected| expected != old) {
                 return Err(Error::Conflict);
             }
-            if Some(old) == op.url {
+            if Some(old) == url {
                 continue;
             }
             rels.retired.insert(attr.value().to_owned());
-            if let Some(url) = op.url {
+            if let Some(url) = url {
                 edits.push((attr.range_value(), rels.add(url)?));
             } else {
                 let left = first
@@ -344,10 +367,10 @@ fn paragraph<'a>(
                 edits.push((right..first.range().end, String::new()));
             }
         } else {
-            if op.expected.is_some() {
+            if expected.is_some() {
                 return Err(Error::Conflict);
             }
-            let url = op.url.ok_or_else(|| invalid("no hyperlink in selection"))?;
+            let url = url.ok_or_else(|| invalid("no hyperlink in selection"))?;
             if selected
                 .iter()
                 .any(|c| !c.node.has_tag_name((ns, "r")) || c.start == c.end)
@@ -380,7 +403,7 @@ fn paragraph<'a>(
     Ok(())
 }
 
-fn process(
+pub(super) fn process(
     xml: &str,
     ns: &str,
     changes: &HashMap<usize, Vec<Request<'_>>>,
@@ -453,8 +476,10 @@ pub(super) fn apply(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Vec<u8
             from,
             start: *start,
             end: *end,
-            url: url.as_deref(),
-            expected: expected_url.as_deref(),
+            action: Action::Link {
+                url: url.as_deref(),
+                expected: expected_url.as_deref(),
+            },
         });
     }
     for changes in groups.values_mut() {
