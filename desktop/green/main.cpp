@@ -3,6 +3,7 @@
 
 #include "grid.h"
 #include "navigation.h"
+#include "filter_dialog.h"
 
 static QString reference(const QItemSelectionRange &range) {
     return address(range.top(), range.left()) + ":" + address(range.bottom(), range.right());
@@ -23,10 +24,12 @@ class Green : public OfficeWindow {
     QComboBox *family = nullptr;
     QComboBox *points = new QComboBox, *numbers = new QComboBox;
     QToolButton *bold, *italic, *underline, *showFormulas;
+    QToolButton *toggleFilters, *chooseValues, *resetFilters, *repeatFilters;
+    QLabel *recalcNotice = new QLabel("Пересчитайте книгу в Excel. Результаты формул, включая массивы и промежуточные итоги, могут отсутствовать или устареть.");
     QTimer stats;
     Obj info;
     QSet<int> customRows, customColumns;
-    bool partial = false;
+    bool partial = false, filterMasksRows = false;
     bool formulaPending = false;
     QModelIndex formulaIndex;
     QString formulaSheet;
@@ -41,11 +44,133 @@ class Green : public OfficeWindow {
             throw QString("Для этой команды выберите один прямоугольный диапазон.");
         return parts.isEmpty() ? QItemSelectionRange(grid->currentIndex()) : parts.first();
     }
+    Obj filterInfo() const { return cells->sheet.layout["auto_filter"].toObject(); }
+    void updateFilters() {
+        auto filter = filterInfo();
+        grid->filterArea = {};
+        grid->filteredColumns.clear();
+        const auto parts = filter["range"].toString().split(':');
+        if (parts.size() == 2) {
+            QPoint a = position(parts.first()), b = position(parts.last());
+            if (a.x() >= 0 && b.x() >= a.x() && b.y() >= a.y())
+                grid->filterArea = QRect(a, b);
+        }
+        for (auto v : filter["filters"].toArray())
+            grid->filteredColumns.insert(v.toObject()["column"].toInt() - 1);
+        const bool available = !cells->locked && (filter.isEmpty() || filter["supported"].toBool());
+        const bool active = !grid->filteredColumns.isEmpty();
+        // The core leaves advanced Excel rules opaque. Keep any hidden
+        // records in that range out of destructive selection commands too.
+        filterMasksRows = active || (grid->filterArea.isValid() && !filter["supported"].toBool());
+        toggleFilters->setChecked(!filter.isEmpty());
+        toggleFilters->setEnabled(available);
+        chooseValues->setEnabled(available && grid->filterArea.isValid());
+        resetFilters->setEnabled(available && active);
+        repeatFilters->setEnabled(available && active);
+        toggleFilters->setToolTip(!filter.isEmpty() && !filter["supported"].toBool()
+            ? "Книга содержит сложный фильтр. Его параметры можно изменить в Excel."
+            : "Включить или снять фильтр (Ctrl+Shift+L)");
+    }
+    void setFilter(QRect area, const Array &criteria) {
+        if (cells->locked)
+            throw QString("Фильтр нельзя изменить на защищённом листе.");
+        if (!filterInfo().isEmpty() && !filterInfo()["supported"].toBool())
+            throw QString("Этот фильтр содержит параметры Excel, недоступные для изменения.");
+        QJsonValue range(QJsonValue::Null);
+        if (area.isValid()) {
+            if (area.height() < 2)
+                throw QString("Выберите строку заголовков и хотя бы одну строку данных.");
+            if (area.height() > 100001 || qint64(area.height() - 1) * criteria.size() > 1000000)
+                throw QString("Уменьшите диапазон фильтра или число условий. Предел — 100 000 строк и миллион сравнений.");
+            range = address(area.top(), area.left()) + ":" + address(area.bottom(), area.right());
+        }
+        layoutCommand({{"action", "auto_filter"}, {"range", range}, {"filters", criteria}});
+        if (!area.isValid()) {
+            message("Фильтр снят");
+            return;
+        }
+        if (criteria.isEmpty()) {
+            message("Выберите значения стрелкой в заголовке столбца");
+            return;
+        }
+        const auto current = grid->currentIndex();
+        if (current.isValid() && grid->isRowHidden(current.row())) {
+            auto heading = cells->index(area.top(), qBound(area.left(), current.column(), area.right()));
+            grid->setCurrentIndex(heading);
+            grid->scrollTo(heading);
+        }
+        int visible = area.height() - 1;
+        for (int r = area.top() + 1; r <= area.bottom(); ++r)
+            visible -= grid->isRowHidden(r);
+        message(QString("Видно строк — %1 из %2").arg(visible).arg(area.height() - 1));
+    }
+    void toggleFilter() {
+        // Checkable buttons toggle before invoking the command. Restore the
+        // persisted state first so cancellation or a failed edit is harmless.
+        toggleFilters->setChecked(!filterInfo().isEmpty());
+        if (!commitPending())
+            return;
+        if (!filterInfo().isEmpty())
+            return setFilter({}, {});
+        auto selected = selection();
+        if (!selected.isValid())
+            throw QString("Выберите диапазон для фильтра.");
+        QRect area(QPoint(selected.left(), selected.top()), QPoint(selected.right(), selected.bottom()));
+        if (selected.width() == 1 && selected.height() == 1) {
+            const auto &index = indexForSheet();
+            const auto origin = area.topLeft();
+            worker.run([&](Engine &) { area = index.region(origin); });
+        }
+        if (!area.isValid())
+            throw QString("Выделите таблицу вместе с заголовками.");
+        setFilter(area, {});
+    }
+    void reapplyFilter(bool clear) {
+        if (!commitPending() || !grid->filterArea.isValid())
+            return;
+        setFilter(grid->filterArea, clear ? Array{} : filterInfo()["filters"].toArray());
+    }
+    void columnFilter(int column) {
+        if (!commitPending())
+            return;
+        const auto area = grid->filterArea;
+        if (!area.isValid() || column < area.left() || column > area.right())
+            throw QString("Выберите столбец в диапазоне фильтра.");
+        if (cells->locked || !filterInfo()["supported"].toBool())
+            throw QString("Фильтр защищён или использует недоступные для редактирования параметры Excel.");
+        Obj current;
+        Array others;
+        for (auto value : filterInfo()["filters"].toArray()) {
+            auto item = value.toObject();
+            if (item["column"].toInt() == column + 1)
+                current = item;
+            else
+                others.append(item);
+        }
+        QString label = cells->index(area.top(), column).data().toString().simplified().left(60);
+        if (label.isEmpty())
+            label = "Столбец " + columnName(column);
+        const auto &index = indexForSheet();
+        QVector<SheetIndex::Choice> choices;
+        const auto sheet = cells->sheet;
+        worker.run([&](Engine &) { choices = index.filterChoices(sheet, area, column); });
+        FilterDialog dialog(this, label, std::move(choices), current);
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        auto replacement = dialog.criterion(column);
+        if (replacement == current)
+            return;
+        if (!replacement.isEmpty())
+            others.append(replacement);
+        setFilter(area, others);
+    }
     void updateInfo(const Obj &value) {
         info = value;
         undoButton->setEnabled(info["can_undo"].toBool());
         redoButton->setEnabled(info["can_redo"].toBool());
         cells->locked = info["read_only"].toBool() || cells->sheet.layout["protected"].toBool();
+        updateFilters();
+        recalcNotice->setVisible(info["requires_excel_recalc"].toBool());
         replaceOne->setEnabled(!cells->locked);
         replaceAll->setEnabled(!cells->locked);
         formula->setReadOnly(cells->locked && !formulaPending);
@@ -151,12 +276,12 @@ class Green : public OfficeWindow {
             grid->setFocus();
         }
     }
-    void loadDocument(const QString &name) override {
+    void loadDocument(const QString &name, bool asTemplate) override {
         Sheet sheet;
         Obj details;
         worker.run([&](Engine &e) {
             Engine next;
-            details = next.open(name, "xlsx");
+            details = next.open(name, "xlsx", asTemplate);
             auto list = details["sheets"].toArray();
             if (list.isEmpty())
                 throw QString("Нет доступных листов.");
@@ -333,11 +458,14 @@ class Green : public OfficeWindow {
             return false;
         return attempt([&] {
             Obj report, details;
+            Sheet refreshed = cells->sheet;
             Obj edit{{"sheet", cells->sheet.name}, {"at", address(r, c)}, {"values", matrix}};
             worker.run([&](Engine &e) {
                 report = e.request({{"op", "excel"}, {"edits", Array{edit}}}).toObject();
                 details = e.request({{"op", "info"}}).toObject();
+                refreshed.refreshScales(e);
             });
+            cells->sheet = std::move(refreshed);
             calculation(report);
             updateInfo(details);
             navigation.reset();
@@ -429,7 +557,11 @@ class Green : public OfficeWindow {
         double sum = 0;
         int n = 0;
         for (const auto &range : ranges)
-            for (int r = range.top(); r <= range.bottom(); r++)
+            for (int r = range.top(); r <= range.bottom(); r++) {
+                if (hiddenByFilter(r)) {
+                    count -= range.width();
+                    continue;
+                }
                 for (int c = range.left(); c <= range.right(); c++) {
                     auto v = cells->cell(r, c)["value"];
                     if (v.isDouble()) {
@@ -437,6 +569,7 @@ class Green : public OfficeWindow {
                         ++n;
                     }
                 }
+            }
         auto ru = QLocale(QLocale::Russian);
         auto text = QString("Ячеек   %1    •    Чисел   %2").arg(count).arg(n);
         if (n)
@@ -603,9 +736,33 @@ class Green : public OfficeWindow {
         Array line, rows;
         for (int c = 0; c < area.width(); ++c)
             line.append(QJsonValue::Null);
-        for (int r = 0; r < area.height(); ++r)
-            rows.append(line);
-        write(area.top(), area.left(), rows);
+        if (!filterMasksRows) {
+            for (int r = 0; r < area.height(); ++r)
+                rows.append(line);
+            write(area.top(), area.left(), rows);
+            return;
+        }
+        if (cells->locked)
+            return;
+        // Never clear a hidden filter result when deleting the visible rows.
+        // Each contiguous run is an edit in one undoable transaction.
+        Array edits;
+        for (int r = area.top(); r <= area.bottom();) {
+            if (hiddenByFilter(r)) {
+                ++r;
+                continue;
+            }
+            int first = r;
+            rows = {};
+            while (r <= area.bottom() && !hiddenByFilter(r)) {
+                rows.append(line);
+                ++r;
+            }
+            edits.append(Obj{{"sheet", cells->sheet.name}, {"at", address(first, area.left())},
+                             {"values", rows}});
+        }
+        if (!edits.isEmpty())
+            change({{"op", "excel"}, {"edits", edits}});
     }
     const QString clipType = "application/x-rusty-office-cells-v1";
     Obj readBlock(QRect source) {
@@ -670,6 +827,58 @@ class Green : public OfficeWindow {
             throw QString("Выберите диапазон с исходными данными сверху или слева.");
         extend(source, target);
     }
+    bool hiddenByFilter(int row) const {
+        return filterMasksRows && row > grid->filterArea.top() &&
+               row <= grid->filterArea.bottom() && grid->isRowHidden(row);
+    }
+    void copyVisible() {
+        if (!commitPending())
+            return;
+        const auto area = selection();
+        if (!area.isValid())
+            return;
+        if (qint64(area.width()) * area.height() > 100000)
+            throw QString("Выберите до 100 000 ячеек.");
+        // Project the values into a dense rectangle. Do not retain formula
+        // text, styles or any hidden cell contents in the private MIME type.
+        const auto source = readBlock({area.left(), area.top(), area.width(), area.height()});
+        const auto values = source["values"].toArray();
+        Array rows;
+        QStringList lines;
+        for (int r = area.top(); r <= area.bottom(); ++r) {
+            if (grid->isRowHidden(r))
+                continue;
+            const auto original = values.at(r - area.top()).toArray();
+            Array row;
+            QStringList line;
+            for (int c = area.left(); c <= area.right(); ++c) {
+                if (grid->isColumnHidden(c))
+                    continue;
+                auto value = original.at(c - area.left());
+                row.append(value);
+                if (value.isDouble())
+                    line << NumberFormat::display(value.toDouble(), cells->sheet.format(r, c),
+                                                  cells->sheet.layout["date1904"].toBool());
+                else if (value.isBool())
+                    line << (value.toBool() ? "ИСТИНА" : "ЛОЖЬ");
+                else
+                    line << value.toString();
+            }
+            if (!row.isEmpty()) {
+                rows.append(row);
+                lines.append(line.join('\t'));
+            }
+        }
+        if (rows.isEmpty())
+            throw QString("В выделении нет видимых ячеек.");
+        Obj content{{"values", rows}, {"origin", address(area.top(), area.left())}};
+        Obj clip{{"content", content}, {"input", rows}, {"cut", false}, {"values_only", true}};
+        auto mime = new QMimeData;
+        mime->setText(lines.join('\n'));
+        mime->setData(clipType, QJsonDocument(clip).toJson(QJsonDocument::Compact));
+        QApplication::clipboard()->setMimeData(mime);
+        message(QString("Скопировано видимых строк — %1").arg(rows.size()));
+    }
     void copy(bool cut = false) {
         if ((cut && cells->locked) || !commitPending())
             return;
@@ -678,6 +887,10 @@ class Green : public OfficeWindow {
             return;
         if (qint64(area.width()) * area.height() > 100000)
             throw QString("Скопируйте не более 100 000 ячеек за раз.");
+        if (cut)
+            for (int r = area.top(); r <= area.bottom(); ++r)
+                if (hiddenByFilter(r))
+                    throw QString("Для вырезания выделите непрерывный блок видимых строк.");
         Obj content;
         try {
             content = readBlock({area.left(), area.top(), area.width(), area.height()});
@@ -738,7 +951,9 @@ class Green : public OfficeWindow {
                 return;
             }
             if (mode.isEmpty()) {
-                if (!modern)
+                if (clip["values_only"].toBool())
+                    mode = "values";
+                else if (!modern)
                     mode = "source";
                 else if (cut)
                     mode = "move";
@@ -842,6 +1057,10 @@ public:
         tools();
         formulaBar();
         searchBar();
+        recalcNotice->setStyleSheet("background:#fff3d4;color:#744704;padding:5px 12px");
+        recalcNotice->setWordWrap(true);
+        recalcNotice->hide();
+        body->addWidget(recalcNotice);
         gridSetup();
     }
     friend class GreenTest;
@@ -1101,6 +1320,9 @@ void Green::gridSetup() {
     grid->horizontalHeader()->setResizeContentsPrecision(60);
     grid->verticalHeader()->setResizeContentsPrecision(16);
     grid->setContextMenuPolicy(Qt::CustomContextMenu);
+    grid->filterRequested = [this](int column) {
+        attempt([&] { columnFilter(column); });
+    };
     grid->fill = [this](QRect source, QRect target) {
         attempt([&] { extend(source, target); });
     };
@@ -1124,6 +1346,13 @@ void Green::gridSetup() {
         menu.addAction("Заполнить вниз\tCtrl+D", [this] { attempt([this] { fillSelection(true); }); });
         menu.addAction("Заполнить вправо\tCtrl+R", [this] { attempt([this] { fillSelection(false); }); });
         menu.addAction(glyph("eraser"), "Очистить значения", [this] { attempt([this] { clearRange(); }); });
+        const int col = index.column();
+        if (grid->filterArea.isValid() && col >= grid->filterArea.left() && col <= grid->filterArea.right()) {
+            menu.addSeparator();
+            menu.addAction(glyph("green-filter"), "Фильтр по значениям…", [this, col] {
+                attempt([&] { columnFilter(col); });
+            });
+        }
         menu.exec(grid->viewport()->mapToGlobal(p));
     });
     auto key = [&](QKeySequence seq, Action fn) {
@@ -1131,6 +1360,12 @@ void Green::gridSetup() {
         s->setContext(Qt::WidgetShortcut);
         connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
     };
+    key(QKeySequence("Ctrl+Shift+L"), [this] { toggleFilter(); });
+    key(QKeySequence("Alt+Down"), [this] {
+        if (!grid->showValidationList())
+            columnFilter(grid->currentIndex().column());
+    });
+    key(QKeySequence("Ctrl+Alt+L"), [this] { reapplyFilter(false); });
     key(QKeySequence("Ctrl+Shift+V"), [this] { paste("values"); });
     key(QKeySequence::Paste, [this] { paste(); });
     key(QKeySequence::Copy, [this] { copy(); });
@@ -1347,6 +1582,22 @@ void Green::tools() {
             grid->viewport()->update();
         },
         true, true);
+    auto data = tab("Данные");
+    auto filterLine = row();
+    group(data, "Фильтр по столбцам")->addLayout(filterLine);
+    toggleFilters = button(filterLine, "green-filter", "Фильтр", [this] { toggleFilter(); }, true, true);
+    chooseValues = button(filterLine, "list", "Значения", [this] {
+        columnFilter(grid->currentIndex().column());
+    }, true);
+    chooseValues->setToolTip("Выбрать значения столбца (Alt+↓)");
+    auto filterActions = row();
+    group(data, "Условия фильтра")->addLayout(filterActions);
+    resetFilters = button(filterActions, "eraser", "Снять условия", [this] { reapplyFilter(true); }, true);
+    repeatFilters = button(filterActions, "rotate-ccw", "Применить повторно",
+                           [this] { reapplyFilter(false); }, true);
+    repeatFilters->setToolTip("Применить условия к изменённым данным (Ctrl+Alt+L)");
+    button(group(data, "Буфер обмена"), "copy", "Копировать видимые", [this] { copyVisible(); }, true)
+        ->setToolTip("Копировать значения из видимых строк и столбцов");
     auto sheet = tab("Разметка");
     auto dimensions = group(sheet, "Размеры в файле");
     line = row();

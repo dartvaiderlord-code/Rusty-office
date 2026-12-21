@@ -3,6 +3,16 @@
 
 Grid::Grid() {
     setMouseTracking(true);
+    listButton = new QToolButton(viewport());
+    listButton->setObjectName("validationListButton");
+    listButton->setToolTip("Выбрать значение списка (Alt+↓)");
+    listButton->setAccessibleName("Выбрать значение списка");
+    listButton->setFocusPolicy(Qt::NoFocus);
+    listButton->setArrowType(Qt::DownArrow);
+    listButton->setStyleSheet("QToolButton{color:#10684f;background:#eef8f3;border:1px solid #65a38d;"
+                              "border-radius:2px;padding:0;}QToolButton:hover{background:#d6f1e4;}");
+    listButton->hide();
+    connect(listButton, &QToolButton::clicked, this, [this] { showValidationList(); });
     for (auto header : {horizontalHeader(), verticalHeader()})
         connect(header, &QHeaderView::sectionResized, this, [this] { updateHeaders(); });
     autoScroll.setInterval(65);
@@ -170,6 +180,13 @@ void Grid::mousePressEvent(QMouseEvent *event) {
         return;
     }
     const auto idx = indexAt(event->pos());
+    if (event->button() == Qt::LeftButton && filterRequested && idx.isValid() &&
+        !(focusPolicy() == Qt::TabFocus && canPick()) && idx.row() == filterArea.top() &&
+        filterButtonRect(idx.column()).contains(event->pos())) {
+        event->accept();
+        filterRequested(idx.column());
+        return;
+    }
     if (event->button() != Qt::LeftButton || focusPolicy() != Qt::TabFocus || !canPick() || !idx.isValid()) {
         QTableView::mousePressEvent(event);
         return;
@@ -269,12 +286,188 @@ void Grid::mouseReleaseEvent(QMouseEvent *event) {
     QTableView::mouseReleaseEvent(event);
 }
 
+QRect Grid::filterButtonRect(int column) const {
+    if (!filterArea.isValid() || column < filterArea.left() || column > filterArea.right())
+        return {};
+    auto h = horizontalHeader(), v = verticalHeader();
+    const int row = filterArea.top();
+    const int size = qMin(17, qMin(columnWidth(column), rowHeight(row)) - 4);
+    if (size < 8)
+        return {};
+    const int right = sectionStart(h, column) + columnWidth(column);
+    const int y = sectionStart(v, row) + (rowHeight(row) - size) / 2;
+    if ((column >= columnsPinned && right - size - 3 < pinnedExtent(h)) ||
+        (row >= rowsPinned && y < pinnedExtent(v)))
+        return {};
+    return QRect(right - size - 3, y, size, size);
+}
+
+void Grid::paintFilters(QPainter &painter) {
+    if (!filterArea.isValid())
+        return;
+    const auto y = sectionStart(verticalHeader(), filterArea.top());
+    if (y >= viewport()->height() || y + rowHeight(filterArea.top()) <= 0)
+        return;
+    painter.save();
+    const QColor accent("#107354");
+    auto h = horizontalHeader();
+    // Only visit columns in the viewport, including the frozen strip.
+    for (int x = 0; x < viewport()->width();) {
+        const int col = sectionAt(h, x);
+        if (col < 0)
+            break;
+        x = qMax(x + 1, sectionStart(h, col) + columnWidth(col));
+        auto box = filterButtonRect(col);
+        if (!box.isValid())
+            continue;
+        const bool active = filteredColumns.contains(col);
+        painter.setPen(active ? QColor("#92d2bc") : QColor("#92a5a1"));
+        painter.setBrush(active ? accent : QColor("#f6fbf9"));
+        painter.drawRoundedRect(box.adjusted(0, 0, -1, -1), 2, 2);
+        painter.save();
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.translate(box.topLeft());
+        painter.scale(box.width() / 16., box.height() / 16.);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(active ? Qt::white : accent);
+        QPolygonF shape;
+        if (active)
+            shape << QPointF(3, 4) << QPointF(13, 4) << QPointF(9, 9) << QPointF(9, 12)
+                  << QPointF(7, 13) << QPointF(7, 9);
+        else
+            shape << QPointF(4, 6) << QPointF(12, 6) << QPointF(8, 11);
+        painter.drawPolygon(shape);
+        painter.restore();
+    }
+    painter.restore();
+}
+
+void Grid::updateValidationList() {
+    auto idx = currentIndex();
+    auto cells = dynamic_cast<Cells *>(model());
+    if (!cells || !idx.isValid() || editing() || focusPolicy() == Qt::TabFocus ||
+        !idx.flags().testFlag(Qt::ItemIsEditable) || !cells->sheet.lists.available(idx.row(), idx.column())) {
+        listButton->hide();
+        return;
+    }
+    auto box = visualRect(idx);
+    auto visible = viewport()->rect();
+    if (idx.row() >= rowsPinned)
+        visible.setTop(pinnedExtent(verticalHeader()));
+    if (idx.column() >= columnsPinned)
+        visible.setLeft(pinnedExtent(horizontalHeader()));
+    box = box.intersected(visible);
+    int size = qMin(19, box.height() - 3);
+    if (size < 10 || box.width() < 12) {
+        listButton->hide();
+        return;
+    }
+    // Excel places the arrow just outside the active cell. Move it inside at
+    // the right edge, without covering an AutoFilter or the fill handle.
+    auto button = QRect(box.right() + 2, box.center().y() - size / 2, size, size);
+    if (!visible.contains(button) || button.intersects(filterButtonRect(idx.column() + 1)))
+        button.moveRight(box.right() - 5);
+    auto filter = filterButtonRect(idx.column());
+    if (filter.intersects(button))
+        button.moveRight(filter.left() - 2);
+    if (!visible.contains(button) || button.left() < box.left()) {
+        listButton->hide();
+        return;
+    }
+    listButton->setGeometry(button);
+    listButton->show();
+}
+
+bool Grid::showValidationList() {
+    auto idx = currentIndex();
+    auto cells = dynamic_cast<Cells *>(model());
+    if (!cells || !idx.isValid() || editing() || focusPolicy() == Qt::TabFocus ||
+        !idx.flags().testFlag(Qt::ItemIsEditable) || !cells->write ||
+        !cells->sheet.lists.available(idx.row(), idx.column()))
+        return false;
+    Array values;
+    const auto source = cells->sheet.name;
+    try {
+        values = cells->choices(idx);
+    } catch (const QString &error) {
+        if (cells->report)
+            cells->report(error);
+        return true;
+    }
+    if (idx != currentIndex() || cells->sheet.name != source)
+        return true;
+    if (values.isEmpty()) {
+        if (cells->report)
+            cells->report("В диапазоне списка нет доступных значений.");
+        return true;
+    }
+    auto popup = new QListView(this);
+    popup->setObjectName("cellValidationPopup");
+    popup->setWindowFlags(Qt::Popup);
+    popup->setAttribute(Qt::WA_DeleteOnClose);
+    popup->setEditTriggers(NoEditTriggers);
+    popup->setUniformItemSizes(true);
+    popup->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    popup->setStyleSheet("QListView{background:white;border:1px solid #679684;}"
+                         "QListView::item{padding:4px 8px;}"
+                         "QListView::item:selected{background:#14765a;color:white;}");
+    const auto current = cells->cell(idx.row(), idx.column()).value("value");
+    int selected = -1;
+    QStringList options;
+    auto box = visualRect(idx);
+    int width = qMax(125, box.width());
+    for (int i = 0; i < values.size(); ++i) {
+        auto value = values.at(i);
+        auto label = value.isDouble() ? QLocale(QLocale::Russian).toString(value.toDouble(), 'g', 15)
+                     : value.isBool() ? (value.toBool() ? QString("ИСТИНА") : QString("ЛОЖЬ"))
+                                      : value.toString();
+        label.replace('\n', ' ').replace('\r', ' ');
+        if (selected < 0 && value == current)
+            selected = i;
+        if (i < 200)
+            width = qMax(width, popup->fontMetrics().horizontalAdvance(label.left(128)) + 42);
+        options.append(label);
+    }
+    auto entries = new QStringListModel(options, popup);
+    popup->setModel(entries);
+    auto screenRect = screen()->availableGeometry();
+    int height = qMin(screenRect.height(), qMax(popup->sizeHintForRow(0), 22) * qMin(10, values.size()) + 4);
+    width = qMin(width, qMin(screenRect.width(), 580));
+    auto anchor = viewport()->mapToGlobal(box.bottomLeft() + QPoint(0, 2));
+    if (anchor.y() + height > screenRect.bottom() + 1)
+        anchor.setY(viewport()->mapToGlobal(box.topLeft()).y() - height);
+    popup->setGeometry(qBound(screenRect.left(), anchor.x(), screenRect.right() - width + 1),
+                       qBound(screenRect.top(), anchor.y(), screenRect.bottom() - height + 1), width, height);
+    popup->setCurrentIndex(entries->index(qMax(selected, 0), 0));
+    // Preserve the type from the source range. In particular "=..." copied
+    // from a literal list must never become executable formula text.
+    auto choose = [this, popup, cells, idx, source, values](const QModelIndex &choice) {
+        if (!popup->isVisible() || !choice.isValid() || choice.row() >= values.size())
+            return;
+        auto value = values.at(choice.row());
+        popup->close();
+        if (idx != currentIndex() || source != cells->sheet.name || !idx.flags().testFlag(Qt::ItemIsEditable))
+            return;
+        cells->write(idx.row(), idx.column(), Array{Array{value}});
+        setFocus();
+    };
+    connect(popup, &QListView::clicked, popup, choose);
+    connect(popup, &QListView::activated, popup, choose);
+    connect(cells, &Cells::dataChanged, popup, &QWidget::close);
+    connect(selectionModel(), &QItemSelectionModel::currentChanged, popup, &QWidget::close);
+    popup->show();
+    popup->setFocus();
+    return true;
+}
+
 void Grid::paintEvent(QPaintEvent *event) {
     QTableView::paintEvent(event);
+    updateValidationList();
     if (!currentIndex().isValid())
         return;
     QPainter painter(viewport());
     paintPanes(painter);
+    paintFilters(painter);
     const QColor accent("#107354");
     painter.setPen(QPen(accent, 2));
     auto clipToPane = [&](QRect region) {

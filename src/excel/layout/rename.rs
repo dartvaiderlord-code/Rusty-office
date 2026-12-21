@@ -89,7 +89,7 @@ fn rewrite(text: &str, old: &str, quoted: &str) -> Result<Option<String>> {
 }
 
 fn sheet_name(root: Node<'_, '_>, sheet: &str, name: &str) -> Result<(Range<usize>, String)> {
-    if child(root, "workbookProtection").is_some() {
+    if workbook_protected(root) {
         return Err(invalid("protected workbook"));
     }
     let mut found = None;

@@ -1,5 +1,7 @@
 #pragma once
 #include "engine.h"
+#include "conditional.h"
+#include "validation.h"
 #include <QtGui>
 
 constexpr int Rows = 1048576, Columns = 16384;
@@ -14,13 +16,17 @@ struct Sheet {
     Obj layout;
     QVector<Obj> formats;
     QHash<quint64, int> ids;
+    ConditionalFormats conditions;
+    ValidationLists lists;
     void read(Engine &engine, const QString &sheet);
+    void refreshScales(Engine &engine);
     Obj format(int r, int c) const;
 };
 
 class Cells : public QAbstractTableModel {
     // At most 64 blocks of 48x12 values, even at the last worksheet cell.
     mutable QCache<quint64, Array> cache{64};
+    mutable QCache<quint64, Obj> conditionalCache{2048};
     Worker &worker;
     mutable bool readError = false;
 
@@ -40,6 +46,9 @@ public:
     bool setData(const QModelIndex &idx, const QVariant &value, int role) override;
     Obj cell(int r, int c) const;
     void invalidate();
+    Array choices(const QModelIndex &index) const {
+        return sheet.lists.choices(worker, index.row(), index.column());
+    }
 };
 
 Obj htmlCells(const QString &html, bool textOnly);

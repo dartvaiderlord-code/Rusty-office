@@ -37,7 +37,8 @@ protected:
     QLabel *detail = new QLabel;
     QLabel *state = new QLabel;
     QToolButton *undoButton, *redoButton;
-    virtual void loadDocument(const QString &name) = 0;
+    virtual void loadDocument(const QString &name, bool asTemplate) = 0;
+    virtual void templateSnapshot(const std::function<void(Engine &)> &use) { worker.run(use); }
     virtual void storeDocument(const QString &name) = 0;
     virtual void history(bool redo) = 0;
     virtual void scale(int percent) = 0;
@@ -64,7 +65,8 @@ protected:
 public:
     explicit OfficeWindow(QString edition);
     bool attempt(const Action &fn);
-    bool openFile(QString name);
+    bool openFile(QString name, bool asTemplate = false);
+    bool saveTemplate(const QString &name);
     bool saveFile(QString name);
     bool save(bool as = false);
     void start(QString file);

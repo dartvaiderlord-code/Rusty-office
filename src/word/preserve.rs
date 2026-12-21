@@ -1,7 +1,10 @@
-//! Text-only edits against the imported package. Never serialize the projected
+//! Targeted text and formatting edits against the imported package. Never serialize the projected
 //! model back to disk: producer extensions and relationship IDs can be lost.
+mod format;
+mod links;
 use super::Edit;
 use crate::{Error, Result, invalid, namespaces, package};
+use format::Formatting;
 use roxmltree::Node;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -22,19 +25,31 @@ struct Change<'a> {
     from: &'a str,
     text: &'a str,
     fragments: Option<&'a [(String, String)]>,
+    style: Option<Formatting<'a>>,
 }
 
 pub(crate) fn is_patch(edit: &Edit) -> bool {
-    matches!(edit, Edit::PatchText { .. } | Edit::PatchCell { .. })
+    matches!(
+        edit,
+        Edit::PatchText { .. }
+            | Edit::PatchCell { .. }
+            | Edit::PatchFormat { .. }
+            | Edit::PatchCellFormat { .. }
+            | Edit::PatchLink { .. }
+    )
 }
 
 pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Vec<u8>> {
     let mut pending = HashMap::new();
-    let mut rows = HashSet::new();
-    let mut tables = HashSet::new();
+    let mut formatting = HashMap::new();
+    let mut links = false;
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchLink { .. } => {
+                links = true;
+                continue;
+            }
             Edit::PatchText {
                 paragraph,
                 from,
@@ -52,12 +67,47 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
                 column,
                 from,
                 text,
-            } => {
-                rows.insert((*table, *row));
-                tables.insert(*table);
-                (Target::Cell(*table, *row, *column), from, text, None)
+            } => (Target::Cell(*table, *row, *column), from, text, None),
+            Edit::PatchFormat {
+                from,
+                spans,
+                format,
+                style,
+                page_break,
+                ..
             }
-            _ => return Err(invalid("text patches cannot be mixed with model edits")),
+            | Edit::PatchCellFormat {
+                from,
+                spans,
+                format,
+                style,
+                page_break,
+                ..
+            } => {
+                let target = match edit {
+                    Edit::PatchFormat { paragraph, .. } => Target::Paragraph(*paragraph),
+                    Edit::PatchCellFormat {
+                        table, row, column, ..
+                    } => Target::Cell(*table, *row, *column),
+                    _ => unreachable!(),
+                };
+                let change = Change {
+                    from,
+                    text: from,
+                    fragments: None,
+                    style: Some(Formatting {
+                        spans,
+                        format: format.as_ref(),
+                        style: style.as_deref(),
+                        page_break: *page_break,
+                    }),
+                };
+                if formatting.insert(target, change).is_some() {
+                    return Err(invalid("duplicate formatting patch target"));
+                }
+                continue;
+            }
+            _ => return Err(invalid("Word patches cannot be mixed with model edits")),
         };
         size += text.len();
         if size > MAX_XML
@@ -73,12 +123,36 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
             from,
             text,
             fragments,
+            style: None,
         };
         if pending.insert(target, change).is_some() {
             return Err(invalid("duplicate text patch target"));
         }
     }
 
+    // Coordinates for formatting and links refer to the final text. Commit
+    // only after every phase has succeeded and the resulting model reopens.
+    let mut edited = None;
+    for changes in [pending, formatting] {
+        if !changes.is_empty() {
+            edited = Some(patch(edited.as_deref().unwrap_or(bytes), strict, changes)?);
+        }
+    }
+    if links {
+        return links::apply(edited.as_deref().unwrap_or(bytes), strict, edits);
+    }
+    Ok(edited.unwrap_or_else(|| bytes.to_vec()))
+}
+
+fn patch(bytes: &[u8], strict: bool, mut pending: HashMap<Target, Change<'_>>) -> Result<Vec<u8>> {
+    let mut rows = HashSet::new();
+    let mut tables = HashSet::new();
+    for target in pending.keys() {
+        if let Target::Cell(table, row, _) = target {
+            rows.insert((*table, *row));
+            tables.insert(*table);
+        }
+    }
     let ns = if strict {
         namespaces::WORD.0
     } else {
@@ -107,6 +181,7 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     // Visit each source block only once. Unchanged blocks (including complex
     // fields, shapes and equations) are copied verbatim without interpretation.
     let mut patches = Vec::new();
+    let mut budget = MAX_XML;
     let (mut paragraph, mut table) = (0, 0);
     for block in body.children().filter(Node::is_element) {
         if pending.is_empty() {
@@ -114,7 +189,7 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
         }
         if block.has_tag_name((ns, "p")) {
             if let Some(change) = pending.remove(&Target::Paragraph(paragraph)) {
-                update(&xml, ns, block, change, &mut patches)?;
+                update(&xml, ns, block, change, &mut patches, &mut budget)?;
             }
             paragraph += 1;
         } else if block.has_tag_name((ns, "tbl")) {
@@ -143,7 +218,7 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
                 {
                     if let Some(change) = pending.remove(&Target::Cell(table, row, column)) {
                         let p = cell_paragraph(ns, tc)?;
-                        update(&xml, ns, p, change, &mut patches)?;
+                        update(&xml, ns, p, change, &mut patches, &mut budget)?;
                     }
                 }
             }
@@ -247,6 +322,7 @@ fn update(
     p: Node<'_, '_>,
     change: Change<'_>,
     out: &mut Vec<Patch>,
+    budget: &mut usize,
 ) -> Result<()> {
     let mut nodes = Vec::new();
     let mut actual = String::new();
@@ -292,6 +368,9 @@ fn update(
     }
     if actual != change.from {
         return Err(Error::Conflict);
+    }
+    if let Some(style) = change.style {
+        return format::apply(xml, ns, p, style, &nodes, out, budget);
     }
     if actual == change.text {
         return Ok(());

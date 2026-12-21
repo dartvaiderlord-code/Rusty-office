@@ -1,5 +1,6 @@
 #pragma once
 #include "sheet.h"
+#include "format.h"
 #include <algorithm>
 
 // Build the index only on the first jump or search after changing a sheet.
@@ -8,7 +9,7 @@ class SheetIndex {
     struct Entry {
         QPoint at;
         QString value, formula;
-        bool text = false;
+        bool text = false, number = false, boolean = false;
     };
     QVector<Entry> occupied;
     QPoint last;
@@ -58,7 +59,8 @@ public:
                 continue;
             }
             // Text cached by a formula (t="str") is not a literal input.
-            Entry entry{at, {}, {}, type == "s" || type == "inlineStr"};
+            Entry entry{at, {}, {}, type == "s" || type == "inlineStr",
+                        type.isEmpty() || type == "n", type == "b"};
             while (xml.readNextStartElement()) {
                 if (xml.name() == "v")
                     entry.value = xml.readElementText();
@@ -87,8 +89,8 @@ public:
                 bool valid;
                 int index = entry.value.toInt(&valid);
                 entry.value = valid ? shared.value(index) : QString();
-            } else if (type == "b")
-                entry.value = entry.value == "1" ? "ИСТИНА" : "ЛОЖЬ";
+            } else if (type == "b" && !entry.value.isEmpty())
+                entry.value = (entry.value == "1" || entry.value == "true") ? "ИСТИНА" : "ЛОЖЬ";
             if (!entry.value.isEmpty() || !entry.formula.isEmpty()) {
                 occupied.append(std::move(entry));
                 last = {qMax(last.x(), at.x()), qMax(last.y(), at.y())};
@@ -99,6 +101,85 @@ public:
         auto less = [](const Entry &a, const Entry &b) { return key(a.at) < key(b.at); };
         if (!std::is_sorted(occupied.begin(), occupied.end(), less))
             std::sort(occupied.begin(), occupied.end(), less);
+    }
+
+    // Bound a single-cell request by completely blank rows and columns.
+    // Re-evaluate the boundaries after excluding each neighbouring block.
+    QRect region(QPoint origin) const {
+        QRect block(0, 0, Columns, Rows);
+        if (!block.contains(origin))
+            return {};
+        for (int pass = 0; pass < 12; ++pass) {
+            QBitArray columns(Columns), rows(Rows);
+            for (const auto &entry : occupied)
+                if (block.contains(entry.at)) {
+                    columns.setBit(entry.at.x());
+                    rows.setBit(entry.at.y());
+                }
+            if (!columns.testBit(origin.x()) || !rows.testBit(origin.y()))
+                return {};
+            int top = origin.y(), bottom = top, left = origin.x(), right = left;
+            while (top > 0 && rows.testBit(top - 1))
+                --top;
+            while (bottom + 1 < Rows && rows.testBit(bottom + 1))
+                ++bottom;
+            while (left > 0 && columns.testBit(left - 1))
+                --left;
+            while (right + 1 < Columns && columns.testBit(right + 1))
+                ++right;
+            const QRect next(QPoint(left, top), QPoint(right, bottom));
+            if (next == block)
+                return next;
+            block = next;
+        }
+        // Don't guess if the data is too irregular.
+        return {};
+    }
+
+    struct Choice {
+        QString raw, label;
+        bool number = false;
+    };
+
+    QVector<Choice> filterChoices(const Sheet &sheet, const QRect &area, int column) const {
+        QVector<Choice> result;
+        QSet<QString> seen;
+        int filled = 0;
+        for (const auto &entry : occupied) {
+            if (entry.at.y() > area.bottom())
+                break;
+            if (entry.at.x() != column || entry.at.y() <= area.top() || entry.value.isEmpty())
+                continue;
+            ++filled;
+            QString raw = entry.boolean ? (entry.value == "ИСТИНА" ? "TRUE" : "FALSE") : entry.value;
+            auto key = raw.toLower();
+            if (seen.contains(key))
+                continue;
+            if (seen.size() >= 10000)
+                throw QString("В столбце больше 10 000 разных значений. Уменьшите диапазон фильтра.");
+            seen.insert(key);
+            QString label = entry.value;
+            if (entry.number) {
+                bool valid = false;
+                const double number = raw.toDouble(&valid);
+                if (valid) {
+                    const auto fmt = sheet.format(entry.at.y(), column);
+                    label = NumberFormat::display(number, fmt, sheet.layout["date1904"].toBool());
+                    if (label.isEmpty())
+                        label = raw;
+                }
+            }
+            result.append(Choice{raw, label, entry.number});
+        }
+        QCollator collator{QLocale(QLocale::Russian)};
+        collator.setNumericMode(true);
+        collator.setCaseSensitivity(Qt::CaseInsensitive);
+        std::sort(result.begin(), result.end(), [&](const Choice &a, const Choice &b) {
+            return collator.compare(a.label, b.label) < 0;
+        });
+        if (filled < area.height() - 1)
+            result.append(Choice{{}, "(Пустые)"});
+        return result;
     }
 
     QPoint jump(QPoint from, int direction) const {

@@ -1,3 +1,4 @@
+#include "../common/template_test.h"
 #include "../common/ribbon_test.h"
 #include <QTest>
 #include "format.h"
@@ -6,6 +7,9 @@
         if (!(expr))                                                                                         \
             qFatal("Failed: %s (%d)", #expr, __LINE__);                                                      \
     } while (false)
+
+#include "conditional_test.h"
+#include "validation_test.h"
 
 static void checkNumberFormats() {
     using NumberFormat::display;
@@ -43,12 +47,15 @@ class GreenTest {
 public:
     static void run(Green &win, const QString &examples) {
         checkNumberFormats();
+        checkConditionalFormats();
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
         auto file = tmp.filePath("Заказы.xlsx");
         win.start({});
         win.resize(1240, 820);
         checkRibbonGeometry(win);
+        checkTemplate(win);
+        checkValidationLists(win, win.grid, win.cells);
         QTest::qWait(150);
         auto grid = win.grid;
         auto model = win.cells;
@@ -63,6 +70,12 @@ public:
         REQUIRE(expr("=1,25*B1") == "=1.25*B1");
         REQUIRE(expr(R"(=СЦЕПИТЬ("СУММ;1,5";A1))") == R"(=CONCATENATE("СУММ;1,5",A1))");
         REQUIRE(expr("=СУММ(Таблица[Сумма;руб];'И;ЛИ'!A1)") == "=SUM(Таблица[Сумма;руб],'И;ЛИ'!A1)");
+        REQUIRE(expr("=ПРОСМОТРХ(1,5;A1:A5;B1:B5)") == "=_xlfn.XLOOKUP(1.5,A1:A5,B1:B5)");
+        REQUIRE(expr("=XLOOKUP(1,A1:A5,B1:B5,2,1)") == "=_xlfn.XLOOKUP(1,A1:A5,B1:B5,2,1)");
+        REQUIRE(expr("=_xlfn.LET(x,7,x*2)") == "=_xlfn.LET(x,7,x*2)");
+        REQUIRE(expr("=ЕСЛИМН(A1>1;ЮНИСИМВ(1071);ИСТИНА;СУММКВ(A1:A5))") ==
+                "=_xlfn.IFS(A1>1,_xlfn.UNICHAR(1071),TRUE,SUMSQ(A1:A5))");
+        REQUIRE(expr("=ПРОСМОТРX!A1+МОПРЕД(B1:C2)") == "=ПРОСМОТРX!A1+MDETERM(B1:C2)");
         REQUIRE(parseValue("0012").isString());
         REQUIRE(parseValue("'=A1").toString() == "=A1");
         REQUIRE(model->cell(Rows - 1, Columns - 1)["value"].isNull());
@@ -500,6 +513,112 @@ public:
         REQUIRE(d12.data().toString() == "Кот");
         win.history(false);
         REQUIRE(model->cell(12, 1)["value"].toString() == "42");
+        // Non-A1 data block, blank cells, a pinned filter row, mixed text
+        // case, two criteria, independent undo/redo and an XLSX round trip.
+        win.findBar->hide();
+        REQUIRE(win.saveFile(tmp.filePath("Поиск.xlsx")));
+        REQUIRE(win.openFile({}));
+        const auto normalInfo = win.info;
+        auto pendingInfo = normalInfo;
+        pendingInfo["requires_excel_recalc"] = true;
+        win.updateInfo(pendingInfo);
+        REQUIRE(!win.recalcNotice->isHidden());
+        win.updateInfo(normalInfo);
+        REQUIRE(win.recalcNotice->isHidden());
+        REQUIRE(win.write(1, 1, Array{Array{"Город", "Количество", "Готово"},
+                                      Array{"Ростов", 10, true},
+                                      Array{"ростов", 20, false},
+                                      Array{"Казань", 10, true},
+                                      Array{QJsonValue(QJsonValue::Null), 10, false},
+                                      Array{"Казань", 15, true}}));
+        REQUIRE(win.write(8, 1, Array{Array{"Итог", 65}}));
+        auto b2 = model->index(1, 1);
+        auto c4 = model->index(3, 2);
+        grid->setFocus();
+        grid->selectionModel()->setCurrentIndex(c4, QItemSelectionModel::ClearAndSelect);
+        REQUIRE(win.selection() == QItemSelectionRange(c4));
+        qInfo() << "AutoFilter from C4 via Ctrl+Shift+L";
+        QTest::keyClick(grid, Qt::Key_L, Qt::ControlModifier | Qt::ShiftModifier);
+        REQUIRE(win.filterInfo()["range"] == "B2:D7");
+        REQUIRE(grid->filterArea == QRect(1, 1, 3, 6));
+        REQUIRE(win.toggleFilters->isChecked());
+        REQUIRE(win.chooseValues->isEnabled());
+        REQUIRE(!win.resetFilters->isEnabled());
+        win.freeze(2, 0);
+        grid->verticalScrollBar()->setValue(8);
+        QTest::qWait(50);
+        auto arrow = grid->filterButtonRect(1);
+        REQUIRE(arrow.isValid() && grid->visualRect(b2).contains(arrow.center()));
+        bool dialogOpened = false;
+        QTimer filterTimer;
+        QObject::connect(&filterTimer, &QTimer::timeout, &win, [&] {
+            auto dialog = QApplication::activeModalWidget();
+            if (!dialog || !dialog->windowTitle().startsWith("Фильтр"))
+                return;
+            filterTimer.stop();
+            auto search = dialog->findChild<QLineEdit *>();
+            auto list = dialog->findChild<QListWidget *>();
+            auto buttons = dialog->findChild<QDialogButtonBox *>();
+            REQUIRE(search && list && buttons && list->count() == 3);
+            search->setText("рост");
+            for (auto button : dialog->findChildren<QPushButton *>())
+                if (button->text() == "Только найденные")
+                    button->click();
+            dialogOpened = true;
+            buttons->button(QDialogButtonBox::Ok)->click();
+        });
+        filterTimer.start(20);
+        QTest::mouseClick(grid->viewport(), Qt::LeftButton, Qt::NoModifier, arrow.center());
+        REQUIRE(dialogOpened);
+        REQUIRE(win.resetFilters->isEnabled());
+        REQUIRE(grid->filteredColumns.contains(1));
+        REQUIRE(!grid->isRowHidden(1) && !grid->isRowHidden(2) && !grid->isRowHidden(3));
+        REQUIRE(grid->isRowHidden(4) && grid->isRowHidden(5) && grid->isRowHidden(6));
+        REQUIRE(!grid->isRowHidden(8));
+        auto conditions = win.filterInfo()["filters"].toArray();
+        REQUIRE(conditions.size() == 1);
+        REQUIRE(conditions.first().toObject()["column"].toInt() == 2);
+        conditions.append(Obj{{"column", 3}, {"values", Array{"10"}}, {"blank", false}});
+        win.setFilter(grid->filterArea, conditions);
+        REQUIRE(!grid->isRowHidden(2) && grid->isRowHidden(3));
+        REQUIRE(grid->filteredColumns.size() == 2);
+        win.history(false);
+        REQUIRE(!grid->isRowHidden(3) && grid->filteredColumns.size() == 1);
+        win.history(true);
+        REQUIRE(grid->isRowHidden(3) && grid->filteredColumns.size() == 2);
+        auto filteredPath = tmp.filePath("Отбор.xlsx");
+        REQUIRE(win.saveFile(filteredPath));
+        REQUIRE(win.openFile(filteredPath));
+        REQUIRE(win.filterInfo()["range"] == "B2:D7");
+        REQUIRE(grid->filteredColumns.size() == 2);
+        REQUIRE(grid->isRowHidden(3) && grid->isRowHidden(4));
+        qInfo() << "AutoFilter round trip OK";
+        selectRange("B2:C7");
+        win.copyVisible();
+        REQUIRE(QApplication::clipboard()->text() == "Город\tКоличество\nРостов\t10");
+        auto copied = QJsonDocument::fromJson(QApplication::clipboard()->mimeData()->data(win.clipType)).object();
+        REQUIRE(copied["content"].toObject()["values"].toArray().size() == 2);
+        selectRange("C3:C7");
+        win.clearRange();
+        REQUIRE(model->cell(2, 2)["value"].isNull());
+        REQUIRE(model->cell(3, 2)["value"].toDouble() == 20);
+        win.history(false);
+        REQUIRE(model->cell(2, 2)["value"].toDouble() == 10);
+        REQUIRE(win.write(3, 2, Array{Array{10}}));
+        win.reapplyFilter(false);
+        REQUIRE(!grid->isRowHidden(3) && grid->isRowHidden(4));
+        win.resetFilters->click();
+        REQUIRE(grid->filteredColumns.isEmpty() && win.toggleFilters->isChecked());
+        REQUIRE(!grid->isRowHidden(4) && !grid->isRowHidden(5));
+        win.setFilter(grid->filterArea, Array{Obj{{"column", 2}, {"values", Array{}}, {"blank", true}}});
+        REQUIRE(grid->isRowHidden(2) && !grid->isRowHidden(5) && grid->isRowHidden(6));
+        win.toggleFilters->click();
+        REQUIRE(win.filterInfo().isEmpty() && !grid->filterArea.isValid());
+        REQUIRE(!grid->isRowHidden(2) && !grid->isRowHidden(6));
+        selectRange("B2:C6");
+        win.toggleFilter();
+        REQUIRE(win.filterInfo()["range"] == "B2:C6");
+        qInfo() << "AutoFilter OK";
         qInfo() << "Green OK";
     }
 };

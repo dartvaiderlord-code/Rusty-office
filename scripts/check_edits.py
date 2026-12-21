@@ -17,6 +17,7 @@ from docx.shared import Pt
 import openpyxl
 from openpyxl.chart import BarChart, Reference
 from openpyxl.formula.translate import Translator
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Font, PatternFill
 
 
@@ -114,7 +115,25 @@ def check_word(binary, root, workbook):
     with ZipFile(inserted) as z:
         assert z.read("word/embeddings/orders.xlsx") == workbook.read_bytes()
     print("DOCX inline picture position, extent and original parts OK")
-    print("DOCX: runs, table cell, picture, embedded XLSX, comments, header and stale edit OK")
+    styled = root / "оформление.docx"
+    request(binary, inserted, {"op": "word", "edits": [
+        {"op": "patch_format", "paragraph": 0, "from": text["text"],
+         "spans": [{"start": 6, "end": 7, "font": {"underline": True, "color": "116B54"}}],
+         "format": {"after_pt": 8, "keep_next": True}},
+        {"op": "patch_cell_format", "table": 0, "row": 1, "column": 0,
+         "from": cell["text"], "spans": [{"start": 1, "end": 2, "font": {"bold": True}}]}
+    ]}, styled)
+    check_parts(inserted, styled, {"word/document.xml"}, ("word/media/", "word/embeddings/", "word/comments.xml"))
+    d = docx.Document(styled)
+    assert d.paragraphs[0].text == text["text"]
+    assert d.paragraphs[0].paragraph_format.space_after.pt == 8
+    emoji = next(r for r in d.paragraphs[0].runs if r.text == '📦')
+    assert emoji.underline and emoji.italic and str(emoji.font.color.rgb) == '116B54'
+    label = d.tables[0].cell(1, 0).paragraphs[0]
+    assert label.text == cell["text"]
+    assert any(r.text == 'A' and r.bold and r.underline for r in label.runs)
+    assert len(d.inline_shapes) == 2 and len(d.comments) == 1
+    print("DOCX: partial run style, cell, pictures, embedded XLSX, comments, header and stale edit OK")
 
 
 DATE = datetime(2024, 2, 29)
@@ -214,8 +233,48 @@ def check_excel(binary, root):
     return output
 
 
+def check_filter(binary, root):
+    source, filtered, cleared = (root / name for name in ("rows.xlsx", "visible.xlsx", "cleared.xlsx"))
+    book = openpyxl.Workbook()
+    tab = book.active
+    tab.title = "Sales"
+    for row in [["Region", "Orders"], ["Юг", 1], ["Север", 5], ["Юг", 3], ["Юг", 10]]:
+        tab.append(row)
+    tab.row_dimensions[5].hidden = True
+    tab.conditional_formatting.add("B2:B5", CellIsRule(operator="greaterThan", formula=["2"],
+                                   font=Font(bold=True, color="EE1166")))
+    book.save(source)
+    criteria = [{"column": 1, "values": ["Юг"]}]
+    def operation(area, conditions):
+        return {"op": "change_layout", "sheet": "Sales", "changes": [
+            {"action": "auto_filter", "range": area, "filters": conditions}
+        ]}
+    request(binary, source, operation("A1:B5", criteria), filtered)
+    tab = openpyxl.load_workbook(filtered).active
+    assert tab.auto_filter.ref == "A1:B5"
+    assert tab.auto_filter.filterColumn[0].filters.filter == ["Юг"]
+    assert tab.row_dimensions[3].hidden and tab.row_dimensions[5].hidden
+    assert not tab.row_dimensions[2].hidden and not tab.row_dimensions[4].hidden
+    request(binary, filtered, operation(None, []), cleared)
+    tab = openpyxl.load_workbook(cleared).active
+    assert tab.auto_filter.ref is None
+    assert not tab.row_dimensions[3].hidden and tab.row_dimensions[5].hidden
+    assert tab.conditional_formatting["B2:B5"][0].dxf.font.bold
+    assert list(tab.values) == list(book.active.values)
+    for lock in (False, True):
+        book.security.lockStructure = lock
+        locked = root / f"lock-{lock}.xlsx"
+        book.save(locked)
+        request(binary, locked, operation("A1:B5", criteria), root / f"result-{lock}.xlsx", reject=lock)
+        request(binary, locked, {"op":"add_sheet", "name":"New"}, root / f"add-{lock}.xlsx", reject=lock)
+        request(binary, locked, {"op":"rename_sheet", "sheet":"Sales", "name":"July"},
+                root / f"rename-{lock}.xlsx", reject=lock)
+    print("XLSX filter values, manual visibility, structure protection and conditional style OK")
+
+
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).absolute()
     with tempfile.TemporaryDirectory() as temp:
         folder = Path(temp)
         check_word(executable, folder, check_excel(executable, folder))
+        check_filter(executable, folder)

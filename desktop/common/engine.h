@@ -18,7 +18,7 @@ public:
     QByteArray output(const QString &format, int page = 0);
     static QStringList extensions(bool word);
     static bool requiresImport(const QString &path);
-    Obj open(const QString &path, const QString &format);
+    Obj open(const QString &path, const QString &format, bool asTemplate = false);
     void openBytes(const QByteArray &document);
     void save(const QString &path);
 };
