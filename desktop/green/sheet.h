@@ -7,6 +7,7 @@ QString columnName(int column);
 QString address(int r, int c);
 QPoint position(QString input);
 QJsonValue parseValue(QString text);
+QString worksheetPath(const Package &zip, const QString &sheet);
 
 struct Sheet {
     QString name;
@@ -27,6 +28,7 @@ public:
     explicit Cells(Worker &worker, QObject *parent) : QAbstractTableModel(parent), worker(worker) {}
     Sheet sheet;
     bool locked = false;
+    bool showFormulas = false;
     int zoom = 100;
     std::function<bool(int, int, Array)> write;
     std::function<void(QString)> report;
@@ -39,3 +41,5 @@ public:
     Obj cell(int r, int c) const;
     void invalidate();
 };
+
+Obj htmlCells(const QString &html, bool textOnly);

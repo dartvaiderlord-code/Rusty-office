@@ -1,5 +1,6 @@
 //! Version 1 JSON requests shared by the native library and the command line.
 //! File operations are intentionally separate from untrusted document content.
+use crate::excel::layout::clipboard::{Clip, Mode};
 use crate::{Error, Result, Session, excel, invalid, recovery::Recovery, word};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,6 +10,11 @@ use std::path::PathBuf;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Info,
+    RenameSheet {
+        revision: Option<u64>,
+        sheet: String,
+        name: String,
+    },
     AddSheet {
         revision: Option<u64>,
         name: String,
@@ -31,6 +37,13 @@ pub enum Request {
     },
     Comments,
     Pages,
+    EquationPreview {
+        latex: String,
+    },
+    Sections,
+    CopyWord {
+        range: word::clipboard::Selection,
+    },
     Rendering,
     Word {
         revision: Option<u64>,
@@ -39,6 +52,25 @@ pub enum Request {
     Excel {
         revision: Option<u64>,
         edits: Vec<excel::Edit>,
+    },
+    CopyRange {
+        sheet: String,
+        at: String,
+        rows: usize,
+        columns: usize,
+    },
+    PasteRange {
+        revision: Option<u64>,
+        sheet: String,
+        at: String,
+        content: Clip,
+        mode: Mode,
+    },
+    PasteTsv {
+        revision: Option<u64>,
+        sheet: String,
+        at: String,
+        text: String,
     },
     Range {
         sheet: String,
@@ -87,6 +119,15 @@ impl Session {
                 self.change_layout(&sheet, &changes)?;
                 Value::Null
             }
+            Request::RenameSheet {
+                revision,
+                sheet,
+                name,
+            } => {
+                self.check(revision)?;
+                self.rename_sheet(&sheet, &name)?;
+                json!(self.workbook()?.sheet_names())
+            }
             Request::AddSheet { revision, name } => {
                 self.check(revision)?;
                 self.add_sheet(&name)?;
@@ -109,6 +150,7 @@ impl Session {
                 info
             }
             Request::Text => json!(self.word()?.text()),
+            Request::EquationPreview { latex } => word::equations::preview(&latex)?,
             Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
             Request::Table { index } => word::table(self.word()?, index)?,
             Request::Comments => Value::Array(
@@ -122,6 +164,8 @@ impl Session {
                     })
                     .collect(),
             ),
+            Request::CopyWord { range } => json!(word::clipboard::copy(self.word()?, range)?),
+            Request::Sections => word::pages::inspect(self.word()?),
             Request::Pages => json!(self.page_count()?),
             Request::Rendering => self.rendering()?,
             Request::Word { revision, edits } => {
@@ -131,6 +175,31 @@ impl Session {
             Request::Excel { revision, edits } => {
                 self.check(revision)?;
                 json!(self.edit_excel(&edits)?)
+            }
+            Request::CopyRange {
+                sheet,
+                at,
+                rows,
+                columns,
+            } => json!(self.copy_range(&sheet, &at, rows, columns)?),
+            Request::PasteRange {
+                revision,
+                sheet,
+                at,
+                content,
+                mode,
+            } => {
+                self.check(revision)?;
+                json!(self.paste_range(&sheet, &at, content, mode)?)
+            }
+            Request::PasteTsv {
+                revision,
+                sheet,
+                at,
+                text,
+            } => {
+                self.check(revision)?;
+                json!(self.paste_range(&sheet, &at, Clip::from_tsv(&text)?, Mode::Values)?)
             }
             Request::Range {
                 sheet,
@@ -184,6 +253,9 @@ pub enum FileRequest {
         #[serde(default)]
         sheets: Vec<String>,
     },
+    ImportLegacy {
+        path: PathBuf,
+    },
     Open {
         path: PathBuf,
     },
@@ -219,6 +291,7 @@ pub fn file_command(session: &mut Option<Session>, req: FileRequest) -> Result<V
         }
         FileRequest::NewWord => *session = Some(Session::new_word()?),
         FileRequest::NewExcel { sheets } => *session = Some(Session::new_excel(&sheets)?),
+        FileRequest::ImportLegacy { path } => *session = Some(Session::import_legacy(path)?),
         FileRequest::Open { path } => *session = Some(Session::open(path)?),
         FileRequest::Save { path } => active(session)?.save(path)?,
         FileRequest::Backup { directory } => {

@@ -1,4 +1,7 @@
+#include "formula_input.h"
 #include "sheet.h"
+#include "clipboard.h"
+#include "format.h"
 
 QString columnName(int col) {
     QString name;
@@ -25,7 +28,7 @@ QJsonValue parseValue(QString text) {
     if (text.startsWith('\''))
         return text.mid(1);
     if (text.startsWith('='))
-        return Obj{{"formula", text}};
+        return Obj{{"formula", invariantFormula(text)}};
     if (text.toUpper() == "TRUE" || text.toUpper() == "ИСТИНА")
         return true;
     if (text.toUpper() == "FALSE" || text.toUpper() == "ЛОЖЬ")
@@ -40,7 +43,7 @@ QJsonValue parseValue(QString text) {
     return text;
 }
 
-static QString worksheetPath(const Package &zip, const QString &sheet) {
+QString worksheetPath(const Package &zip, const QString &sheet) {
     QXmlStreamReader book(zip.part("xl/workbook.xml", 8 << 20));
     QString id;
     while (!book.atEnd()) {
@@ -67,6 +70,7 @@ static QString worksheetPath(const Package &zip, const QString &sheet) {
 static QVector<Obj> cellStyles(const QByteArray &xml) {
     QVector<Obj> fonts, styles;
     QVector<QString> fills;
+    QHash<int, QString> numberFormats;
     QXmlStreamReader reader(xml);
     QString section;
     while (!reader.atEnd()) {
@@ -78,9 +82,14 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
             continue;
         auto attrs = reader.attributes();
         auto color = attrs.value("rgb").right(6).toString();
-        if (name == "fonts" || name == "fills" || name == "cellXfs")
+        if (name == "fonts" || name == "fills" || name == "cellXfs" || name == "numFmts")
             section = name.toString();
-        if (section == "fonts") {
+        if (section == "numFmts" && name == "numFmt") {
+            bool ok;
+            auto id = attrs.value("numFmtId").toInt(&ok);
+            if (ok && attrs.hasAttribute("formatCode"))
+                numberFormats.insert(id, attrs.value("formatCode").toString());
+        } else if (section == "fonts") {
             if (name == "font")
                 fonts.push_back(Obj{});
             if (fonts.isEmpty())
@@ -92,6 +101,10 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
                 font["italic"] = attrs.value("val") != "0";
             if (name == "u")
                 font["underline"] = attrs.value("val") != "none";
+            if (name == "strike")
+                font["strike"] = attrs.value("val") != "0";
+            if (name == "name")
+                font["family"] = attrs.value("val").toString();
             if (name == "sz")
                 font["points"] = attrs.value("val").toDouble();
             if (name == "color" && color.size() == 6)
@@ -108,12 +121,21 @@ static QVector<Obj> cellStyles(const QByteArray &xml) {
                 if (!fill.isEmpty())
                     fmt["fill"] = fill;
                 int num = attrs.value("numFmtId").toInt();
-                if (num >= 0 && num < 164)
+                if (numberFormats.contains(num))
+                    fmt["number_format_code"] = numberFormats.value(num);
+                else if (num >= 0 && num < 164)
                     fmt["number_format"] = num;
                 styles.append(fmt);
             }
-            if (name == "alignment" && !styles.isEmpty())
+            if (name == "alignment" && !styles.isEmpty()) {
                 styles.last()["wrap"] = attrs.value("wrapText") == "1";
+                for (QString key : {"horizontal", "vertical"})
+                    if (attrs.hasAttribute(key))
+                        styles.last()[key] = attrs.value(key).toString();
+                int angle = attrs.value("textRotation").toInt();
+                if (angle > 0 && angle <= 180)
+                    styles.last()["rotation"] = angle > 90 ? 90 - angle : angle;
+            }
         }
     }
     return styles;
@@ -173,32 +195,14 @@ Obj Cells::cell(int r, int c) const {
     return block->at(r - top).toArray().at(c - left).toObject();
 }
 
-static QString display(QJsonValue v, int format) {
+static QString display(QJsonValue v, const Obj &style = {}, bool date1904 = false) {
     if (v.isBool())
         return v.toBool() ? "ИСТИНА" : "ЛОЖЬ";
     if (v.isObject())
         return v.toObject()["error"].toString();
     if (!v.isDouble())
         return v.toString();
-    auto n = v.toDouble();
-    static const QLocale ru(QLocale::Russian);
-    switch (format) {
-    case 1:
-        return QString::number(n, 'f', 0);
-    case 2:
-        return QString::number(n, 'f', 2).replace('.', ',');
-    case 3:
-    case 4:
-        return ru.toString(n, 'f', format == 3 ? 0 : 2);
-    case 9:
-    case 10:
-        return ru.toString(n * 100, 'f', format == 9 ? 0 : 2) + " %";
-    case 14:
-        if (n >= 1 && n < 2958466)
-            return QDate(1899, 12, n < 60 ? 31 : 30).addDays(qint64(n)).toString("dd.MM.yyyy");
-        break;
-    }
-    return QString::number(n, 'g', 15).replace('.', ',');
+    return NumberFormat::display(v.toDouble(), style, date1904);
 }
 QVariant Cells::headerData(int section, Qt::Orientation orientation, int role) const {
     if (role != Qt::DisplayRole)
@@ -210,7 +214,8 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
         return {};
     auto fmt = sheet.format(idx.row(), idx.column());
     if (role == Qt::FontRole) {
-        QFont font("Liberation Sans");
+        QFont font(fmt["family"].toString("Liberation Sans"));
+        font.setStrikeOut(fmt["strike"].toBool());
         font.setPointSizeF(qBound(4., fmt["points"].toDouble(11) * zoom / 100., 200.));
         font.setBold(fmt["bold"].toBool());
         font.setItalic(fmt["italic"].toBool());
@@ -226,8 +231,15 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
         return {};
     auto item = cell(idx.row(), idx.column());
     auto value = item["value"];
-    if (role == Qt::TextAlignmentRole)
-        return int(Qt::AlignVCenter | (value.isDouble() ? Qt::AlignRight : Qt::AlignLeft));
+    if (role == Qt::TextAlignmentRole) {
+        auto h = fmt["horizontal"], v = fmt["vertical"];
+        auto horizontal = h == "center"                      ? Qt::AlignHCenter
+                          : h == "left"                      ? Qt::AlignLeft
+                          : h == "right" || value.isDouble() ? Qt::AlignRight
+                                                             : Qt::AlignLeft;
+        auto vertical = v == "top" ? Qt::AlignTop : v == "bottom" ? Qt::AlignBottom : Qt::AlignVCenter;
+        return int(horizontal | vertical);
+    }
     if (role == Qt::ToolTipRole)
         return item["formula"].toString();
     if (role == Qt::EditRole) {
@@ -235,9 +247,11 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
             return item["formula"].toString();
         if (value.isString() && parseValue(value.toString()) != value)
             return "'" + value.toString();
-        return display(value, 0);
+        return display(value);
     }
-    return display(value, fmt["number_format"].toInt());
+    if (showFormulas && item["formula"].isString())
+        return item["formula"].toString();
+    return display(value, fmt, sheet.layout["date1904"].toBool());
 }
 Qt::ItemFlags Cells::flags(const QModelIndex &idx) const {
     auto result = QAbstractTableModel::flags(idx);
@@ -250,10 +264,93 @@ bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
         return false;
     if (v.toString() == data(idx, role).toString())
         return true;
-    return write(idx.row(), idx.column(), Array{Array{parseValue(v.toString())}});
+    const auto text = v.toString();
+    const auto style = sheet.format(idx.row(), idx.column());
+    auto parsed = NumberFormat::parseInput(text, style, sheet.layout["date1904"].toBool());
+    if (parsed.isUndefined()) {
+        if (style["number_format"].toInt() == 49 && !text.isEmpty())
+            parsed = text.startsWith('\'') ? text.mid(1) : text;
+        else
+            parsed = parseValue(text);
+    }
+    return write(idx.row(), idx.column(), Array{Array{parsed}});
 }
 void Cells::invalidate() {
     cache.clear();
     readError = false;
     emit dataChanged(index(0, 0), index(Rows - 1, Columns - 1));
+}
+
+// One rectangular HTML table. Only direct formatting is mapped. A string
+// beginning with '=' in HTML never becomes an executable formula.
+Obj htmlCells(const QString &html, bool textOnly) {
+    if (!html.contains("<table", Qt::CaseInsensitive))
+        return {};
+    ClipboardDocument document;
+    if (!document.load(html))
+        return {};
+    auto frames = document.rootFrame()->childFrames();
+    if (frames.size() != 1)
+        return {};
+    auto table = qobject_cast<QTextTable *>(frames.first());
+    if (!table || !table->childFrames().isEmpty() || qint64(table->rows()) * table->columns() > 100000)
+        return {};
+    Array values, ids;
+    Obj palette;
+    QHash<QByteArray, int> styles;
+    for (int r = 0; r < table->rows(); ++r) {
+        Array row, formats;
+        for (int c = 0; c < table->columns(); ++c) {
+            auto cell = table->cellAt(r, c);
+            if (cell.rowSpan() != 1 || cell.columnSpan() != 1)
+                return {};
+            auto text = cell.firstCursorPosition();
+            auto first = text.block().begin();
+            auto font = first.atEnd() ? text.charFormat() : first.fragment().charFormat();
+            auto align = text.blockFormat().alignment();
+            text.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+            auto plain = text.selectedText()
+                             .replace(QChar::ParagraphSeparator, '\n')
+                             .replace(QChar::LineSeparator, '\n')
+                             .remove(QChar::ObjectReplacementCharacter);
+            auto value = parseValue(plain);
+            if (!plain.isEmpty() && (textOnly || value.isObject() || value.isString()))
+                value = plain;
+            row.append(value);
+            Obj style{{"bold", font.fontWeight() >= QFont::Bold},
+                      {"italic", font.fontItalic()},
+                      {"underline", font.fontUnderline()},
+                      {"strike", font.fontStrikeOut()}};
+            if (!font.fontFamily().isEmpty() && font.fontFamily().size() <= 100)
+                style["family"] = font.fontFamily();
+            double points = font.fontPointSize();
+            if (points <= 0)
+                points = font.intProperty(QTextFormat::FontPixelSize) * .75;
+            if (points >= 1 && points <= 409)
+                style["points"] = points;
+            if (font.foreground().style() == Qt::SolidPattern)
+                style["color"] = font.foreground().color().name().mid(1);
+            auto fill = cell.format().background();
+            if (fill.style() != Qt::SolidPattern)
+                fill = font.background();
+            if (fill.style() == Qt::SolidPattern)
+                style["fill"] = fill.color().name().mid(1);
+            if (align & Qt::AlignHCenter)
+                style["horizontal"] = "center";
+            if (align & Qt::AlignRight)
+                style["horizontal"] = "right";
+            auto key = QJsonDocument(style).toJson(QJsonDocument::Compact);
+            if (!styles.contains(key)) {
+                if (styles.size() >= 128)
+                    return {};
+                int id = styles.size();
+                styles.insert(key, id);
+                palette[QString::number(id)] = style;
+            }
+            formats.append(styles.value(key));
+        }
+        values.append(row);
+        ids.append(formats);
+    }
+    return {{"values", values}, {"formatting", Obj{{"ids", ids}, {"digest", "html"}, {"palette", palette}}}};
 }

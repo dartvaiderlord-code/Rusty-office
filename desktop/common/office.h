@@ -11,6 +11,7 @@ void configureApp(QApplication &app, const QString &edition);
 
 class OfficeWindow : public QMainWindow {
     QString edition, extension;
+    bool converted = false;
     QLabel *caption = new QLabel;
     QTabBar *tabs = new QTabBar;
     QStackedWidget *ribbon = new QStackedWidget;
@@ -49,7 +50,11 @@ protected:
     QVBoxLayout *group(QHBoxLayout *page, QString title);
     QToolButton *button(QBoxLayout *box, QString icon, QString name, Action fn, bool large = false,
                         bool toggle = false, QString color = {});
-    void clipboardGroup(QHBoxLayout *page, Action paste, Action cut, Action copy);
+    QComboBox *fontPicker(QBoxLayout *line, std::function<void(QString)> apply);
+    using Presets = QList<QPair<QString, Obj>>;
+    QToolButton *styleMenu(QBoxLayout *line, const Presets &items, std::function<Obj()> read,
+                           std::function<void(Obj)> apply);
+    QMenu *clipboardGroup(QHBoxLayout *page, Action paste, Action cut, Action copy);
     void viewGroup(QHBoxLayout *page);
     void setZoom(int v) { zoom->setValue(v); }
     int percent() const { return zoom->value(); }
@@ -64,3 +69,6 @@ public:
     bool save(bool as = false);
     void start(QString file);
 };
+
+QSizeF paperSize(const Obj &setup);
+Obj pageDialog(QWidget *parent, Obj current, bool spreadsheet);

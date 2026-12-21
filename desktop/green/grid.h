@@ -1,0 +1,74 @@
+#pragma once
+#include "sheet.h"
+#include <QtWidgets>
+
+// Formula selection is an overlay. Keep the table's current index (the
+// destination) distinct from every reference selected with the mouse.
+class Grid : public QTableView {
+    struct Reference {
+        QRect cells;
+        int offset;
+        int length;
+    };
+    QVector<Reference> references;
+    QLineEdit *input = nullptr;
+    QPoint anchor{-1, -1};
+    int start = -1, length = 0;
+    bool dragging = false, replacing = false;
+    QTimer autoScroll;
+    QPoint pointer;
+    QRect fillSource, fillTarget;
+    QPoint fillPress;
+    int rowsPinned = 0, columnsPinned = 0;
+    QWidget *fixedTop = nullptr, *fixedLeft = nullptr;
+    QList<QRect> merged;
+    int pinnedExtent(QHeaderView *header) const;
+    int sectionAt(QHeaderView *header, int point) const;
+    int sectionStart(QHeaderView *header, int index) const;
+    void updateHeaders();
+    void paintPanes(QPainter &painter);
+    QRect selectionBlock() const;
+    QRect viewportBox(const QRect &cells) const;
+    QRect handleBox() const;
+    void stopFill();
+
+    void refreshReferences();
+    void pointAt(QPoint cell);
+    void movePointer(QPoint pos);
+    void lockReference();
+    bool canPick() const { return input && input->text().startsWith('=') && !input->isReadOnly(); }
+    void resetPoint() {
+        dragging = false;
+        start = -1;
+        length = 0;
+        autoScroll.stop();
+    }
+
+protected:
+    void scrollContentsBy(int dx, int dy) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void setSelection(const QRect &rect, QItemSelectionModel::SelectionFlags flags) override;
+    void paintEvent(QPaintEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseDoubleClickEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+
+public:
+    Grid();
+    void setPanes(const Obj &pane, const QList<QRect> &spans);
+    QRect visualRect(const QModelIndex &idx) const override;
+    QModelIndex indexAt(const QPoint &point) const override;
+    void scrollTo(const QModelIndex &idx, ScrollHint hint = EnsureVisible) override;
+    QString origin, shown;
+    std::function<void(QString)> startFormula;
+    std::function<void(QRect, QRect)> fill;
+    void bind(QLineEdit *editor);
+    void updateFormula(bool pending);
+    bool editing() const { return state() == EditingState; }
+    void finish() {
+        if (editing())
+            setFocus();
+    }
+};

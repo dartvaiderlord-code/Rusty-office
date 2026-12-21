@@ -35,7 +35,11 @@ pub fn xml(zip: &mut Archive<'_>, name: &str, max: u64) -> Result<String> {
     Ok(xml)
 }
 
-pub fn inspect(bytes: &[u8]) -> Result<(Format, bool, bool)> {
+// Binary workbooks share OPC validation with the native formats. They can
+// only enter an editing session after an explicit external conversion.
+const XLSB: &str = "application/vnd.ms-excel.sheet.binary.macroEnabled.main";
+
+fn main_type(bytes: &[u8]) -> Result<(String, bool, bool)> {
     check_size(bytes.len())?;
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
     if zip.len() > 10_000 {
@@ -73,7 +77,11 @@ pub fn inspect(bytes: &[u8]) -> Result<(Format, bool, bool)> {
     let doc = docs
         .next()
         .ok_or_else(|| invalid("missing officeDocument relationship"))?;
-    if docs.next().is_some() || doc.attribute("TargetMode") == Some("External") {
+    if docs.next().is_some()
+        || doc
+            .attribute("TargetMode")
+            .is_some_and(|s| s.eq_ignore_ascii_case("external"))
+    {
         return Err(invalid("ambiguous or external main part"));
     }
     let target = doc
@@ -97,8 +105,38 @@ pub fn inspect(bytes: &[u8]) -> Result<(Format, bool, bool)> {
                     .is_some_and(|p| p.trim_start_matches('/') == target)
         })
         .and_then(|n| n.attribute("ContentType"))
+        .or_else(|| {
+            // Excel commonly declares the XLSB workbook as the default
+            // content type for .bin and overrides individual worksheet parts.
+            ct.root_element()
+                .children()
+                .find(|n| {
+                    target == "xl/workbook.bin"
+                        && n.has_tag_name("Default")
+                        && n.attribute("Extension") == Some("bin")
+                        && n.attribute("ContentType") == Some(XLSB)
+                })
+                .map(|_| XLSB)
+        })
         .ok_or_else(|| invalid("missing main part type"))?;
-    let format = match mime {
+    let strict = doc
+        .attribute("Type")
+        .and_then(|t| t.strip_suffix("/officeDocument"))
+        == Some(crate::namespaces::R_STRICT);
+    Ok((mime.to_owned(), signed, strict))
+}
+
+pub fn check_xlsb(bytes: &[u8]) -> Result<()> {
+    let (mime, signed, _) = main_type(bytes)?;
+    if mime != XLSB || signed {
+        return Err(invalid("expected an unsigned XLSB workbook"));
+    }
+    Ok(())
+}
+
+pub fn inspect(bytes: &[u8]) -> Result<(Format, bool, bool)> {
+    let (mime, signed, strict) = main_type(bytes)?;
+    let format = match mime.as_str() {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" => {
             Format::Docx
         }
@@ -117,10 +155,6 @@ pub fn inspect(bytes: &[u8]) -> Result<(Format, bool, bool)> {
         "application/vnd.ms-excel.template.macroEnabled.main+xml" => Format::Xltm,
         _ => return Err(invalid(format!("unsupported content type {mime}"))),
     };
-    let strict = doc
-        .attribute("Type")
-        .and_then(|t| t.strip_suffix("/officeDocument"))
-        == Some(crate::namespaces::R_STRICT);
     Ok((format, signed, strict))
 }
 

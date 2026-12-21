@@ -1,0 +1,22 @@
+{
+  "op": "word",
+  "edits": [
+    {"op":"page_setup","setup":{"paper":"a4","orientation":"portrait","margins_mm":{"left":25,"right":20,"top":20,"bottom":20}}},
+    {"op":"paragraph","text":"01    /    ПЛАН ЗАКУПОК","font":{"bold":true,"points":11,"color":"04796C"}},
+    {"op":"paragraph","text":"Бумага и канцелярия","font":{"bold":true,"points":24,"color":"143956"}},
+    {"op":"paragraph_format","paragraph":1,"format":{"before_pt":12,"after_pt":16,"keep_next":true}},
+    {"op":"paragraph","text":"К пятнице нужно подтвердить поставку."},
+    {"op":"format_range","range":{"paragraph":2,"start":2,"end":9},"font":{"bold":true,"color":"04796C"}},
+    {"op":"table","rows":[["Позиция","Количество"],["Бумага A4","24 пачки"],["Карандаши","60 штук"]]},
+    {"op":"new_page","text":"02    /    ПРИЁМКА"},
+    {"op":"format_range","range":{"paragraph":3,"start":0,"end":18},"font":{"bold":true,"points":11,"color":"04796C"}},
+    {"op":"paragraph","text":"Проверка поставки","font":{"bold":true,"points":24,"color":"143956"}},
+    {"op":"paragraph_format","paragraph":4,"format":{"before_pt":12,"after_pt":16}},
+    {"op":"paragraph","text":""},
+    {"op":"paste","range":{"paragraph":5,"start":0,"end":0},"mode":"source","content":{"paragraphs":[
+      {"runs":[{"text":"Сверьте количество ","font":{"bold":true}},{"text":"с накладной поставщика."}]},
+      {"runs":[{"text":"При расхождениях ","font":{"italic":true,"color":"04796C"}},{"text":"составьте акт и приложите фотографии."}]}
+    ]}},
+    {"op":"page_numbers","total":true,"prefix":"Стр. ","align":"right"}
+  ]
+}

@@ -1,5 +1,12 @@
 //! Word editing commands. Paragraph, table and run indices start at zero.
+pub mod clipboard;
+pub mod equations;
+mod format;
+pub mod pages;
+mod preserve;
 use crate::{Result, invalid, namespaces, package};
+pub use format::{ParagraphFormat, Script};
+pub(crate) use preserve::{is_patch, patch_text};
 use rdocx::{Alignment, Document, Length, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,7 +37,7 @@ pub(crate) fn open(bytes: &[u8], strict: bool) -> Result<Document> {
     Ok(Document::from_bytes(&package::patch(bytes, updates)?)?)
 }
 
-#[derive(Default, Debug, Deserialize, PartialEq)]
+#[derive(Default, Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Font {
     pub bold: Option<bool>,
@@ -40,6 +47,10 @@ pub struct Font {
     pub family: Option<String>,
     pub points: Option<f64>,
     pub color: Option<String>,
+    pub highlight: Option<String>,
+    pub script: Option<Script>,
+    pub all_caps: Option<bool>,
+    pub small_caps: Option<bool>,
 }
 impl Font {
     fn apply(&self, run: &mut Run<'_>) -> Result<()> {
@@ -56,6 +67,9 @@ impl Font {
             run.set_strike(b);
         }
         if let Some(ref s) = self.family {
+            if s.is_empty() || s.chars().count() > 128 || s.chars().any(char::is_control) {
+                return Err(invalid("invalid font name"));
+            }
             run.set_font(s);
         }
         if let Some(n) = self.points {
@@ -70,11 +84,29 @@ impl Font {
             }
             run.set_color(s);
         }
+        if let Some(color) = self.highlight.as_deref()
+            && !run.set_highlight_value(Some(color))
+        {
+            return Err(invalid("invalid Word highlight color"));
+        }
+        if let Some(script) = self.script {
+            match script {
+                Script::Superscript => run.set_superscript(),
+                Script::Subscript => run.set_subscript(),
+                Script::Baseline => run.set_subscript_value(None),
+            }
+        }
+        if let Some(b) = self.all_caps {
+            run.set_all_caps(b);
+        }
+        if let Some(b) = self.small_caps {
+            run.set_small_caps(b);
+        }
         Ok(())
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
     Left,
@@ -96,6 +128,22 @@ impl Align {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Guarded replacement in the original XML, indexed like the paragraphs query.
+    PatchText {
+        paragraph: usize,
+        from: String,
+        text: String,
+        /// Optional before/after pairs for independently formatted text spans.
+        fragments: Option<Vec<(String, String)>>,
+    },
+    /// Guarded replacement in a single-paragraph table cell.
+    PatchCell {
+        table: usize,
+        row: usize,
+        column: usize,
+        from: String,
+        text: String,
+    },
     Paragraph {
         text: String,
         style: Option<String>,
@@ -117,6 +165,11 @@ pub enum Edit {
         style: Option<String>,
         align: Option<Align>,
         line_spacing: Option<f64>,
+    },
+    Equation {
+        paragraph: usize,
+        latex: String,
+        replace: Option<usize>,
     },
     AppendRun {
         paragraph: usize,
@@ -195,6 +248,46 @@ pub enum Edit {
     Revisions {
         accept: bool,
     },
+    Paste {
+        range: clipboard::Selection,
+        content: clipboard::Content,
+        mode: Option<clipboard::Mode>,
+    },
+    FormatRange {
+        range: clipboard::Selection,
+        font: Font,
+    },
+    ClearFormat {
+        range: clipboard::Selection,
+    },
+    PageSetup {
+        setup: pages::Setup,
+    },
+    PageBreak {
+        paragraph: usize,
+        enabled: bool,
+    },
+    NewPage {
+        #[serde(default)]
+        text: String,
+    },
+    PageNumbers {
+        section: Option<usize>,
+        align: Option<Align>,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        total: bool,
+    },
+    SectionBreak {
+        paragraph: usize,
+        #[serde(default)]
+        continuous: bool,
+    },
+    ParagraphFormat {
+        paragraph: usize,
+        format: ParagraphFormat,
+    },
     Page {
         width_mm: f64,
         height_mm: f64,
@@ -234,10 +327,14 @@ fn decorate(
 }
 
 pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
+    if edits.iter().any(is_patch) {
+        return Err(invalid("text patches require a package session"));
+    }
     let mut results = Vec::with_capacity(edits.len());
     for edit in edits {
         let mut result = Value::Null;
         match edit {
+            Edit::PatchText { .. } | Edit::PatchCell { .. } => unreachable!(),
             Edit::Paragraph {
                 text,
                 style,
@@ -277,6 +374,11 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
                     p.set_line_spacing_multiple(*n);
                 }
             }
+            Edit::Equation {
+                paragraph: index,
+                latex,
+                replace,
+            } => equations::write(&mut paragraph(doc, *index)?, latex, *replace)?,
             Edit::AppendRun {
                 paragraph: index,
                 text,
@@ -428,6 +530,37 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
                     doc.reject_all()?
                 });
             }
+            Edit::Paste {
+                range,
+                content,
+                mode,
+            } => result = clipboard::paste(doc, *range, content, *mode)?,
+            Edit::FormatRange { range, font } => clipboard::format(doc, *range, Some(font))?,
+            Edit::ClearFormat { range } => clipboard::format(doc, *range, None)?,
+            Edit::PageSetup { setup } => setup.apply(doc)?,
+            Edit::PageBreak {
+                paragraph: index,
+                enabled,
+            } => paragraph(doc, *index)?.set_page_break_before(*enabled),
+            Edit::NewPage { text } => doc.try_add_paragraph(text)?.set_page_break_before(true),
+            Edit::SectionBreak {
+                paragraph: index,
+                continuous,
+            } => paragraph(doc, *index)?.set_section_break(if *continuous {
+                rdocx::SectionBreak::Continuous
+            } else {
+                rdocx::SectionBreak::NextPage
+            }),
+            Edit::PageNumbers {
+                section,
+                align,
+                prefix,
+                total,
+            } => pages::numbers(doc, *section, align, prefix, *total)?,
+            Edit::ParagraphFormat {
+                paragraph: index,
+                format,
+            } => format.apply(&mut paragraph(doc, *index)?)?,
             Edit::Page {
                 width_mm,
                 height_mm,
@@ -465,10 +598,10 @@ pub fn paragraphs(doc: &Document, start: usize, count: usize) -> Result<Value> {
     {
         let runs:Vec<_>=p.runs().map(|r|json!({
             "text":r.text(),"bold":r.is_bold(),"italic":r.is_italic(),"underline":r.is_underline(),
-            "strike":r.is_strike(),"family":r.font_name(),"points":r.size(),"color":r.color()
+            "strike":r.is_strike(),"family":r.font_name(),"points":r.size(),"color":r.color(),"highlight":r.highlight_color(),"script":r.vert_align(),"all_caps":r.all_caps_value(),"small_caps":r.small_caps_value()
         })).collect();
         items.push(
-            json!({"index":i,"text":p.text(),"style":p.style_id(),"runs":runs,
+            json!({"index":i,"text":p.text(),"style":p.style_id(),"runs":runs,"equations":equations::read(&p),"format":ParagraphFormat::read(&p),"page_break_before":p.is_page_break_before(),
             "alignment":p.alignment().map(|a|format!("{a:?}").to_lowercase())}),
         );
     }
@@ -548,9 +681,7 @@ pub(crate) fn append(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Optio
                 || *font != Font::default()
                 || text.contains(['\n', '\t', '\r']))
         {
-            return Err(invalid(
-                "Strict Word editing supports appending plain paragraphs only",
-            ));
+            return Err(invalid("Strict Word append requires plain paragraphs"));
         }
         let mut item = Document::detached_text_paragraph(text);
         decorate(

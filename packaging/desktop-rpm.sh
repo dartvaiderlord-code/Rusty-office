@@ -1,15 +1,17 @@
 #!/bin/sh
-# Use the unmodified core from the matching upstream tag. Run on the release
-# tag joining both editor branches, after compiling the two Qt executables.
+# Build the desktop RPM from this checkout and its tested Linux core archive.
 set -eu
-archive=Rusty-office-0.1.0-alpha.4-linux-x86_64.tar.gz
+archive=Rusty-office-0.1.0-alpha.8-linux-x86_64.tar.gz
 dir="$PWD/target/desktop-rpm"
 mkdir -p "$dir"/BUILD "$dir"/RPMS "$dir"/SOURCES "$dir"/SPECS "$dir"/SRPMS "$dir"/rpmdb
-printf '%s  %s\n' f637c22b16abb299894e668bbb415cc7665e9a465e9b67e93f5227a423bc89e0 "target/core/$archive" | sha256sum -c -
 stage=$(mktemp -d "$dir/tmp.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 tar -xzf "target/core/$archive" -C "$stage"
 core="$stage/${archive%.tar.gz}"
+grep -Fq "$(git rev-parse HEAD)" "$core/СТАРТ.txt"
+for file in rusty-office librusty_office.so; do
+    cmp "$core/$file" "target/optimized/release/$file"
+done
 out="$stage/desktop"
 doc="$out/share/doc/rusty-office"
 mkdir -p "$doc"

@@ -1,0 +1,17 @@
+{
+  "op": "change_layout",
+  "sheet": "Заказы",
+  "changes": [
+    {"action":"page_setup","setup":{"paper":"a4","orientation":"landscape","center_horizontally":true,"margins_mm":{"left":15,"right":15,"top":15,"bottom":15}}},
+    {"action":"page_breaks","rows":[25,50]},
+    {"action":"column_width","column":1,"width":22},
+    {"action":"column_width","column":2,"width":18},
+    {"action":"column_width","column":3,"width":18},
+    {"action":"column_width","column":4,"width":22},
+    {"action":"row_height","row":1,"points":28},
+    {"action":"style","range":"A1:D1","format":{"bold":true,"color":"FFFFFF","fill":"143956","points":12,"horizontal":"center","vertical":"center"}},
+    {"action":"style","range":"C2:D3","format":{"horizontal":"right","number_format":4}},
+    {"action":"style","range":"A4:C4","format":{"bold":true,"fill":"D7F2ED","color":"145F56"}},
+    {"action":"style","range":"D4","format":{"bold":true,"fill":"D7F2ED","color":"145F56","number_format":4}}
+  ]
+}

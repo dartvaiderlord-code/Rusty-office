@@ -1,5 +1,9 @@
 //! Targeted edits to SpreadsheetML layout. Refuse ambiguous transformations
 //! rather than rebuilding the workbook and discarding producer extensions.
+pub mod clipboard;
+pub mod print;
+pub(crate) mod rename;
+mod styles;
 use super::{Address, sheets};
 use crate::{Result, invalid, package};
 use roxmltree::{Document, Node};
@@ -13,17 +17,46 @@ use zip::ZipArchive;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
-    Freeze { rows: u32, columns: u32 },
-    Merge { range: String },
-    Unmerge { range: String },
-    Style { range: String, format: CellFormat },
-    RowHeight { row: u32, points: f64 },
-    ColumnWidth { column: u32, width: f64 },
+    PageSetup {
+        setup: print::Setup,
+    },
+    PageBreaks {
+        rows: Option<Vec<u32>>,
+        columns: Option<Vec<u32>>,
+    },
+    Freeze {
+        rows: u32,
+        columns: u32,
+    },
+    Merge {
+        range: String,
+    },
+    Unmerge {
+        range: String,
+    },
+    Style {
+        range: String,
+        format: CellFormat,
+    },
+    RowHeight {
+        row: u32,
+        points: f64,
+    },
+    ColumnWidth {
+        column: u32,
+        width: f64,
+    },
 }
 
-#[derive(Default, Debug, Deserialize)]
+#[derive(Default, Clone, Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CellFormat {
+    pub family: Option<String>,
+    pub strike: bool,
+    pub horizontal: Option<String>,
+    pub vertical: Option<String>,
+    pub rotation: Option<i16>,
+    pub border: Option<String>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -32,6 +65,9 @@ pub struct CellFormat {
     pub fill: Option<String>,
     pub points: Option<f64>,
     pub number_format: u8,
+    /// Custom SpreadsheetML code, independent of the workbook's local ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number_format_code: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -325,69 +361,6 @@ fn rgb(s: &str) -> Result<String> {
     Ok(format!("FF{}", s.to_ascii_uppercase()))
 }
 
-fn new_style(styles: &str, format: &CellFormat) -> Result<(String, usize)> {
-    let doc = Document::parse(styles)?;
-    let root = root(&doc)?;
-    let fonts = require(root, "fonts")?;
-    let fills = require(root, "fills")?;
-    let xfs = require(root, "cellXfs")?;
-    let count = |node: Node<'_, '_>| node.children().filter(Node::is_element).count();
-    let (font_id, style_id) = (count(fonts), count(xfs));
-    let size = format.points.unwrap_or(11.);
-    if style_id >= 65490
-        || font_id >= 512
-        || !(1.0..=409.).contains(&size)
-        || format.number_format >= 164
-    {
-        return Err(invalid("invalid style or Excel style limit exceeded"));
-    }
-    let mut font = String::from("<font>");
-    if format.bold {
-        font += "<b/>";
-    }
-    if format.italic {
-        font += "<i/>";
-    }
-    if format.underline {
-        font += "<u/>";
-    }
-    font += &format!("<sz val=\"{size}\"/>");
-    if let Some(color) = &format.color {
-        font += &format!("<color rgb=\"{}\"/>", rgb(color)?);
-    }
-    font += "<name val=\"Calibri\"/></font>";
-    let mut edits = vec![(fonts.range(), append(fonts, &font, Some(font_id + 1))?)];
-    let mut fill_id = 0;
-    if let Some(fill) = &format.fill {
-        fill_id = count(fills);
-        let tag = format!(
-            "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
-            rgb(fill)?
-        );
-        edits.push((fills.range(), append(fills, &tag, Some(fill_id + 1))?));
-    }
-    let wrap = u8::from(format.wrap);
-    let xf = format!(
-        "<xf numFmtId=\"{}\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyNumberFormat=\"1\" applyAlignment=\"1\"><alignment wrapText=\"{wrap}\"/></xf>",
-        format.number_format
-    );
-    edits.push((xfs.range(), append(xfs, &xf, Some(style_id + 1))?));
-    Ok((splice(styles, edits)?, style_id))
-}
-
-fn style(xml: &str, root: Node<'_, '_>, rect: Rect, id: usize) -> Result<String> {
-    let mut edits = Vec::new();
-    for cell in cells(root)? {
-        if rect.contains(address(cell)?) {
-            edits.push((cell.range(), attributes(cell, &[("s", id.to_string())])?));
-        }
-    }
-    if edits.is_empty() {
-        return Err(invalid("no materialized cells in range"));
-    }
-    splice(xml, edits)
-}
-
 pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec<u8>> {
     if changes.is_empty() || changes.len() > 128 {
         return Err(invalid("expected 1 to 128 layout operations"));
@@ -405,6 +378,8 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             return Err(invalid("protected worksheet"));
         }
         xml = match change {
+            Change::PageSetup { setup } => print::setup(&xml, setup)?,
+            Change::PageBreaks { rows, columns } => print::breaks(&xml, rows, columns)?,
             Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
             Change::Merge { range } => merge(&xml, root, Rect::parse(range)?, false)?,
             Change::Unmerge { range } => merge(&xml, root, Rect::parse(range)?, true)?,
@@ -430,9 +405,9 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
                     None => package::xml(&mut zip, name, 16 << 20)?,
                     Some(s) => s,
                 };
-                let (styles, id) = new_style(&styles, format)?;
+                let (styles, id) = styles::define(&styles, format)?;
                 updates.insert(name.to_owned(), styles);
-                style(&xml, root, Rect::parse(range)?, id)?
+                styles::set(&xml, root, Rect::parse(range)?, |_| id)?
             }
         };
     }
@@ -442,7 +417,8 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
 
 pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
     let mut zip = ZipArchive::new(Cursor::new(bytes))?;
-    let path = sheets(&mut zip)?
+    let (mut index, date1904) = super::sheet_index(&mut zip)?;
+    let path = index
         .remove(sheet)
         .ok_or_else(|| invalid("worksheet not found"))?;
     let xml = package::xml(&mut zip, &path, 32 << 20)?;
@@ -470,8 +446,8 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
     let pane=child(root,"sheetViews").and_then(|g|child(g,"sheetView")).and_then(|v|child(v,"pane"))
         .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
     Ok(
-        json!({"merges":merges,"columns":columns,"rows":rows,"pane":pane,
-        "protected":child(root,"sheetProtection").is_some(),
+        json!({"print":print::inspect(root),"merges":merges,"columns":columns,"rows":rows,"pane":pane,
+        "date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
         "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
     )
 }
@@ -563,4 +539,83 @@ pub(crate) fn add_sheet(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
         "<worksheet xmlns=\"{main}\"><dimension ref=\"A1\"/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetData/></worksheet>"
     );
     package::patch_with_new_part(bytes, updates, Some((&path, &worksheet)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Session;
+    use clipboard::Mode;
+
+    #[test]
+    fn workbook_calendar_survives_style_changes() -> Result<()> {
+        let session = Session::new_excel(&[])?;
+        assert_eq!(inspect(session.bytes(), "Sheet1")?["date1904"], false);
+        let mut zip = ZipArchive::new(Cursor::new(session.bytes()))?;
+        let path = "xl/workbook.xml";
+        let xml = package::xml(&mut zip, path, 8 << 20)?;
+        let doc = Document::parse(&xml)?;
+        let root = root(&doc)?;
+        let mut changes = Vec::new();
+        if let Some(props) = child(root, "workbookPr") {
+            let tag = attributes(props, &[("date1904", "true".into())])?;
+            changes.push((props.range(), tag));
+        } else {
+            let pos = root.range().start + opening_end(source(root))? + 1;
+            changes.push((pos..pos, "<workbookPr date1904=\"1\"/>".into()));
+        }
+        let replacements = HashMap::from([(path.to_owned(), splice(&xml, changes)?)]);
+        let bytes = package::patch(session.bytes(), replacements)?;
+        let changed = apply(
+            &bytes,
+            "Sheet1",
+            &[Change::Style {
+                range: "B3".into(),
+                format: CellFormat {
+                    number_format: 14,
+                    ..CellFormat::default()
+                },
+            }],
+        )?;
+        assert_eq!(inspect(&changed, "Sheet1")?["date1904"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_number_formats_cross_workbooks_without_reusing_foreign_ids() -> Result<()> {
+        let mut source = Session::new_excel(&[])?;
+        let mut target = Session::new_excel(&[])?;
+        let style = |at: &str, code: &str| Change::Style {
+            range: at.to_owned(),
+            format: CellFormat {
+                number_format_code: Some(code.to_owned()),
+                ..CellFormat::default()
+            },
+        };
+        let code = "0.00 \"A&B\"";
+        let other = "yyyy-mm-dd";
+        source.change_layout("Sheet1", &[style("A1", code), style("B1", code)])?;
+        target.change_layout("Sheet1", &[style("A1", other)])?;
+        let clip = source.copy_range("Sheet1", "A1", 1, 2)?;
+        target.paste_range("Sheet1", "B1", clip, Mode::Formats)?;
+        let mut restored = Session::from_bytes(target.snapshot())?;
+        let clip = restored.copy_range("Sheet1", "A1", 1, 3)?;
+        let format = clip.formatting.unwrap();
+        let ids = &format.ids[0];
+        let get = |id: usize| {
+            format.palette[&id.to_string()]
+                .number_format_code
+                .as_deref()
+        };
+        assert_eq!(get(ids[0]), Some(other));
+        assert_eq!(get(ids[1]), Some(code));
+        assert_eq!(ids[1], ids[2]);
+        let before = restored.snapshot();
+        for bad in ["", "broken\0format", &"0".repeat(255)] {
+            let result = restored.change_layout("Sheet1", &[style("A1", bad)]);
+            assert!(result.is_err());
+            assert_eq!(restored.bytes(), &*before);
+        }
+        Ok(())
+    }
 }
