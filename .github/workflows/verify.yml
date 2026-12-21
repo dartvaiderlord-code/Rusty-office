@@ -1,0 +1,39 @@
+name: Office integration
+on:
+  push:
+    branches: [integration/office-alpha10]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  ALT: alt@sha256:5edc92edf6bc866824427f05834ffff3f815974fc1cd9840e0dda2492d11ce30
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: office-debug-${{ hashFiles('Cargo.lock') }}-preparebeta1
+          restore-keys: office-debug-
+      - run: |
+          cargo build --locked
+          cargo test --locked --test autofilter --test word_format_preserve
+      - uses: actions/cache@v4
+        with:
+          path: target/qt-p10.tar.zst
+          key: p10-image-${{ hashFiles('packaging/p10.Dockerfile', 'packaging/fetch_rpms.py') }}
+      - run: |
+          if ! test -f target/qt-p10.tar.zst; then
+            docker build -t office-build -f packaging/p10.Dockerfile packaging
+            docker save office-build | zstd -T2 -3 > target/qt-p10.tar.zst
+          fi
