@@ -183,3 +183,30 @@ fn refresh_recalculates_cross_sheet_formula_caches() -> Result<()> {
     assert_eq!(doc.bytes(), &*old);
     Ok(())
 }
+
+#[test]
+fn pivot_refresh_rejects_feedback_from_its_own_totals() -> Result<()> {
+    let mut doc = source(false)?;
+    request(&mut doc, create("Report", "sum", None))?;
+    request(
+        &mut doc,
+        json!({"op":"excel","edits":[
+        {"sheet":"Продажи & заказы","at":"D3","values":[[{"formula":"=Report!B4"}]]}]}),
+    )?;
+    let revision = doc.revision();
+    let before = doc.snapshot();
+    // The old report contains 12. The proposed report totals 22, which in
+    // turn changes the data to 32. Neither snapshot would be consistent.
+    assert!(doc.refresh_pivot("Report").is_err());
+    assert_eq!(doc.revision(), revision);
+    assert_eq!(doc.bytes(), &*before);
+    request(
+        &mut doc,
+        json!({"op":"excel","edits":[
+        {"sheet":"Продажи & заказы","at":"D3","values":[[{"formula":"=D4+7"}]]}]}),
+    )?;
+    doc.refresh_pivot("Report")?;
+    let grid = excel::range(doc.workbook()?, "Report", "B4", 1, 1)?;
+    assert_eq!(grid[0][0]["value"].as_f64(), Some(18.));
+    Ok(())
+}

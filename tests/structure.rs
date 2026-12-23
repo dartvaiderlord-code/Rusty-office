@@ -118,3 +118,40 @@ fn structural_failures_are_atomic() -> Result<()> {
     assert!(!part(&doc, "xl/worksheets/sheet1.xml")?.contains("mergeCells"));
     Ok(())
 }
+
+#[test]
+fn deletion_rebases_relative_rules_at_first_surviving_cell() -> Result<()> {
+    use rusty_office::rust_xlsxwriter::{ConditionalFormatFormula, DataValidation};
+    let mut wb = Workbook::new();
+    let sheet = wb.add_worksheet();
+    sheet.write(0, 0, 2)?.write(5, 3, 7)?;
+    sheet.add_conditional_format(
+        2,
+        1,
+        7,
+        3,
+        &ConditionalFormatFormula::new()
+            .set_rule("=B3>$A$1")
+            .set_format(Format::new().set_bold()),
+    )?;
+    sheet.add_data_validation(
+        2,
+        1,
+        7,
+        3,
+        &DataValidation::new().allow_custom("=B3+$A$1>0".into()),
+    )?;
+    let mut doc = Session::from_workbook(&mut wb)?;
+    for (axis, at, count, area) in [(Axis::Row, 3, 2, "B3:D6"), (Axis::Column, 2, 1, "B3:C6")] {
+        doc.shift_cells("Sheet1", axis, at, count, true)?;
+        let xml = part(&doc, "xl/worksheets/sheet1.xml")?;
+        let tree = roxmltree::Document::parse(&xml)?;
+        for (tag, formula) in [("formula", "B3>$A$1"), ("formula1", "B3+$A$1>0")] {
+            let rule = tree.descendants().find(|n| n.has_tag_name(tag)).unwrap();
+            assert_eq!(rule.text(), Some(formula));
+            let range = rule.ancestors().find_map(|n| n.attribute("sqref"));
+            assert_eq!(range, Some(area));
+        }
+    }
+    Ok(())
+}

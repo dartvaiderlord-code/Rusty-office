@@ -6,6 +6,15 @@ use roxmltree::{Document, Node};
 use std::cmp::Ordering;
 use std::ops::Range;
 
+/// One priority in a vertical sort. Columns use absolute worksheet numbers,
+/// starting with 1 for A even when the selection begins in a later column.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SortLevel {
+    pub column: u32,
+    pub descending: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Area(Address, Address);
 
@@ -48,14 +57,44 @@ impl Area {
                         }
                     }
                 }
-                "mergeCells" | "hyperlinks" => {
+                "mergeCells" => {
                     for group in item.children().filter(Node::is_element) {
                         if Self::parse(group.attribute("ref").unwrap_or(""))?.overlaps(*self) {
-                            return Err(invalid("cannot sort merged cells or hyperlinks"));
+                            return Err(invalid("cannot sort merged cells"));
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    // Hyperlinks are anchored in a separate worksheet collection. Change
+    // only the source cell's ref, keeping the target, tooltip and r:id.
+    fn move_links(&self, root: Node<'_, '_>, order: &[u32], changes: &mut Changes) -> Result<()> {
+        let mut destinations = vec![0; order.len()];
+        for (dst, &src) in (self.0.row..).zip(order) {
+            destinations[(src - self.0.row) as usize] = dst;
+        }
+        for link in root
+            .children()
+            .filter(|n| n.has_tag_name("hyperlinks"))
+            .flat_map(|group| group.children().filter(Node::is_element))
+        {
+            let attr = link
+                .attribute_node("ref")
+                .ok_or_else(|| invalid("missing hyperlink range"))?;
+            let span = Self::parse(attr.value())?;
+            if !self.overlaps(span) {
+                continue;
+            }
+            if !link.has_tag_name("hyperlink") || span.0 != span.1 {
+                return Err(invalid("cannot sort a multi-cell hyperlink"));
+            }
+            let row = destinations[(span.0.row - self.0.row) as usize];
+            if row != span.0.row {
+                changes.push((attr.range_value(), Address { row, ..span.0 }.a1()));
             }
         }
         Ok(())
@@ -70,7 +109,13 @@ enum Key {
 }
 
 impl Key {
-    fn read(cell: Node<'_, '_>, book: &Workbook, sheet: &str, pos: Address) -> Result<Self> {
+    fn read(
+        cell: Node<'_, '_>,
+        book: &Workbook,
+        sheet: &str,
+        pos: Address,
+        case_sensitive: bool,
+    ) -> Result<Self> {
         let formula = cell.children().any(|n| n.has_tag_name("f"));
         let raw = cell
             .children()
@@ -91,7 +136,11 @@ impl Key {
         }
         match book.get_value(sheet, pos.row, pos.column) {
             Some(Literal::Boolean(b)) => Ok(Self::Logical(b)),
-            Some(Literal::Text(t)) if !t.is_empty() => Ok(Self::Text(t.to_lowercase())),
+            Some(Literal::Text(t)) if !t.is_empty() => Ok(Self::Text(if case_sensitive {
+                t
+            } else {
+                t.to_lowercase()
+            })),
             Some(Literal::Text(_) | Literal::Empty) => Ok(Self::Blank),
             Some(value) => value
                 .as_serial_number_for(book.engine().config.date_system)
@@ -183,7 +232,12 @@ fn formula_layout<'a>(doc: &'a Document<'_>) -> Result<Vec<(&'a str, &'a str)>> 
                 .parent()
                 .and_then(|n| n.attribute("r"))
                 .ok_or_else(|| invalid("missing formula address"))?;
-            Ok((address, f.text().ok_or_else(|| invalid("empty formula"))?))
+            let text = match f.text() {
+                Some(text) => text,
+                None if f.attribute("t") == Some("shared") => "",
+                None => return Err(invalid("empty formula")),
+            };
+            Ok((address, text))
         })
         .collect()
 }
@@ -195,8 +249,8 @@ fn reorder(
     area: Area,
     book: &Workbook,
     sheet: &str,
-    column: u32,
-    descending: bool,
+    levels: &[SortLevel],
+    case_sensitive: bool,
 ) -> Result<String> {
     let xml = doc.input_text();
     let root = doc.root_element();
@@ -207,7 +261,17 @@ fn reorder(
         .ok_or_else(|| invalid("missing sheetData"))?;
     let first = area.0.row;
     let last = area.1.row;
-    let mut order: Vec<_> = (first..=last).map(|row| (row, Key::Blank)).collect();
+    let mut order: Vec<_> = (first..=last).collect();
+    let mut by_column = vec![None; (area.1.column - area.0.column + 1) as usize];
+    for (priority, level) in levels.iter().enumerate() {
+        by_column[(level.column - area.0.column) as usize] = Some(priority);
+    }
+    // Unique keys within the selected columns bound this matrix by the
+    // existing 100,000-cell limit, even with 64 levels and sparse rows.
+    let offset = |row: u32| (row - first) as usize * levels.len();
+    let mut keys: Vec<_> = (0..order.len() * levels.len())
+        .map(|_| Key::Blank)
+        .collect();
     let mut rows = BTreeMap::new();
     let mut after = xml[data.range()]
         .rfind("</")
@@ -263,15 +327,15 @@ fn reorder(
             {
                 return Err(invalid("cannot move cell metadata or extensions"));
             }
-            if pos.column == column {
-                let key = Key::read(cell, book, sheet, pos)?;
+            if let Some(priority) = by_column[(pos.column - area.0.column) as usize] {
+                let key = Key::read(cell, book, sheet, pos, case_sensitive)?;
                 if let Key::Text(s) = &key {
                     bytes += s.len();
                     if bytes > 16 << 20 {
                         return Err(invalid("sort keys exceed 16 MiB"));
                     }
                 }
-                order[(row - first) as usize].1 = key;
+                keys[offset(row) + priority] = key;
             }
             cells.push((pos, cell));
         }
@@ -287,9 +351,21 @@ fn reorder(
             },
         );
     }
-    order.sort_by(|a, b| a.1.compare(&b.1, descending));
+    order.sort_by(|&a, &b| {
+        for (priority, level) in levels.iter().enumerate() {
+            let cmp =
+                keys[offset(a) + priority].compare(&keys[offset(b) + priority], level.descending);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        Ordering::Equal
+    });
     let mut changes = vec![];
-    for (dst, (src, _)) in (first..=last).zip(order) {
+    if root.children().any(|n| n.has_tag_name("hyperlinks")) {
+        area.move_links(root, &order, &mut changes)?;
+    }
+    for (dst, src) in (first..=last).zip(order) {
         if dst == src {
             continue;
         }
@@ -349,15 +425,45 @@ impl crate::Session {
         header: bool,
         descending: bool,
     ) -> Result<Calculation> {
+        self.sort_range_by(
+            sheet,
+            range,
+            &[SortLevel { column, descending }],
+            header,
+            false,
+        )
+    }
+
+    /// Sort once, using later levels to break ties. Cells with missing keys
+    /// follow populated ones in either direction. A single undo restores all
+    /// levels, the previous formatting and the original hyperlink anchors.
+    pub fn sort_range_by(
+        &mut self,
+        sheet: &str,
+        range: &str,
+        levels: &[SortLevel],
+        header: bool,
+        case_sensitive: bool,
+    ) -> Result<Calculation> {
         let mut area = Area::parse(range)?;
         area.0.row += u32::from(header);
+        let mut seen = HashSet::new();
+        if !(1..=64).contains(&levels.len())
+            || levels.iter().any(|level| {
+                !(area.0.column..=area.1.column).contains(&level.column)
+                    || !seen.insert(level.column)
+            })
+        {
+            return Err(invalid(
+                "select 1 to 64 distinct sort columns within the range",
+            ));
+        }
         if area.0.row >= area.1.row
-            || !(area.0.column..=area.1.column).contains(&column)
             || u64::from(area.1.row - area.0.row + 1) * u64::from(area.1.column - area.0.column + 1)
                 > 100_000
         {
             return Err(invalid(
-                "sort requires an in-range column and 2 or more rows within 100000 data cells",
+                "sort requires 2 or more rows within 100000 data cells",
             ));
         }
         let crate::Model::Excel(book) = self.begin()? else {
@@ -376,27 +482,36 @@ impl crate::Session {
         let doc = Document::parse(&xml)?;
         let chain = zip.index_for_name("xl/calcChain.xml").is_some();
         drop(zip);
-        for f in doc.descendants().filter(|n| n.has_tag_name("f")) {
-            if !matches!(f.attribute("t"), None | Some("normal")) || f.has_attribute("ref") {
-                return Err(invalid(
-                    "cannot reorder sheets with grouped or array formulas",
-                ));
-            }
-        }
-        let sorted = reorder(&doc, area, &book.workbook, sheet, column, descending)?;
-        if chain
-            && sorted != xml
-            && formula_layout(&doc)? != formula_layout(&Document::parse(&sorted)?)?
+        let expanded =
+            structure::expand_groups(doc.root_element(), |a, b| area.overlaps(Area(a, b)))?;
+        // The calculation engine may not expose every imported follower as an
+        // independent formula. Resolve the sort keys from the working copy.
+        let working = if let Some(content) = &expanded {
+            let bytes =
+                package::patch(&self.data, HashMap::from([(path.clone(), content.clone())]))?;
+            Some(open(self.format, bytes.into())?)
+        } else {
+            None
+        };
+        let doc = match expanded.as_deref() {
+            Some(content) => Document::parse(content)?,
+            None => doc,
+        };
+        let source = working.as_ref().unwrap_or(&book);
+        let sorted = reorder(&doc, area, &source.workbook, sheet, levels, case_sensitive)?;
+        let changed = sorted != doc.input_text();
+        drop(working);
+        if chain && changed && formula_layout(&doc)? != formula_layout(&Document::parse(&sorted)?)?
         {
             return Err(invalid("sort would change a stored calculation chain"));
         }
         drop(doc);
         // Reopening, as for formula insertion, rebuilds dependency addresses
         // and makes external dependents of the sorted cells recalculate too.
-        let candidate = if sorted == xml {
-            self.snapshot()
-        } else {
+        let candidate = if changed {
             package::patch(&self.data, HashMap::from([(path, sorted)]))?.into()
+        } else {
+            self.snapshot()
         };
         let model = Box::new(open(self.format, candidate.clone())?);
         let (model, bytes, report) = apply(self.format, &candidate, model, &[])?;

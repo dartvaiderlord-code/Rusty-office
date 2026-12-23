@@ -12,6 +12,7 @@ pub enum Request {
     Info,
     Compatibility,
     ReviewChanges,
+    WordStories,
     ReviewDecision {
         revision: Option<u64>,
         id: Option<i64>,
@@ -49,6 +50,10 @@ pub enum Request {
         column: u32,
         header: bool,
         descending: bool,
+        #[serde(default)]
+        then_by: Vec<excel::sort::SortLevel>,
+        #[serde(default)]
+        case_sensitive: bool,
     },
     RenameSheet {
         revision: Option<u64>,
@@ -155,6 +160,10 @@ impl Session {
         let result = match req {
             Request::Compatibility => self.compatibility_report()?,
             Request::ReviewChanges => self.review_changes()?,
+            Request::WordStories => {
+                self.word()?;
+                word::word_stories(self.bytes(), self.is_strict())?
+            }
             Request::ReviewDecision {
                 revision,
                 id,
@@ -211,9 +220,12 @@ impl Session {
                 column,
                 header,
                 descending,
+                mut then_by,
+                case_sensitive,
             } => {
                 self.check(revision)?;
-                json!(self.sort_range(&sheet, &range, column, header, descending)?)
+                then_by.insert(0, excel::sort::SortLevel { column, descending });
+                json!(self.sort_range_by(&sheet, &range, &then_by, header, case_sensitive)?)
             }
             Request::RenameSheet {
                 revision,

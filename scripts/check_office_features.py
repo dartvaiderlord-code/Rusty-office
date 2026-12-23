@@ -10,7 +10,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.chart import BarChart, LineChart, PieChart
 from openpyxl.styles import Font
 
-from check_edits import request
+from check_edits import request, check_parts
 
 
 def word(binary, tmp):
@@ -20,7 +20,27 @@ def word(binary, tmp):
     p.add_run("Бюджет 🚀 ")
     p.add_run("2025").bold = True
     p.add_run(" г.")
+    section = doc.sections[0]
+    section.header.paragraphs[0].add_run("Макет").bold = True
+    section.footer.paragraphs[0].add_run("Склад").italic = True
     doc.save(f)
+    parts = request(binary, f, dict(op="word_stories"))
+    patch = []
+    for part in parts:
+        fragment, = part["fragments"]
+        patch.append({"op": "patch_story", "part": part["part"], "index": fragment["index"],
+                      "from": fragment["text"], "text": " " + fragment["text"] + " & Ко "})
+    assert len(patch) == 2, parts
+    copy = tmp / "headers.docx"
+    request(binary, f, dict(op="word", edits=patch), copy)
+    check_parts(f, copy, {part["part"] for part in parts}, ["word/header", "word/footer"])
+    changed = Document(copy).sections[0]
+    assert changed.header.paragraphs[0].text == " Макет & Ко "
+    assert changed.header.paragraphs[0].runs[0].bold
+    assert changed.footer.paragraphs[0].text == " Склад & Ко "
+    assert changed.footer.paragraphs[0].runs[0].italic
+    request(binary, copy, dict(op="word", edits=patch), tmp / "stale-header.docx", reject=True)
+    print("Both Word stories, whitespace, styles and unchanged package parts OK")
     tracked = tmp / "tracked.docx"
     change = dict(paragraph=0, start=9, end=13, text="2026", author="А & Б", **{"from": p.text})
     request(binary, f, dict(op="track_change", change=change), tracked)
@@ -51,6 +71,26 @@ def spreadsheet(binary, tmp):
         sheet.append(row)
     sheet["C4"].font = Font(bold=True)
     book.save(src)
+    sorted_file = tmp / "multi.xlsx"
+    request(binary, src, dict(op="sort_range", sheet="Sales", range="A1:C5",
+                              header=True, column=1, descending=True,
+                              then_by=[dict(column=2, descending=False),
+                                       dict(column=3, descending=False)]), sorted_file)
+    result = load_workbook(sorted_file).active
+    assert [c.value for c in result["C"]] == ["Qty", 3, 2, 10, 4], list(result.values)
+    assert result["C5"].font.bold and not result["C4"].font.bold
+    risk = tmp / "calculation.xlsx"
+    aux = book.create_sheet("Hidden")
+    aux.sheet_state = "veryHidden"
+    aux["A1"] = "#N/A"
+    book.calculation.calcMode = "manual"
+    book.save(risk)
+    diag = request(binary, risk, dict(op="compatibility"))["features"]
+    for key in ["very_hidden_sheets", "manual_calculation", "error_cells"]:
+        assert diag[key] == 1, diag
+    book.remove(aux)
+    book.calculation.calcMode = "auto"
+    print("Three sort keys, moved formatting and hidden sheet diagnostics OK")
     formulas = tmp / "formulas.xlsx"
     book.create_sheet("Totals")["B2"] = "=SUM('Sales'!$C$2:$C$5)"
     book.save(formulas)
@@ -81,6 +121,19 @@ def spreadsheet(binary, tmp):
         assert values.f.endswith("!$C$2:$C$5"), values.f
         assert [p.v for p in values.numCache.pt] == [10, 3, 4, 2]
         source = out
+    shifted = tmp / "shifted-chart.xlsx"
+    request(binary, source, dict(op="shift_cells", sheet="Sales", axis="row",
+                                 index=3, count=2, delete=False), shifted)
+    series = load_workbook(shifted).active._charts[0].series[0].val.numRef
+    assert series.f.endswith("!$C$2:$C$7") and series.numCache.ptCount == 6, series
+    assert [(p.idx, p.v) for p in series.numCache.pt] == [(0, 10), (3, 3), (4, 4), (5, 2)]
+    refreshed = tmp / "refreshed-chart.xlsx"
+    request(binary, shifted, {"op": "excel", "edits": [
+        {"sheet": "Sales", "at": "C3", "values": [[{"formula": "=C2+5"}]]}
+    ]}, refreshed)
+    points = load_workbook(refreshed).active._charts[0].series[0].val.numRef.numCache.pt
+    assert [(p.idx, p.v) for p in points] == [(0, 10), (1, 15), (3, 3), (4, 4), (5, 2)]
+    print("Updated chart references, sparse indices and cache after formula edit OK")
     plain = tmp / "plain.xlsx"
     request(binary, source, dict(op="edit_chart", sheet="Sales", chart=dict(action="delete", index=0)), plain)
     assert not load_workbook(plain).active._charts

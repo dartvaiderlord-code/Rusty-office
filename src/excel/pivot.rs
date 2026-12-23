@@ -22,6 +22,30 @@ pub struct Pivot {
     pub function: Function,
 }
 
+impl Pivot {
+    // A source formula can refer back to a materialized report, directly
+    // or via another sheet. Recalculation must not silently invalidate the
+    // just-built cache. This also catches changing volatile source values.
+    fn verify_source(&self, before: &Workbook, after: &Workbook) -> Result<()> {
+        let (first, last) = self
+            .range
+            .split_once(':')
+            .ok_or_else(|| invalid("invalid source"))?;
+        let (first, last) = (Address::parse(first)?, Address::parse(last)?);
+        for row in first.row..=last.row {
+            for col in first.column..=last.column {
+                if before.get_formula(&self.sheet, row, col).is_some()
+                    && before.get_value(&self.sheet, row, col)
+                        != after.get_value(&self.sheet, row, col)
+                {
+                    return Err(invalid("pivot source changed during calculation"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Function {
@@ -833,10 +857,12 @@ impl crate::Session {
             {
                 return Err(invalid("pivot refresh requires a complete calculation"));
             }
+            p.verify_source(self.workbook()?, &model.workbook)?;
             self.commit(crate::Model::Excel(model), bytes.into())?;
         } else {
-            let model = crate::Model::load(self.format, self.strict, data.clone())?;
-            self.commit(model, data)?;
+            let model = Box::new(open(self.format, data.clone())?);
+            p.verify_source(self.workbook()?, &model.workbook)?;
+            self.commit(crate::Model::Excel(model), data)?;
         }
         Ok(
             json!({"sheet":p.target,"range":report.reference,"cache_id":parts.id,"name": format!("RustyPivot{}",parts.id),"refreshed":refresh.is_some()}),

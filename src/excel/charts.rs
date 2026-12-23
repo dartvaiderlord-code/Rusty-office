@@ -1,16 +1,21 @@
 //! Transactional edits to embedded DrawingML charts. Preserve the package,
 //! the drawing's other anchors and the worksheet's original XML.
-use super::{Address, Literal, Workbook, sheets};
+use super::{
+    Address, Literal, Workbook,
+    arrays::{element, splice},
+    sheets, structure,
+};
 use crate::{Model, Result, Session, invalid, namespaces, package};
 use quick_xml::escape::escape;
 use roxmltree::{Document, Node};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+const GENERATED: &str = "<!--RustyOffice.Chart.v1-->";
 const REL: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
 const TYPES: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
 const MANIFEST: &str = "[Content_Types].xml";
@@ -164,7 +169,7 @@ fn chart_xml(
         Kind::Pie => ("pieChart", r#"<c:varyColors val="1"/>"#),
     };
     let mut xml = format!(
-        r#"<c:chartSpace xmlns:c="{}" xmlns:a="{}" xmlns:r="{}"><c:chart>{heading}<c:plotArea><c:layout/><c:{tag}>{options}"#,
+        r#"<c:chartSpace xmlns:c="{}" xmlns:a="{}" xmlns:r="{}">{GENERATED}<c:chart>{heading}<c:plotArea><c:layout/><c:{tag}>{options}"#,
         ns.c, ns.a, ns.r
     );
     for index in 0..cols {
@@ -427,6 +432,73 @@ impl Changes {
     }
 }
 
+fn existing_drawing(
+    zip: &mut package::Archive<'_>,
+    root: Node<'_, '_>,
+    ns: &Names,
+    links: &str,
+) -> Result<Option<(String, String)>> {
+    let mut drawings = root.descendants().filter(|n| n.has_tag_name("drawing"));
+    if let Some(n) = drawings.next() {
+        if drawings.next().is_some()
+            || n.parent() != Some(root)
+            || n.tag_name().namespace() != Some(ns.sheet)
+        {
+            return Err(invalid("ambiguous drawing"));
+        }
+        let rels_doc = Document::parse(links)?;
+        let (part, _) = linked(n, rels_doc.root_element(), ns, "xl/worksheets", "drawing")?;
+        exclusive(zip, &part)?;
+        let content = package::xml(zip, &part, 8 << 20)?;
+        return Ok(Some((part, content)));
+    }
+    Ok(None)
+}
+
+/// Resolve the drawing via its worksheet relationship. A drawing with the
+/// same numeric suffix as the sheet can belong to a completely different tab.
+pub(super) fn shift_drawing(
+    zip: &mut package::Archive<'_>,
+    sheet_path: &str,
+    root: Node<'_, '_>,
+    strict: bool,
+) -> Result<Option<(String, String)>> {
+    if !root.descendants().any(|n| n.has_tag_name("drawing")) {
+        return Ok(None);
+    }
+    if !sheet_path
+        .strip_prefix("xl/worksheets/")
+        .is_some_and(|p| !p.contains('/'))
+    {
+        return Err(invalid("nonstandard drawing owner"));
+    }
+    let links = rel_xml(zip, &rel_path(sheet_path))?;
+    let ns = Names::new(strict);
+    let drawing = existing_drawing(zip, root, &ns, &links)?;
+    if let Some((part, xml)) = &drawing {
+        let doc = Document::parse(xml)?;
+        let rels = rel_xml(zip, &rel_path(part))?;
+        let relationships = Document::parse(&rels)?;
+        let mut seen = HashSet::new();
+        for chart in doc.descendants().filter(|n| n.has_tag_name("chart")) {
+            if !chart.has_tag_name((ns.c.as_str(), "chart")) || seen.len() >= 32 {
+                return Err(invalid("unsupported chart anchor"));
+            }
+            let (path, _) = linked(
+                chart,
+                relationships.root_element(),
+                &ns,
+                "xl/drawings",
+                "chart",
+            )?;
+            if zip.index_for_name(&path).is_none() || !seen.insert(path) {
+                return Err(invalid("missing or duplicate chart target"));
+            }
+        }
+    }
+    Ok(drawing)
+}
+
 fn drawing(
     zip: &mut package::Archive<'_>,
     sheet: &str,
@@ -455,19 +527,8 @@ fn drawing(
     }
     let rels = rel_path(&path);
     let mut links = rel_xml(zip, &rels)?;
-    let mut drawings = root.descendants().filter(|n| n.has_tag_name("drawing"));
-    if let Some(n) = drawings.next() {
-        if drawings.next().is_some()
-            || n.parent() != Some(root)
-            || n.tag_name().namespace() != Some(ns.sheet)
-        {
-            return Err(invalid("ambiguous drawing"));
-        }
-        let rels_doc = Document::parse(&links)?;
-        let (part, _) = linked(n, rels_doc.root_element(), ns, "xl/worksheets", "drawing")?;
-        exclusive(zip, &part)?;
-        let content = package::xml(zip, &part, 8 << 20)?;
-        return Ok((part, content));
+    if let Some(existing) = existing_drawing(zip, root, ns, &links)? {
+        return Ok(existing);
     }
     let part = allocate(zip, manifest, "drawing", DRAWING)?;
     let id = add_rel(&mut links, ns, "drawing", &part[3..])?;
@@ -620,6 +681,12 @@ impl Session {
         if self.is_read_only() || self.format().is_word() {
             return Err(invalid("expected editable workbook"));
         }
+        if !matches!(edit, ChartEdit::Delete { .. }) && super::requires_excel_recalc(self.bytes())?
+        {
+            return Err(invalid(
+                "recalculate the workbook before caching chart values",
+            ));
+        }
         let bytes = self.snapshot();
         let mut zip = ZipArchive::new(Cursor::new(bytes.as_ref()))?;
         let ns = Names::new(self.is_strict());
@@ -732,5 +799,260 @@ impl Session {
         let model = Model::load(self.format, self.strict, data.clone())?;
         self.commit(model, data)?;
         Ok(json!({"index":index,"sheet":sheet}))
+    }
+}
+
+// Ordinary edits must never reserialize imported charts. Mark only newly
+// generated plots, and derive all cache values from the calculated workbook,
+// including references to cells outside the edit or to another worksheet.
+pub(super) fn refresh_generated(bytes: Vec<u8>, book: &Workbook) -> Result<Vec<u8>> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+    let mut names = None;
+    let mut updates = HashMap::new();
+    for i in 0..zip.len() {
+        let path = zip.by_index_raw(i)?.name()?.into_owned();
+        if !path.starts_with("xl/charts/chart") || !path.ends_with(".xml") {
+            continue;
+        }
+        let Ok(xml) = package::xml(&mut zip, &path, 4 << 20) else {
+            continue;
+        };
+        if !xml.contains(GENERATED) {
+            continue;
+        }
+        let lookup = names.get_or_insert_with(|| {
+            book.sheet_names()
+                .into_iter()
+                .map(|name| (name.to_lowercase(), name.to_string()))
+                .collect()
+        });
+        let next = rewrite_chart(&xml, lookup, book, None)?;
+        if next != xml {
+            updates.insert(path, next);
+        }
+    }
+    if updates.is_empty() {
+        Ok(bytes)
+    } else {
+        package::patch(&bytes, updates)
+    }
+}
+
+/// The chart itself may live on a different sheet. Only typed, qualified
+/// references are edited, never title text, style XML or drawing IDs.
+pub(super) fn rewrite_chart(
+    xml: &str,
+    names: &HashMap<String, String>,
+    book: &Workbook,
+    shift: Option<&structure::Shift>,
+) -> Result<String> {
+    let doc = Document::parse(xml)?;
+    let root = doc.root_element();
+    if matches!(root.tag_name().name(), "chartStyle" | "colorStyle") {
+        return Ok(xml.to_owned());
+    }
+    if !root.has_tag_name("chartSpace")
+        || !matches!(
+            root.tag_name().namespace(),
+            Some(
+                "http://schemas.openxmlformats.org/drawingml/2006/chart"
+                    | "http://purl.oclc.org/ooxml/drawingml/chart"
+            )
+        )
+        || root.descendants().any(|n| {
+            matches!(
+                n.tag_name().name(),
+                "externalData" | "pivotSource" | "multiLvlStrRef" | "AlternateContent"
+            ) || (n.has_tag_name("f") && !element(n, "f"))
+        })
+    {
+        return Err(invalid("unsupported chart dependency"));
+    }
+    let mut edits = Vec::new();
+    let mut resized = false;
+    let mut sizes = HashMap::new();
+    let mut budget = 200_000_u32;
+    let mut bytes_remaining = 4usize << 20;
+    for f in root.descendants().filter(|&n| element(n, "f")) {
+        let reference = f
+            .parent()
+            .filter(|&n| element(n, "numRef") || element(n, "strRef"))
+            .ok_or_else(|| invalid("unexpected chart reference"))?;
+        let text = f
+            .first_child()
+            .filter(|n| n.is_text() && n.next_sibling().is_none())
+            .ok_or_else(|| invalid("invalid chart reference"))?;
+        let source = text.text().unwrap_or("");
+        let (tab, area) = source
+            .rsplit_once('!')
+            .ok_or_else(|| invalid("unqualified chart range"))?;
+        let key = structure::sheet_name(tab);
+        let name = names
+            .get(&key)
+            .ok_or_else(|| invalid("unknown chart source"))?;
+        let moved = match shift {
+            Some(shift) => shift.chart_reference(&key, area)?,
+            None => area.to_owned(),
+        };
+        let old = Series::parse(area)?;
+        let new = Series::parse(&moved)?;
+        resized |= old.count != new.count;
+        if let Some(parent) = reference
+            .parent()
+            .filter(|n| element(*n, "cat") || element(*n, "val"))
+            && let Some(series) = parent.parent().filter(|n| element(*n, "ser"))
+            && let Some(size) = sizes.insert(series.id(), new.count)
+            && size != new.count
+        {
+            return Err(invalid(
+                "chart values and categories would have different lengths",
+            ));
+        }
+        if moved != area {
+            let value = format!("{tab}!{moved}");
+            edits.push((
+                text.range(),
+                quick_xml::escape::partial_escape(&value).into_owned(),
+            ));
+        }
+        let numeric = element(reference, "numRef");
+        let tag = if numeric { "numCache" } else { "strCache" };
+        let Some(cache) = reference.children().find(|&n| element(n, tag)) else {
+            // Optional in OOXML. A cache-free chart reads the linked cells.
+            continue;
+        };
+        budget = budget
+            .checked_sub(new.count)
+            .ok_or_else(|| invalid("oversized chart cache"))?;
+        // Formulas can change their values even if the referenced cells
+        // stay put, e.g. ROW(), SUM(...) or a cross-sheet dependency.
+        if shift.is_none()
+            || moved != area
+            || new
+                .positions()
+                .any(|p| book.get_formula(name, p.row, p.column).is_some())
+        {
+            let written = new.cache(cache, book, name, numeric, &mut edits)?;
+            bytes_remaining = bytes_remaining
+                .checked_sub(written)
+                .ok_or_else(|| invalid("oversized chart caches"))?;
+        }
+    }
+    if resized
+        && root.descendants().any(|n| {
+            matches!(
+                n.tag_name().name(),
+                "dPt" | "dLbl" | "errBars" | "numLit" | "strLit" | "extLst"
+            )
+        })
+    {
+        return Err(invalid(
+            "cannot safely resize chart with custom data points",
+        ));
+    }
+    let updated = splice(xml, edits)?;
+    if updated.len() > 4 << 20 {
+        return Err(invalid("oversized modified chart"));
+    }
+    Document::parse(&updated)?;
+    Ok(updated)
+}
+
+/// A single column or row, including a one-cell series title.
+struct Series {
+    first: Address,
+    horizontal: bool,
+    count: u32,
+}
+
+impl Series {
+    fn parse(area: &str) -> Result<Self> {
+        let (first, last) = area.split_once(':').unwrap_or((area, area));
+        let (first, last) = (Address::parse(first)?, Address::parse(last)?);
+        if last.row < first.row
+            || last.column < first.column
+            || (first.row != last.row && first.column != last.column)
+        {
+            return Err(invalid("expected a single chart row or column"));
+        }
+        Ok(Self {
+            first,
+            horizontal: first.row == last.row,
+            count: last.row - first.row + last.column - first.column + 1,
+        })
+    }
+
+    fn positions(&self) -> impl Iterator<Item = Address> {
+        (0..self.count).map(|i| Address {
+            row: self.first.row + if self.horizontal { 0 } else { i },
+            column: self.first.column + if self.horizontal { i } else { 0 },
+        })
+    }
+
+    // Replace just the point count and ordinary points. Keep the existing
+    // number format, namespace, extensions and formatting on the series.
+    fn cache(
+        &self,
+        cache: Node<'_, '_>,
+        book: &Workbook,
+        name: &str,
+        numeric: bool,
+        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+    ) -> Result<usize> {
+        let count = cache
+            .children()
+            .find(|&n| element(n, "ptCount"))
+            .ok_or_else(|| invalid("missing chart point count"))?;
+        let count_value = count
+            .attribute_node("val")
+            .ok_or_else(|| invalid("missing point count"))?;
+        if count_value.value() != self.count.to_string() {
+            edits.push((count_value.range_value(), self.count.to_string()));
+        }
+        let ns = cache
+            .tag_name()
+            .namespace()
+            .ok_or_else(|| invalid("missing chart namespace"))?;
+        let prefix = cache
+            .lookup_prefix(ns)
+            .map_or_else(String::new, |p| format!("{p}:"));
+        let mut points = String::new();
+        for (i, p) in self.positions().enumerate() {
+            let value = match book.get_value(name, p.row, p.column) {
+                None | Some(Literal::Empty) => continue,
+                Some(Literal::Text(s)) if s.is_empty() => continue,
+                Some(Literal::Error(_)) => continue,
+                Some(Literal::Text(_) | Literal::Boolean(_)) if numeric => continue,
+                Some(v) if numeric => v
+                    .as_serial_number_for(book.engine().config.date_system)
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| invalid("non-numeric chart value"))?
+                    .to_string(),
+                Some(v) => v.to_string(),
+            };
+            if value.len() > 32_767 || points.len() > 4 << 20 {
+                return Err(invalid("oversized chart values"));
+            }
+            points.push_str(&format!(
+                r#"<{prefix}pt idx="{i}"><{prefix}v>{}</{prefix}v></{prefix}pt>"#,
+                quick_xml::escape::partial_escape(&value)
+            ));
+        }
+        let end = count.range().end;
+        let written = points.len();
+        edits.push((end..end, points));
+        for point in cache.children().filter(|&n| element(n, "pt")) {
+            if point.attributes().any(|a| a.name() != "idx")
+                || point
+                    .children()
+                    .filter(Node::is_element)
+                    .any(|n| !element(n, "v"))
+            {
+                return Err(invalid("cannot replace styled chart points"));
+            }
+            edits.push((point.range(), String::new()));
+        }
+
+        Ok(written)
     }
 }

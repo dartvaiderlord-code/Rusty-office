@@ -76,6 +76,53 @@ class BlueTest {
         return png;
     }
 
+    static void checkStories(Blue &win, const QTemporaryDir &tmp) {
+        Array parts;
+        QByteArray snapshot;
+        win.templateSnapshot([&](Engine &doc) {
+            parts = doc.request({{"op", "word_stories"}}).toArray();
+            snapshot = doc.output("original");
+        });
+        REQUIRE(parts.size() == 2);
+        StoryDialog dialog(&win, parts, true, [] {});
+        auto search = dialog.findChild<QLineEdit *>("storySearch");
+        auto text = dialog.findChild<QLineEdit *>("storyText");
+        auto list = dialog.findChild<QTreeWidget *>("storyList");
+        REQUIRE(search && text && list && list->topLevelItemCount() == 2);
+        REQUIRE(dialog.edits().isEmpty());
+        search->setText("закупки");
+        REQUIRE(text->text() == "Закупки");
+        text->setText(" Отгрузки & поставки ");
+        REQUIRE(dialog.edits().size() == 1);
+        search->setText("нет такого текста");
+        REQUIRE(!text->isEnabled());
+        search->setText("ПРОЕКТ");
+        REQUIRE(text->text() == "Проект");
+        text->setText("Подписано");
+        REQUIRE(dialog.edits().size() == 2);
+        search->setText("отгрузки");
+        REQUIRE(text->text() == " Отгрузки & поставки ");
+        bool refused = false;
+        try {
+            win.saveStories(snapshot, dialog.edits(), win.path);
+        } catch (const QString &) {
+            refused = true;
+        }
+        REQUIRE(refused);
+        auto copy = tmp.filePath("Новые колонтитулы.docx");
+        win.saveStories(snapshot, dialog.edits(), copy);
+        Engine inspect;
+        auto after = readWord(inspect, copy);
+        REQUIRE(after.info["header"] == " Отгрузки & поставки ");
+        REQUIRE(after.info["footer"] == "Подписано");
+        auto before = readWord(inspect, win.path);
+        REQUIRE(before.info["header"] == "Закупки" && before.info["footer"] == "Проект");
+        REQUIRE(!win.modified);
+        REQUIRE(inspect.output("original") == snapshot);
+        StoryDialog protectedDoc(&win, parts, false, [] {});
+        REQUIRE(protectedDoc.findChild<QLineEdit *>("storyText")->isReadOnly());
+    }
+
     static void checkReview(Blue &win, const QTemporaryDir &tmp) {
         REQUIRE(win.openFile({}));
         const QString original = "📦 Заказ принят";
@@ -838,6 +885,7 @@ public:
         REQUIRE(win.openFile(headings));
         REQUIRE(win.metadata["header"] == "Закупки");
         REQUIRE(win.metadata["footer"] == "Проект");
+        checkStories(win, tmp);
         REQUIRE(win.outline->topLevelItemCount() == 1);
         REQUIRE(win.outline->topLevelItem(0)->childCount() == 1);
         REQUIRE(doc->begin().blockFormat().stringProperty(paragraph::Style) == "Heading1");

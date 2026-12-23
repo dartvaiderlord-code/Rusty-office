@@ -3,7 +3,7 @@ mod arrays;
 pub mod charts;
 mod compat;
 pub mod pivot;
-mod sort;
+pub mod sort;
 pub mod structure;
 mod visibility;
 pub(crate) use arrays::requires_excel_recalc;
@@ -510,6 +510,11 @@ pub(crate) fn apply(
     if model.visibility.is_some() {
         report.requires_excel_recalc = requires_excel_recalc(&output)?;
     }
+    let output = if report.requires_excel_recalc {
+        output
+    } else {
+        charts::refresh_generated(output, &model.workbook)?
+    };
     model.array_views.clear();
     Ok((model, output, report))
 }

@@ -178,7 +178,8 @@ class Green : public OfficeWindow {
             others.append(replacement);
         setFilter(area, others);
     }
-    void applySort(QRect area, int column, bool header, bool descending) {
+    void applySort(QRect area, int column, bool header, bool descending,
+                   const Array &thenBy = {}, bool caseSensitive = false) {
         if (cells->locked)
             throw QString("Сортировка на этом листе запрещена.");
         const int rows = area.height() - int(header);
@@ -201,14 +202,20 @@ class Green : public OfficeWindow {
         }
         const auto ref = SortDialog::reference(area);
         change({{"op", "sort_range"}, {"sheet", cells->sheet.name}, {"range", ref},
-                {"column", column + 1}, {"header", header}, {"descending", descending}});
+                {"column", column + 1}, {"header", header}, {"descending", descending},
+                {"then_by", thenBy}, {"case_sensitive", caseSensitive}});
         auto cursor = cells->index(area.top() + int(header), column);
         grid->selectionModel()->setCurrentIndex(cursor, QItemSelectionModel::NoUpdate);
         grid->selectionModel()->select(QItemSelection(cells->index(area.top(), area.left()),
                                                      cells->index(area.bottom(), area.right())),
                                        QItemSelectionModel::ClearAndSelect);
         grid->scrollTo(cursor);
-        message(QString("Диапазон %1 отсортирован по столбцу %2").arg(ref, columnName(column)));
+        QStringList names{columnName(column) + (descending ? " ↓" : " ↑")};
+        for (auto item : thenBy) {
+            const auto level = item.toObject();
+            names << columnName(level["column"].toInt() - 1) + (level["descending"].toBool() ? " ↓" : " ↑");
+        }
+        message(QString("Сортировка %1 по столбцам %2").arg(ref, names.join(", ")));
     }
     void sortRange(bool descending) {
         if (!commitPending() || cells->locked)
@@ -218,7 +225,8 @@ class Green : public OfficeWindow {
         const auto area = dataArea();
         SortDialog dialog(this, indexForSheet(), area, grid->currentIndex().column(), descending);
         if (dialog.exec() == QDialog::Accepted)
-            applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending());
+            applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending(),
+                      dialog.thenBy(), dialog.caseSensitive());
     }
     void updateInfo(const Obj &value) {
         info = value;
@@ -1708,8 +1716,8 @@ void Green::tools() {
     group(data, "Сортировка")->addLayout(sortLine);
     sortAscending = button(sortLine, "arrow-down-a-z", "По возрастанию", [this] { sortRange(false); }, true);
     sortDescending = button(sortLine, "arrow-up-z-a", "По убыванию", [this] { sortRange(true); }, true);
-    sortAscending->setToolTip("Сортировать диапазон от А до Я или от меньшего к большему");
-    sortDescending->setToolTip("Сортировать диапазон от Я до А или от большего к меньшему");
+    sortAscending->setToolTip("По возрастанию. В окне сортировки можно добавить другие столбцы.");
+    sortDescending->setToolTip("По убыванию. В окне сортировки можно добавить другие столбцы.");
     auto filterLine = row();
     group(data, "Фильтр по столбцам")->addLayout(filterLine);
     toggleFilters = button(filterLine, "green-filter", "Фильтр", [this] { toggleFilter(); }, true, true);

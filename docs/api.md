@@ -18,6 +18,7 @@
 
 ## Новые команды редактирования
 
+- [Сноски и колонтитулы](word-stories.md) — запрос `word_stories` и операция `patch_story` в запросе `word`.
 - [Исправления Word](review.md) — `review_changes`, `track_change`, `review_decision`.
 - [Строки и столбцы Excel](structure.md) — `shift_cells`.
 - [Диаграммы](charts.md) — `edit_chart`.
@@ -113,7 +114,7 @@ rusty-office from-template form.xltm copy.xlsm
 
 ## Excel
 
-[Сортировка строк](sort.md) доступна через `sort_range` и `Session::sort_range`. Номер ключевого столбца отсчитывается с единицы от начала листа. При ошибке изменения не применяются.
+[Сортировка строк](sort.md) доступна через `sort_range` и `Session::sort_range`. Для нескольких уровней передайте дополнительные ключи в массиве `then_by` или вызовите `Session::sort_range_by`. Номер ключевого столбца отсчитывается с единицы от начала листа. При ошибке изменения не применяются.
 
 [Автофильтр](autofilter.md) описывает команду `auto_filter` внутри `change_layout` и чтение условий через `layout`. [Условное форматирование](conditional-formatting.md) описывает отображение правил в Green.
 

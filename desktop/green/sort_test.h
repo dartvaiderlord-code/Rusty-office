@@ -29,7 +29,7 @@ public:
         select("C2:C7");
         // Test the actual dialog, including the default refusal to detach
         // one column from adjacent records and the one-click expansion.
-        auto sort = [&](bool descending, bool expand) {
+        auto sort = [&](bool descending, bool expand, bool multiple = false) {
             bool opened = false;
             QTimer timer;
             QObject::connect(&timer, &QTimer::timeout, &win, [&] {
@@ -65,6 +65,35 @@ public:
                 REQUIRE(column->currentText() == "C");
                 headers->click();
                 REQUIRE(column->currentText().contains("Цена"));
+                if (multiple) {
+                    auto add = dialog->findChild<QPushButton *>("sortAdd");
+                    auto table = dialog->findChild<QTableWidget *>("sortLevels");
+                    auto matchCase = dialog->findChild<QCheckBox *>("sortCase");
+                    REQUIRE(add && table && matchCase && add->isEnabled());
+                    matchCase->click();
+                    add->click();
+                    auto key2 = dialog->findChild<QComboBox *>("sortColumn2");
+                    auto order2 = dialog->findChild<QComboBox *>("sortOrder2");
+                    REQUIRE(key2 && order2 && key2->currentData().toInt() == 1);
+                    key2->setCurrentIndex(1);
+                    REQUIRE(!ok->isEnabled());
+                    key2->setCurrentIndex(0);
+                    order2->setCurrentIndex(1);
+                    REQUIRE(ok->isEnabled());
+                    add->click();
+                    REQUIRE(!add->isEnabled() && table->rowCount() == 3);
+                    table->cellWidget(2, 2)->findChild<QToolButton *>("sortRemove")->click();
+                    REQUIRE(add->isEnabled() && table->rowCount() == 2);
+                    table->cellWidget(1, 2)->findChild<QToolButton *>("sortUp")->click();
+                    REQUIRE(column->currentData().toInt() == 1 && order->currentIndex() == 1);
+                    table->cellWidget(0, 2)->findChild<QToolButton *>("sortDown")->click();
+                    REQUIRE(column->currentData().toInt() == 2 && order->currentIndex() == 0);
+                    range->setText("C2:D7");
+                    partial->click();
+                    REQUIRE(!ok->isEnabled());
+                    extend->click();
+                    REQUIRE(ok->isEnabled() && key2->currentData().toInt() == 1);
+                }
                 opened = true;
                 ok->click();
             });
@@ -92,6 +121,11 @@ public:
         REQUIRE(win.saveFile(path) && win.openFile(path));
         REQUIRE(ids() == "ACEBD");
         win.applySort(QRect(1, 2, 3, 5), 1, false, false);
+        REQUIRE(ids() == "ABCDE");
+        select("C4");
+        sort(false, false, true);
+        REQUIRE(ids() == "BECAD" && model->sheet.format(5, 1)["bold"].toBool());
+        win.history(false);
         REQUIRE(ids() == "ABCDE");
         grid->hideRow(4);
         bool rejected = false;

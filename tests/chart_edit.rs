@@ -241,3 +241,153 @@ fn chart_style_cannot_redirect_deletion_to_a_worksheet() -> Result<()> {
     assert_eq!(doc.bytes(), original.as_ref());
     Ok(())
 }
+
+#[test]
+fn structural_edits_keep_chart_anchors_refs_and_sparse_caches_together() -> Result<()> {
+    use rusty_office::excel::structure::Axis;
+    let mut doc = workbook(false, false)?;
+    apply(&mut doc, create("column"))?;
+    let old = doc.snapshot();
+    let rels = part(&doc, "xl/drawings/_rels/drawing1.xml.rels")?;
+    doc.shift_cells(SHEET, Axis::Row, 3, 2, false)?;
+    let original = part(&doc, CHART)?;
+    let xml = Document::parse(&original)?;
+    let mut sources = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("f"))
+        .filter_map(|n| n.text());
+    assert_eq!(sources.next(), Some("'O''Brien & Co'!$B$1"));
+    assert_eq!(sources.next(), Some("'O''Brien & Co'!$A$2:$A$5"));
+    assert_eq!(sources.next(), Some("'O''Brien & Co'!$B$2:$B$5"));
+    for cache in xml.descendants().filter(|n| n.has_tag_name("numCache")) {
+        assert!(
+            cache
+                .children()
+                .any(|n| n.has_tag_name("ptCount") && n.attribute("val") == Some("4"))
+        );
+        let idx: Vec<_> = cache
+            .children()
+            .filter_map(|n| n.attribute("idx"))
+            .collect();
+        assert_eq!(idx, ["0", "3"]);
+    }
+    assert!(original.contains(r#"<c:pt idx="3"><c:v>Feb</c:v>"#));
+    assert!(original.contains(r#"<c:pt idx="3"><c:v>30</c:v>"#));
+    assert!(part(&doc, DRAWING)?.contains("<xdr:row>5</xdr:row>"));
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*old);
+    doc.redo()?;
+    doc.shift_cells(SHEET, Axis::Column, 1, 1, false)?;
+    assert!(part(&doc, DRAWING)?.contains("<xdr:col>5</xdr:col>"));
+    assert!(part(&doc, CHART)?.contains("!$D$2:$D$5"));
+    doc.shift_cells(SHEET, Axis::Row, 2, 3, true)?;
+    let chart = part(&doc, CHART)?;
+    assert!(!chart.contains("Jan"));
+    assert!(chart.contains(r#"<c:pt idx="0"><c:v>Feb</c:v>"#));
+    assert!(chart.contains("!$D$2:$D$2"));
+    assert_eq!(part(&doc, "xl/drawings/_rels/drawing1.xml.rels")?, rels);
+    let unchanged = doc.snapshot();
+    let revision = doc.revision();
+    for (axis, at) in [(Axis::Column, 3), (Axis::Row, 2), (Axis::Row, 3)] {
+        assert!(doc.shift_cells(SHEET, axis, at, 1, true).is_err());
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.bytes(), &*unchanged);
+    }
+    Ok(())
+}
+
+#[test]
+fn shift_updates_a_series_on_a_different_sheet_in_an_imported_chart() -> Result<()> {
+    use rusty_office::excel::structure::Axis;
+    let mut wb = Workbook::new();
+    wb.add_worksheet()
+        .set_name("Source")?
+        .write(0, 0, "Data")?
+        .write(1, 0, 10)?
+        .write(2, 0, 20)?;
+    let mut chart = Chart::new(ChartType::Line);
+    chart.add_series().set_values(("Source", 1, 0, 2, 0));
+    wb.add_worksheet()
+        .set_name("Report")?
+        .insert_chart(5, 2, &chart)?;
+    let mut doc = Session::from_workbook(&mut wb)?;
+    let anchor = part(&doc, DRAWING)?;
+    doc.shift_cells("Source", Axis::Row, 1, 2, false)?;
+    let new = part(&doc, CHART)?;
+    assert!(new.contains("!$A$4:$A$5"));
+    assert_eq!(part(&doc, DRAWING)?, anchor);
+    doc.shift_cells("Report", Axis::Row, 1, 2, false)?;
+    assert_eq!(part(&doc, CHART)?, new);
+    assert!(part(&doc, DRAWING)?.contains("<xdr:row>7</xdr:row>"));
+    Ok(())
+}
+
+#[test]
+fn edit_keeps_green_chart_caches_live_without_touching_imported_plots() -> Result<()> {
+    let mut doc = workbook(false, true)?;
+    let imported = part(&doc, CHART)?;
+    apply(&mut doc, create("line"))?;
+    let new_plot = "xl/charts/chart2.xml";
+    let old = doc.snapshot();
+    let update = |doc: &mut Session, sheet: &str, at: &str, values: Value| -> Result<()> {
+        doc.execute(serde_json::from_value(json!({"op":"excel","edits":[
+            {"sheet":sheet,"at":at,"values":values}]}))?)?;
+        Ok(())
+    };
+    update(
+        &mut doc,
+        SHEET,
+        "A1",
+        json!([["Month","Orders & tax","Total"],["April <2>",45,{"formula":"=B2*2"}]]),
+    )?;
+    let chart = part(&doc, new_plot)?;
+    assert!(chart.contains("<c:v>Orders &amp; tax</c:v>"));
+    assert!(chart.contains("<c:v>April &lt;2&gt;</c:v>"));
+    assert!(chart.contains("<c:v>45</c:v>"));
+    assert!(chart.contains("<c:v>90</c:v>"));
+    assert_eq!(part(&doc, CHART)?, imported);
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*old);
+    doc.redo()?;
+    let mut doc = Session::from_bytes(doc.snapshot())?;
+    update(&mut doc, SHEET, "B2", json!([[12]]))?;
+    let chart = part(&doc, new_plot)?;
+    assert!(chart.contains("<c:v>24</c:v>"));
+    assert!(!chart.contains("<c:v>90</c:v>"));
+    update(&mut doc, SHEET, "C3", json!([[null]]))?;
+    let chart = part(&doc, new_plot)?;
+    assert!(!chart.contains("<c:v>30</c:v>"));
+    assert!(chart.contains("<c:v>24</c:v>"));
+    assert_eq!(part(&doc, CHART)?, imported);
+    Ok(())
+}
+
+#[test]
+fn horizontal_series_preserves_format_when_an_inner_column_is_removed() -> Result<()> {
+    use rusty_office::excel::structure::Axis;
+    let mut wb = Workbook::new();
+    let sheet = wb.add_worksheet();
+    sheet
+        .write(0, 0, "Jan")?
+        .write(0, 1, "Feb")?
+        .write(0, 2, "Mar")?
+        .write(1, 0, 10)?
+        .write(1, 1, 20)?
+        .write(1, 2, 30)?;
+    let mut chart = Chart::new(ChartType::Line);
+    chart.title().set_name("Title B2");
+    chart
+        .add_series()
+        .set_categories(("Sheet1", 0, 0, 0, 2))
+        .set_values(("Sheet1", 1, 0, 1, 2));
+    sheet.insert_chart(5, 5, &chart)?;
+    let mut doc = Session::from_workbook(&mut wb)?;
+    doc.shift_cells("Sheet1", Axis::Column, 2, 1, true)?;
+    let after = part(&doc, CHART)?;
+    assert!(after.contains("Title B2"));
+    assert!(after.contains("!$A$2:$B$2"));
+    assert!(after.contains(r#"<c:pt idx="1"><c:v>30</c:v>"#));
+    assert!(after.contains(r#"<c:pt idx="1"><c:v>Mar</c:v>"#));
+    assert!(!after.contains("Feb"));
+    Ok(())
+}
