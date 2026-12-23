@@ -273,6 +273,10 @@ impl Session {
                     info["footer"] = json!(doc.footer_text());
                 } else {
                     info["sheets"] = json!(self.workbook()?.sheet_names());
+                    let chart_sheets = excel::chart_sheets(self.bytes())?;
+                    if !chart_sheets.is_empty() {
+                        info["chart_sheets"] = json!(chart_sheets);
+                    }
                     info["requires_excel_recalc"] =
                         json!(excel::requires_excel_recalc(self.bytes())?);
                 }

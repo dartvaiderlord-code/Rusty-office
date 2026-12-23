@@ -10,6 +10,31 @@ trap 'rm -rf "$work"' EXIT
 for example in word pages equations; do
     "$office" new-word "$work/$example.docx" "examples/$example.json"
 done
+"$office" new-word "$work/equations-extended.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"paragraph","text":"Значение "},
+    {"op":"equation","paragraph":0,"latex":"x"},
+    {"op":"append_run","paragraph":0,"text":" в системе "},
+    {"op":"equation","paragraph":0,"latex":"\\begin{cases}x+y=9\\\\x-y=3\\end{cases}"},
+    {"op":"paragraph","text":"Определитель "},
+    {"op":"equation","paragraph":1,"latex":"\\begin{vmatrix}a&b\\\\c&d\\end{vmatrix}=ad-bc"},
+    {"op":"paragraph","text":"Множества "},
+    {"op":"equation","paragraph":2,"latex":"\\mathbb{R}\\setminus\\mathbb{Q}"}
+]}
+JSON
+"$office" edit "$work/equations-extended.docx" "$work/equations-edited.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"patch_equation","paragraph":0,"index":0,
+     "from_mathml":"<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi></math>",
+     "latex":"\\cos^2\\theta+\\sin^2\\theta=1"}
+]}
+JSON
+"$office" edit "$work/word.docx" "$work/line-metrics.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"patch_paragraph_layout","paragraph":0,"layout":{"line":{"minimum_pt":23},"tabs":[{"position_pt":70,"align":"clear"},{"position_pt":96,"align":"right"}]}},
+    {"op":"patch_paragraph_layout","paragraph":1,"layout":{"line":{"exact_pt":18},"mark":{"points":14,"bold":true}}}
+]}
+JSON
 "$office" edit "$work/word.docx" "$work/table-properties.docx" examples/word-table-properties.json >/dev/null
 "$office" edit "$work/table-properties.docx" "$work/custom-page.docx" - >/dev/null <<'JSON'
 {"op":"word","edits":[{"op":"patch_page_setup","setup":{"custom_mm":{"width":185,"height":255},

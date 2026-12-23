@@ -305,7 +305,7 @@ fn linked(
 }
 
 // Never replace a part that another sheet, shape or chart also references.
-fn incoming(zip: &mut package::Archive<'_>, part: &str) -> Result<usize> {
+pub(super) fn incoming(zip: &mut package::Archive<'_>, part: &str) -> Result<usize> {
     let mut count = 0;
     for i in 0..zip.len() {
         let path = zip.by_index_raw(i)?.name()?.into_owned();

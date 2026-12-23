@@ -3,10 +3,10 @@
 %global _build_id_links none
 %global debug_package %{nil}
 %global __os_install_post %{nil}
-%global bundle Rusty-office-1.0.0-beta.2-linux-x86_64
+%global bundle Rusty-office-1.0.0-beta.3-linux-x86_64
 Name: rusty-office
 Version: 1.0.0
-Release: alt0.2.beta
+Release: alt0.3.beta
 Summary: Rusty-office Word and Excel core, command line and C API (beta)
 License: NOASSERTION
 URL: https://github.com/dartvaiderlord-code/Rusty-office

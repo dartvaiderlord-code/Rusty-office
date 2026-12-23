@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "conditional.h"
 #include "borders.h"
+#include "excel_tables.h"
 #include "validation.h"
 #include <QtGui>
 
@@ -24,11 +25,15 @@ struct Sheet {
     QString name;
     Obj layout;
     QVector<Obj> formats;
+    QSet<int> explicitInk;
     QHash<quint64, int> ids;
     QString styleDigest;
     QHash<int, int> rowStyles;
     QVector<int> columnStyles;
     QVector<Borders::Cell> borders;
+    ExcelTables::Collection tables;
+    Obj displayedFormat(int row, int column) const;
+    Borders::Cell displayedBorder(int row, int column) const;
     int styleId(int row, int column) const;
     const Borders::Cell &border(int row, int column) const;
     ConditionalFormats conditions;
@@ -69,4 +74,4 @@ public:
     }
 };
 
-Obj htmlCells(const QString &html, bool textOnly);
+Obj htmlCells(const QString &html, bool textOnly, bool omitFormatting = false);

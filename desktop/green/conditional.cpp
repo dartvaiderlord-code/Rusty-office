@@ -26,6 +26,21 @@ WorkbookColors::WorkbookColors(const QByteArray &themeXml) {
     }
 }
 
+QColor WorkbookColors::slot(int index, double tint) const {
+    // Default Office scheme when a producer omitted an optional theme part.
+    static const unsigned fallback[] = {0xffffff,0x000000,0xeeece1,0x1f497d,0x4f81bd,0xc0504d,
+                                        0x9bbb59,0x8064a2,0x4bacc6,0xf79646,0x0000ff,0x800080};
+    QColor color = theme.value(index);
+    if (!color.isValid() && index >= 0 && index < 12)
+        color = QColor::fromRgb(fallback[index]);
+    if (tint && color.isValid()) {
+        auto light = color.lightnessF();
+        color.setHslF(color.hslHueF(), color.hslSaturationF(),
+                      tint < 0 ? light * (1 + tint) : light + (1 - light) * tint);
+    }
+    return color;
+}
+
 QString WorkbookColors::resolve(const QXmlStreamAttributes &attrs) const {
     // Default indexed Colors table in SpreadsheetML, without system colors.
     static const unsigned palette[] = {
@@ -45,7 +60,7 @@ QString WorkbookColors::resolve(const QXmlStreamAttributes &attrs) const {
     else if (attrs.hasAttribute("theme")) {
         int index = attrs.value("theme").toInt(&ok);
         if (ok)
-            color = theme.value(index);
+            color = slot(index);
     } else {
         int index = attrs.value("indexed").toInt(&ok);
         if (ok && index >= 0 && index < 64)
@@ -65,7 +80,10 @@ QString WorkbookColors::resolve(const QXmlStreamAttributes &attrs) const {
 namespace {
 bool enabled(const QStringRef &v) { return v != "0" && v != "false" && v != "off"; }
 
-QVector<Obj> differentials(const QByteArray &styles, const WorkbookColors &colors) {
+} // namespace
+
+QVector<Obj> differentialStyles(const QByteArray &styles, const WorkbookColors &colors,
+                                QVector<Borders::Cell> *edges) {
     QVector<Obj> result;
     QXmlStreamReader xml(styles);
     while (!xml.atEnd()) {
@@ -78,6 +96,7 @@ QVector<Obj> differentials(const QByteArray &styles, const WorkbookColors &color
                 continue;
             }
             Obj dxf;
+            Borders::Cell lines{};
             while (xml.readNextStartElement()) {
                 if (xml.name() == "font") {
                     while (xml.readNextStartElement()) {
@@ -91,6 +110,10 @@ QVector<Obj> differentials(const QByteArray &styles, const WorkbookColors &color
                             dxf["underline"] = v != "none" && enabled(v);
                         if (xml.name() == "strike")
                             dxf["strike"] = enabled(v);
+                        if (xml.name() == "name" && !v.isEmpty())
+                            dxf["family"] = v.toString();
+                        if (xml.name() == "sz" && v.toDouble() > 0)
+                            dxf["points"] = v.toDouble();
                         if (xml.name() == "color") {
                             auto color = colors.resolve(a);
                             if (!color.isEmpty())
@@ -98,6 +121,8 @@ QVector<Obj> differentials(const QByteArray &styles, const WorkbookColors &color
                         }
                         xml.skipCurrentElement();
                     }
+                } else if (edges && xml.name() == "border") {
+                    lines = Borders::read(xml, colors);
                 } else if (xml.name() == "fill") {
                     while (xml.readNextStartElement()) {
                         if (xml.name() != "patternFill") {
@@ -122,12 +147,15 @@ QVector<Obj> differentials(const QByteArray &styles, const WorkbookColors &color
                 }
             }
             result.append(dxf);
+            if (edges)
+                edges->append(lines);
         }
         break;
     }
     return result;
 }
 
+namespace {
 // A deliberately small grammar. No execution of workbook code, external
 // references, or unsupported functions from a conditional-formatting formula.
 QJsonValue operand(QString token) {
@@ -304,7 +332,7 @@ void ConditionalFormats::read(const QByteArray &worksheet, const QByteArray &sty
     summaries = false;
     if (!worksheet.contains("conditionalFormatting"))
         return;
-    auto formats = differentials(styles, colors);
+    auto formats = differentialStyles(styles, colors);
     QXmlStreamReader xml(worksheet);
     if (!xml.readNextStartElement() || xml.name() != "worksheet")
         return;

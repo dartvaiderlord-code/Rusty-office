@@ -10,6 +10,7 @@ class WorkbookColors {
 public:
     explicit WorkbookColors(const QByteArray &themeXml = {});
     QString resolve(const QXmlStreamAttributes &attributes) const;
+    QColor slot(int index, double tint = 0.) const;
 };
 
 class ConditionalFormats {

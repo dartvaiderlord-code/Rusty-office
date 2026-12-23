@@ -47,9 +47,16 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("1.0.0-beta.2");
+    app.setApplicationVersion("1.0.0-beta.3");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
+    // Keep the requested Office family in the document (including on
+    // export). Prefer metric-compatible faces when a font is absent.
+    QFont::insertSubstitutions("Calibri", {"Carlito","Liberation Sans"});
+    QFont::insertSubstitutions("Cambria", {"Caladea","Liberation Serif"});
+    QFont::insertSubstitutions("Times New Roman", {"Liberation Serif","Tinos"});
+    QFont::insertSubstitutions("Arial", {"Liberation Sans","Arimo"});
+    QFont::insertSubstitutions("Courier New", {"Liberation Mono","Cousine"});
     app.setStyle("Fusion");
     app.setPalette(app.style()->standardPalette());
     auto translator = new QTranslator(&app);
@@ -197,7 +204,7 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
             message("Чтобы вернуть ленту и меню, нажмите F11");
     });
     shortcut(QKeySequence("F11"), [focus] { focus->click(); });
-    zoom->setRange(60, 200);
+    zoom->setRange(blue ? 30 : 60, 200);
     zoom->setSingleStep(10);
     zoom->setValue(100);
     zoom->setFixedWidth(125);
@@ -297,7 +304,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office 1.0.0 beta 2 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 1.0.0 beta 3 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });

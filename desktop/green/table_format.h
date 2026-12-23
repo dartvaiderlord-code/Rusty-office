@@ -1,4 +1,5 @@
 #pragma once
+#include "excel_table_dialog.h"
 
 // A table appearance for a range, without creating an Excel ListObject.
 class TableFormatDialog : public QDialog {
@@ -51,6 +52,9 @@ class TableFormatDialog : public QDialog {
             if (pair.size() == 2 && area.intersects(QRect(position(pair.first()), position(pair.last()))))
                 error = "Перед оформлением разделите объединённые ячейки.";
         }
+        for (const auto &table : cells->sheet.tables.objects)
+            if (area.intersects(table.area))
+                error = "Выделите ячейку внутри таблицы Excel и нажмите Ctrl+T для изменения её стиля.";
         apply->setEnabled(error.isEmpty());
         status->setText(error.isEmpty() ? QString("Образец из диапазона %1  ·  %2 × %3")
                                               .arg(SortDialog::reference(area)).arg(area.height()).arg(area.width())
@@ -165,6 +169,18 @@ public:
 void Green::formatTable() {
     if (cells->locked || !commitPending())
         return;
+    if (cells->sheet.layout["tables"].isNull())
+        throw QString("Не удалось определить границы таблиц Excel. Проверьте структуру книги.");
+    const auto selected = selection();
+    if (const auto table = cells->sheet.tables.at(selected.top(), selected.left())) {
+        if (!table->contains(selected.bottom(), selected.right()))
+            throw QString("Выберите ячейки внутри одной таблицы Excel.");
+        ExcelTableDialog dialog(this, cells, *table);
+        if (dialog.exec() == QDialog::Accepted)
+            layoutCommand(dialog.command());
+        grid->setFocus();
+        return;
+    }
     TableFormatDialog dialog(this, cells, dataArea());
     if (dialog.exec() != QDialog::Accepted)
         return;
