@@ -6,6 +6,7 @@ pub mod print;
 pub(crate) mod rename;
 mod styles;
 mod table_style;
+pub(super) mod tables;
 use super::{Address, sheets};
 use crate::{Result, invalid, package};
 use roxmltree::{Document, Node};
@@ -20,6 +21,21 @@ use zip::ZipArchive;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
+    TableOptions {
+        name: String,
+        range: String,
+        style: Option<String>,
+        row_stripes: Option<bool>,
+        column_stripes: Option<bool>,
+        first_column: Option<bool>,
+        last_column: Option<bool>,
+    },
+    TableFilter {
+        name: String,
+        range: String,
+        #[serde(default)]
+        filters: Vec<autofilter::Filter>,
+    },
     AutoFilter {
         range: Option<String>,
         #[serde(default)]
@@ -505,6 +521,13 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             return Err(invalid("protected worksheet"));
         }
         xml = match change {
+            Change::TableOptions { .. } | Change::TableFilter { .. } => {
+                if changes.len() != 1 {
+                    return Err(invalid("change one Excel table at a time"));
+                }
+                let edits = tables::apply(&mut zip, &path, sheet, root, change)?;
+                return package::patch(bytes, edits);
+            }
             Change::AutoFilter { range, filters } => {
                 if updates.contains_key("xl/workbook.xml") {
                     return Err(invalid("expected one filter change per transaction"));
@@ -517,7 +540,11 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             Change::PageSetup { setup } => print::setup(&xml, setup)?,
             Change::PageBreaks { rows, columns } => print::breaks(&xml, rows, columns)?,
             Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
-            Change::Merge { range } => merge(&xml, root, Rect::parse(range)?, false)?,
+            Change::Merge { range } => {
+                let area = Rect::parse(range)?;
+                tables::check_range(&mut zip, &path, root, area)?;
+                merge(&xml, root, area, false)?
+            }
             Change::Unmerge { range } => merge(&xml, root, Rect::parse(range)?, true)?,
             Change::ColumnWidth { .. } => {
                 let count = batch
@@ -541,7 +568,11 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
                     Change::PatchStyle { range, format } => {
                         table_style::patch::apply(&xml, root, &styles, Rect::parse(range)?, format)?
                     }
-                    _ => table_style::apply(&xml, root, &styles, change)?,
+                    Change::TableStyle { range, .. } => {
+                        tables::check_range(&mut zip, &path, root, Rect::parse(range)?)?;
+                        table_style::apply(&xml, root, &styles, change)?
+                    }
+                    _ => unreachable!(),
                 };
                 updates.insert(name.to_owned(), styles);
                 worksheet
@@ -594,7 +625,7 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
         .map(|p|json!({"state":p.attribute("state"),"top_left":p.attribute("topLeftCell"),"rows":p.attribute("ySplit"),"columns":p.attribute("xSplit")}));
     Ok(
         json!({"print":print::inspect(root),"merges":merges,"columns":columns,"rows":rows,"pane":pane,
-        "auto_filter":autofilter::inspect(root),"date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
+        "tables":tables::inspect(&mut zip,&path,root),"auto_filter":autofilter::inspect(root),"date1904":date1904,"protected":child(root,"sheetProtection").is_some(),
         "dimension":child(root,"dimension").and_then(|d|d.attribute("ref"))}),
     )
 }

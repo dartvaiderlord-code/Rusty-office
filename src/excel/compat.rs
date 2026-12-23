@@ -1,5 +1,5 @@
-//! Reversible projection for the calculation reader. Only namespace
-//! declarations and relationship types are mapped. Never substitute arbitrary
+//! Reversible projection for the calculation reader. Map namespaces,
+//! relationship types and supported table-based names. Never substitute arbitrary
 //! strings in a worksheet (they could be user data or formula literals).
 use crate::namespaces;
 use crate::{Result, invalid, package, recovery::digest};
@@ -42,6 +42,160 @@ fn metadata(xml: &str) -> Result<(bool, Option<String>)> {
     Ok((strict, projected))
 }
 
+// The preserving reader currently refuses structured references in defined
+// names. Only project entire, unambiguous table subsets, never rewrite formula
+// literals. The original workbook part is restored on every save.
+fn table_names(zip: &mut package::Archive<'_>, xml: &str) -> Result<Option<String>> {
+    use super::{Address, arrays, layout, sheets};
+    if !xml.contains('[') || !xml.contains("definedName") {
+        return Ok(None);
+    }
+    let doc = roxmltree::Document::parse(xml)?;
+    let ns = doc
+        .root_element()
+        .tag_name()
+        .namespace()
+        .unwrap_or_default();
+    let mut requests = Vec::new();
+    for node in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name((ns, "definedNames")))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name((ns, "definedName")))
+    {
+        if node.children().count() != 1 {
+            continue;
+        }
+        let Some(text) = node.first_child().filter(|n| n.is_text()) else {
+            continue;
+        };
+        let Some((name, section)) = text.text().unwrap_or("").trim().split_once('[') else {
+            continue;
+        };
+        if !name.is_empty()
+            && name.len() <= 1024
+            && matches!(section, "#All]" | "#Headers]" | "#Data]" | "#Totals]")
+        {
+            requests.push((text.range(), name.to_lowercase(), section));
+        }
+    }
+    if requests.is_empty() {
+        return Ok(None);
+    }
+    let mut tables = HashMap::new();
+    for (sheet, path) in sheets(zip)? {
+        let data = package::xml(zip, &path, 128 << 20)?;
+        if !data.contains("tableParts") {
+            continue;
+        }
+        let doc = roxmltree::Document::parse(&data)?;
+        let info = layout::tables::inspect(zip, &path, doc.root_element());
+        let Some(items) = info.as_array() else {
+            return Ok(None);
+        };
+        for table in items {
+            let Some(name) = table["name"].as_str() else {
+                continue;
+            };
+            let Some((a, b)) = table["range"].as_str().and_then(|v| v.split_once(':')) else {
+                continue;
+            };
+            let area = (
+                sheet.clone(),
+                Address::parse(a)?,
+                Address::parse(b)?,
+                table["header"] == true,
+                table["totals"] == true,
+            );
+            if tables.insert(name.to_lowercase(), area).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    for (range, name, section) in requests {
+        let Some((sheet, mut a, mut b, header, totals)) = tables.get(&name).cloned() else {
+            continue;
+        };
+        match section {
+            "#All]" => (),
+            "#Headers]" if header => b.row = a.row,
+            "#Totals]" if totals => a.row = b.row,
+            "#Data]" => {
+                a.row += u32::from(header);
+                b.row -= u32::from(totals);
+                if a.row > b.row {
+                    continue;
+                }
+            }
+            _ => continue,
+        }
+        let abs = |p: Address| {
+            rust_xlsxwriter::utility::row_col_to_cell_absolute(p.row - 1, (p.column - 1) as u16)
+        };
+        let reference = format!("'{}'!{}:{}", sheet.replace('\'', "''"), abs(a), abs(b));
+        edits.push((range, quick_xml::escape::escape(&reference).into_owned()));
+    }
+    if edits.is_empty() {
+        Ok(None)
+    } else {
+        arrays::splice(xml, edits).map(Some)
+    }
+}
+
+// Some older Office packages carry Info-ZIP's Unix UID/GID (0x7855)
+// alongside an extended timestamp. The calculation reader rejects that
+// obsolete container metadata. Repack just these entries after the standard
+// OPC limits, name and encryption checks. Do not normalize other unknown tags.
+fn legacy_unix(extra: &[u8]) -> bool {
+    let mut fields = extra;
+    let mut found = false;
+    while let [tag_lo, tag_hi, n_lo, n_hi, rest @ ..] = fields {
+        let n = usize::from(u16::from_le_bytes([*n_lo, *n_hi]));
+        if rest.len() < n {
+            return false;
+        }
+        match (u16::from_le_bytes([*tag_lo, *tag_hi]), n) {
+            (0x7855, 0 | 4) => found = true,
+            (0x5455, 5 | 9 | 13) => (),
+            _ => return false,
+        }
+        fields = &rest[n..];
+    }
+    found && fields.is_empty()
+}
+
+fn normalize_owner(bytes: Arc<[u8]>) -> Result<Arc<[u8]>> {
+    use std::io::Read;
+    use zip::write::SimpleFileOptions;
+    let mut zip = ZipArchive::new(Cursor::new(&*bytes))?;
+    let mut normalize = Vec::with_capacity(zip.len());
+    for i in 0..zip.len() {
+        let part = zip.by_index_raw(i)?;
+        normalize.push(part.extra_data().as_deref().is_some_and(legacy_unix));
+    }
+    if !normalize.contains(&true) {
+        return Ok(bytes);
+    }
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (i, repack) in normalize.into_iter().enumerate() {
+        if repack {
+            let part = zip.by_index(i)?;
+            let len = part.size();
+            out.start_file(part.name()?.as_ref(), SimpleFileOptions::default())?;
+            if std::io::copy(&mut part.take(len + 1), &mut out)? != len {
+                return Err(invalid("unexpected package entry size"));
+            }
+        } else {
+            out.raw_copy_file(zip.by_index_raw(i)?)?;
+        }
+    }
+    let data = out.finish()?.into_inner();
+    package::check_size(data.len())?;
+    Ok(data.into())
+}
+
 #[derive(Default)]
 pub(super) struct Projection {
     original: Option<Arc<[u8]>>,
@@ -50,9 +204,12 @@ pub(super) struct Projection {
 
 impl Projection {
     pub fn prepare(bytes: Arc<[u8]>) -> Result<(Self, Arc<[u8]>)> {
+        let bytes = normalize_owner(bytes)?;
         let mut zip = ZipArchive::new(Cursor::new(&*bytes))?;
         let workbook = package::xml(&mut zip, BOOK, 8 << 20)?;
         let (strict, metadata) = metadata(&workbook)?;
+        let metadata =
+            table_names(&mut zip, metadata.as_deref().unwrap_or(&workbook))?.or(metadata);
         if !strict && metadata.is_none() {
             return Ok((Self::default(), bytes));
         }

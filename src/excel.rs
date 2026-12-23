@@ -284,7 +284,24 @@ fn sheets(zip: &mut package::Archive<'_>) -> Result<HashMap<String, String>> {
     Ok(sheet_index(zip)?.0)
 }
 
+pub(crate) fn chart_sheets(data: &[u8]) -> Result<Vec<String>> {
+    let mut zip = ZipArchive::new(Cursor::new(data))?;
+    let mut names: Vec<_> = sheet_parts(&mut zip, "/chartsheet")?
+        .0
+        .into_keys()
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 fn sheet_index(zip: &mut package::Archive<'_>) -> Result<(HashMap<String, String>, bool)> {
+    sheet_parts(zip, "/worksheet")
+}
+
+fn sheet_parts(
+    zip: &mut package::Archive<'_>,
+    kind: &str,
+) -> Result<(HashMap<String, String>, bool)> {
     let book = package::xml(zip, "xl/workbook.xml", 8 << 20)?;
     let rels = package::xml(zip, "xl/_rels/workbook.xml.rels", 8 << 20)?;
     let doc = roxmltree::Document::parse(&book)?;
@@ -295,9 +312,7 @@ fn sheet_index(zip: &mut package::Archive<'_>) -> Result<(HashMap<String, String
         .children()
         .filter(|n| n.has_tag_name("Relationship"))
     {
-        if link
-            .attribute("Type")
-            .is_some_and(|s| s.ends_with("/worksheet"))
+        if link.attribute("Type").is_some_and(|s| s.ends_with(kind))
             && link.attribute("TargetMode") != Some("External")
             && let (Some(id), Some(path)) = (link.attribute("Id"), link.attribute("Target"))
         {
@@ -414,7 +429,8 @@ impl Book {
             // Fast path for large ordinary sheets. A literal in a text cell
             // only triggers XML inspection and cannot disable editing.
             let imported = self.visibility.is_none() && layout::autofilter::needs_mask(&xml);
-            if imported || xml.contains("sheetProtection") {
+            let tables = self.visibility.is_none() && xml.contains("tableParts");
+            if imported || tables || xml.contains("sheetProtection") {
                 let doc = roxmltree::Document::parse(&xml)?;
                 let root = doc.root_element();
                 if root.children().any(|n| {
@@ -422,6 +438,12 @@ impl Book {
                         && n.tag_name().namespace() == root.tag_name().namespace()
                 }) {
                     return Err(invalid("protected worksheet"));
+                }
+                if tables
+                    && let Some((part, marked)) =
+                        layout::tables::snapshot_import(&mut zip, path, root)
+                {
+                    updates.insert(part, marked);
                 }
                 if imported
                     && let Some(marked) = layout::autofilter::snapshot_import(root, &mut zip)

@@ -329,12 +329,19 @@ impl Session {
             self.commit(model, data)?;
             return Ok(vec![serde_json::Value::Null; edits.len()]);
         }
-        self.edit_word(|d| word::apply(d, edits))
+        self.word_transaction(|d| word::apply(d, edits), edits)
     }
     /// Apply native Word operations as a single transaction and undo unit.
     pub fn edit_word<T>(
         &mut self,
         edit: impl FnOnce(&mut rdocx::Document) -> Result<T>,
+    ) -> Result<T> {
+        self.word_transaction(edit, &[])
+    }
+    fn word_transaction<T>(
+        &mut self,
+        edit: impl FnOnce(&mut rdocx::Document) -> Result<T>,
+        inputs: &[word::Edit],
     ) -> Result<T> {
         if self.format.is_word() && self.strict {
             return Err(invalid(
@@ -345,7 +352,11 @@ impl Session {
             return Err(invalid("expected a Word document"));
         };
         let result = edit(&mut doc)?;
-        let data = doc.to_bytes()?;
+        let mut data = doc.to_bytes()?;
+        if let Some(normalized) = word::controls(&data, inputs)? {
+            *doc = word::open(&normalized, false)?;
+            data = normalized;
+        }
         self.commit(Model::Word(doc), data.into())?;
         Ok(result)
     }

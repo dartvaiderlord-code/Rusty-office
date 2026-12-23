@@ -2,14 +2,13 @@
 
 namespace blueTable {
 namespace {
-int divider(QTextEdit *edit, QTextTable *table, bool column, int index, QRect frame) {
+int divider(QTextEdit *edit, QTextTable *table, int row, bool column, int index, QRect frame) {
     if (column && index + 1 == table->columns())
         return frame.right();
     if (!column && index + 1 == table->rows())
         return frame.bottom();
-    auto origin = cellOrigin(table, column ? 0 : index + 1, column ? index + 1 : 0);
-    return column ? qRound(origin.x()) - edit->horizontalScrollBar()->value()
-                  : qRound(origin.y()) - edit->verticalScrollBar()->value();
+    return column ? qRound(cellOrigin(table, row, index + 1).x()) - edit->horizontalScrollBar()->value()
+                  : qRound(rowTop(table, index + 1)) - edit->verticalScrollBar()->value();
 }
 } // namespace
 
@@ -32,10 +31,11 @@ std::optional<Resize> nearEdge(QTextEdit *edit, QPoint point) {
         return {};
     for (bool column : {true, false}) {
         int first = column ? cell.column() : cell.row();
-        for (int index : {first - 1, first}) {
+        int last = first + (column ? cell.columnSpan() : cell.rowSpan()) - 1;
+        for (int index : {first - 1, last}) {
             if (index < 0)
                 continue;
-            int edge = divider(edit, table, column, index, frame);
+            int edge = divider(edit, table, cell.row(), column, index, frame);
             if (qAbs(edge - (column ? point.x() : point.y())) <= 4) {
                 Resize result;
                 result.table = table;
