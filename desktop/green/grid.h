@@ -68,6 +68,7 @@ public:
     QString origin, shown;
     std::function<void(QString)> startFormula;
     std::function<void(QRect, QRect)> fill;
+    std::function<void(bool, int, int, int)> resizeFinished;
     QRect filterArea;
     QSet<int> filteredColumns;
     std::function<void(int)> filterRequested;
@@ -75,6 +76,16 @@ public:
     void bind(QLineEdit *editor);
     void updateFormula(bool pending);
     bool editing() const { return state() == EditingState; }
+    // Transfer the draft before a bulk edit without committing the active cell separately.
+    void transferDraft() {
+        if (editing() && startFormula) {
+            if (auto editor = qobject_cast<QLineEdit *>(indexWidget(currentIndex()))) {
+                const auto text = editor->text();
+                closeEditor(editor, QAbstractItemDelegate::RevertModelCache);
+                startFormula(text);
+            }
+        }
+    }
     void finish() {
         if (!editing())
             return;

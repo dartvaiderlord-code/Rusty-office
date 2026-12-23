@@ -525,9 +525,21 @@ fn clipped(xml: &str, n: Node<'_, '_>, text: &str, output: &mut String) -> Resul
     Ok(())
 }
 
-// The outer run is cloned only for a selection cutting through text, and
-// only when it has no field, drawing, note reference, revision, or extension
-// that could otherwise be accidentally duplicated.
+// These objects have no text offset in Blue. When a selection splits a
+// run, retain the original XML and its original formatting in a separate
+// run at the very same position, exactly once.
+fn isolated(ns: &str, node: Node<'_, '_>) -> bool {
+    node.tag_name().namespace() == Some(ns)
+        && matches!(
+            node.tag_name().name(),
+            "drawing"
+                | "footnoteReference"
+                | "endnoteReference"
+                | "commentReference"
+                | "lastRenderedPageBreak"
+        )
+}
+
 fn split_run(
     xml: &str,
     ns: &str,
@@ -537,14 +549,8 @@ fn split_run(
     budget: usize,
 ) -> Result<Patch> {
     let old = group(ns, run)?;
-    if run.children().any(|n| {
-        Some(n) != old
-            && !n.has_tag_name((ns, "t"))
-            && !n.has_tag_name((ns, "tab"))
-            && !(n.is_text() && n.text().is_some_and(|s| s.trim().is_empty()))
-    }) || run.descendants().any(|n| n.has_tag_name((ns, "rPrChange")))
-    {
-        return Err(invalid("cannot split a non-text or tracked Word run"));
+    if run.descendants().any(|n| n.has_tag_name((ns, "rPrChange"))) {
+        return Err(invalid("cannot split a tracked Word run"));
     }
     let start = run.range().start;
     let opening = &xml[start
@@ -559,32 +565,62 @@ fn split_run(
             .ok_or_else(|| invalid("missing Word run end"))?
         ..run.range().end];
     let mut result = String::new();
-    let mut pos = 0;
-    let mut index = 0;
-    let mut remaining = None;
-    for &(limit, style) in pieces {
-        result.push_str(opening);
-        if let Some(props) = style {
-            result.push_str(&properties(xml, ns, run, old, props)?);
-        } else if let Some(existing) = old {
-            result.push_str(&xml[existing.range()]);
+    let mut position = 0;
+    let mut piece = 0;
+    let mut seen = 0;
+    let mut active = false;
+    let original_props = old.map_or("", |n| &xml[n.range()]);
+    for node in run.children() {
+        if Some(node) == old || (node.is_text() && node.text().is_some_and(|s| s.trim().is_empty()))
+        {
+            continue;
         }
-        while pos < limit {
-            let node = *nodes
-                .get(index)
-                .ok_or_else(|| invalid("missing Word text fragment"))?;
-            let complete = remaining.is_none();
-            let (text, left) =
-                remaining.unwrap_or_else(|| (node.text().unwrap_or_default(), length(node)));
-            let take = (limit - pos).min(left);
-            if take == left {
-                if complete {
-                    result.push_str(&xml[node.range()]);
+        if isolated(ns, node)
+            || (node.has_tag_name((ns, "t")) && node.text().unwrap_or_default().is_empty())
+        {
+            if active {
+                result.push_str(closing);
+                active = false;
+            }
+            result.push_str(opening);
+            result.push_str(original_props);
+            result.push_str(&xml[node.range()]);
+            result.push_str(closing);
+            if result.len() > budget {
+                return Err(invalid("formatted Word content exceeds size limit"));
+            }
+            continue;
+        }
+        if !(node.has_tag_name((ns, "t")) || node.has_tag_name((ns, "tab")))
+            || nodes.get(seen) != Some(&node)
+        {
+            return Err(invalid("cannot split a non-text Word run"));
+        }
+        seen += 1;
+        let mut text = node.text().unwrap_or_default();
+        let size = length(node);
+        let mut left = size;
+        while left > 0 {
+            let &(limit, style) = pieces
+                .get(piece)
+                .ok_or_else(|| invalid("missing Word format interval"))?;
+            if !active {
+                result.push_str(opening);
+                if let Some(props) = style {
+                    result.push_str(&properties(xml, ns, run, old, props)?);
                 } else {
-                    clipped(xml, node, text, &mut result)?;
+                    result.push_str(original_props);
                 }
-                index += 1;
-                remaining = None;
+                active = true;
+            }
+            if limit <= position {
+                return Err(invalid("invalid Word format interval"));
+            }
+            let take = (limit - position).min(left);
+            if take == size {
+                result.push_str(&xml[node.range()]);
+            } else if take == left {
+                clipped(xml, node, text, &mut result)?;
             } else {
                 let cut = text
                     .char_indices()
@@ -592,14 +628,22 @@ fn split_run(
                     .ok_or_else(|| invalid("invalid Word text boundary"))?
                     .0;
                 clipped(xml, node, &text[..cut], &mut result)?;
-                remaining = Some((&text[cut..], left - take));
+                text = &text[cut..];
             }
-            pos += take;
+            position += take;
+            left -= take;
+            if position == limit {
+                result.push_str(closing);
+                active = false;
+                piece += 1;
+            }
+            if result.len() > budget {
+                return Err(invalid("formatted Word content exceeds size limit"));
+            }
         }
-        result.push_str(closing);
-        if result.len() > budget {
-            return Err(invalid("formatted Word content exceeds size limit"));
-        }
+    }
+    if seen != nodes.len() || active || piece != pieces.len() {
+        return Err(invalid("incomplete Word format coverage"));
     }
     Ok((run.range(), result))
 }
@@ -662,7 +706,15 @@ pub(super) fn apply(
             if pos < stop {
                 pieces.push((size, None));
             }
-            if let [(.., Some(props))] = pieces.as_slice() {
+            if run
+                .children()
+                .any(|n| n.has_tag_name((ns, "fldChar")) || n.has_tag_name((ns, "instrText")))
+            {
+                return Err(invalid("cannot format text sharing a field marker run"));
+            }
+            if let [(.., Some(props))] = pieces.as_slice()
+                && !run.children().any(|n| isolated(ns, n))
+            {
                 add(direct(xml, ns, run, props)?)?;
             } else {
                 add(split_run(xml, ns, run, fragment, &pieces, MAX_XML)?)?;

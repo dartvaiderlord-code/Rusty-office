@@ -512,3 +512,95 @@ fn strict_word_preserves_dialect_and_rejects_lossy_changes() -> Result<()> {
     assert_eq!(doc.bytes(), &*original);
     Ok(())
 }
+
+#[test]
+fn size_empty_rows_and_batch_columns_without_creating_data() -> Result<()> {
+    let mut doc = Session::new_excel(&[])?;
+    let original = doc.snapshot();
+    let mut changes = vec![
+        json!({"action":"row_height","row":9,"points":30}),
+        json!({"action":"row_height","row":2,"points":18}),
+        json!({"action":"row_height","row":1048576,"points":22}),
+        json!({"action":"row_height","row":9,"points":21.5}),
+    ];
+    changes.extend(
+        (2..=121)
+            .rev()
+            .map(|i| json!({"action":"column_width","column":i,"width":i})),
+    );
+    changes.push(json!({"action":"column_width","column":4,"width":13.75}));
+    call(
+        &mut doc,
+        json!({"op":"change_layout","sheet":"Sheet1","changes":changes}),
+    )?;
+    let mut reopened = Session::from_bytes(doc.snapshot())?;
+    let layout = call(&mut reopened, json!({"op":"layout","sheet":"Sheet1"}))?;
+    assert_eq!(layout["dimension"], "A1");
+    assert_eq!(
+        layout["rows"],
+        json!([
+            {"row":"2","height":"18","hidden":null},
+            {"row":"9","height":"21.5","hidden":null},
+            {"row":"1048576","height":"22","hidden":null}
+        ])
+    );
+    assert_eq!(layout["columns"].as_array().unwrap().len(), 120);
+    assert_eq!(layout["columns"][2]["width"], "13.75");
+    assert_eq!(layout["columns"][119]["last"], "121");
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*original);
+    doc.redo()?;
+    let before = doc.snapshot();
+    for row in [0, 1048577] {
+        assert!(
+            call(
+                &mut doc,
+                json!({"op":"change_layout","sheet":"Sheet1","changes":[
+                    {"action":"column_width","column":3,"width":30},
+                    {"action":"row_height","row":row,"points":32}
+                ]})
+            )
+            .is_err()
+        );
+        assert_eq!(doc.bytes(), &*before);
+    }
+    Ok(())
+}
+
+#[test]
+fn adjust_columns_inside_existing_spans_and_gaps() -> Result<()> {
+    let mut book = writer::Workbook::new();
+    let sheet = book.add_worksheet();
+    for col in 2..=7 {
+        sheet.set_column_width(col, 15.)?;
+        sheet.set_column_hidden(col)?;
+    }
+    sheet.set_column_width(10, 9.)?;
+    sheet.write(5, 2, "Осталось")?;
+    let mut doc = Session::from_bytes(book.save_to_buffer()?)?;
+    call(
+        &mut doc,
+        json!({"op":"change_layout","sheet":"Sheet1","changes":[
+            {"action":"column_width","column":2,"width":10},
+            {"action":"column_width","column":4,"width":12},
+            {"action":"column_width","column":6,"width":17},
+            {"action":"column_width","column":9,"width":18},
+            {"action":"column_width","column":13,"width":19},
+            {"action":"row_height","row":5,"points":23}
+        ]}),
+    )?;
+    let layout = excel::layout::inspect(doc.bytes(), "Sheet1")?;
+    let mut prev = 0;
+    for col in layout["columns"].as_array().unwrap() {
+        let start = col["first"].as_str().unwrap().parse::<i32>().unwrap();
+        let end = col["last"].as_str().unwrap().parse::<i32>().unwrap();
+        assert!(prev < start && start <= end);
+        if (3..=8).contains(&start) {
+            assert_eq!(col["hidden"], "1");
+        }
+        prev = end;
+    }
+    assert_eq!(prev, 13);
+    assert_eq!(layout["dimension"], "C6");
+    Ok(())
+}

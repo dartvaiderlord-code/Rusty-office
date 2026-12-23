@@ -10,6 +10,7 @@
 
 #include "sort_test.h"
 #include "structure_test.h"
+#include "quick_edit_test.h"
 #include "conditional_test.h"
 #include "validation_test.h"
 #include "chart_test.h"
@@ -60,6 +61,7 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        GreenQuickEditTest::run(win, tmp);
         GreenStructureTest::run(win, tmp);
         checkValidationLists(win, win.grid, win.cells);
         QTest::qWait(150);

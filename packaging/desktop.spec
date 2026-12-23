@@ -4,8 +4,8 @@
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 Name: rusty-office
-Version: 0.9.0
-Release: alt0.2.beta
+Version: 0.9.1
+Release: alt0.1.beta
 Summary: Rusty Office Blue and Green for ALT Workstation 10.4
 License: NOASSERTION
 URL: https://github.com/dartvaiderlord-code/Rusty-office

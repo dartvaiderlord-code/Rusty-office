@@ -42,6 +42,10 @@ void Green::shiftCells(bool rows, bool remove) {
 
 void Green::shiftMenu(QMenu *menu, bool rows) {
     menu->setEnabled(!cells->locked);
+    if (!rows)
+        menu->addAction(glyph("columns-3"), "Автоподбор ширины", [this] {
+            attempt([this] { autoFit(); });
+        });
     menu->addAction(glyph("plus"), rows ? "Вставить строки выше" : "Вставить столбцы слева", [this, rows] {
         attempt([&] { shiftCells(rows, false); });
     });

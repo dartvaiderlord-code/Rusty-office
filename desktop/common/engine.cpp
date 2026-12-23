@@ -156,3 +156,27 @@ QByteArray Package::part(const QString &path, int limit) const {
         throw QString("Ошибка чтения %1").arg(path);
     return result;
 }
+
+Array Engine::versions(const QString &path) {
+    auto json = QJsonDocument::fromJson(call(RO_FILE, {{"op", "versions"}, {"path", path}}));
+    if (!json.isArray())
+        throw QString("Не удалось прочитать список версий.");
+    return json.array();
+}
+
+void Engine::restoreCopy(const QString &source, const QString &id, const QString &target) {
+    Engine copy;
+    const auto details = copy.file({{"op", "recover"}, {"path", source}, {"id", id}});
+    if (details["format"].toString() != QFileInfo(target).suffix().toLower())
+        throw QString("Расширение файла не соответствует формату сохранённой версии.");
+    // QTemporaryFile::rename refuses to replace an existing file. Keep the
+    // selected recovery bytes separate from both the source and live session.
+    QTemporaryFile file(QFileInfo(target).absolutePath() + "/.rusty-restore-XXXXXX");
+    const auto data = copy.output("original");
+    if (!file.open() || file.write(data) != data.size() || !file.flush())
+        throw file.errorString();
+    file.close();
+    if (QFileInfo::exists(target) || !QFile::rename(file.fileName(), target))
+        throw QString("Выберите новое имя в доступной для записи папке. Существующие файлы сохранены.");
+    file.setAutoRemove(false);
+}
