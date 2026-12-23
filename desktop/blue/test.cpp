@@ -14,7 +14,7 @@
 #include "equation_test.h"
 #include "layout_test.h"
 class BlueTest {
-    static QByteArray pictureSample(const QString &path) {
+    static QByteArray pictureSample(const QString &path, bool cell = false) {
         QImage tile(4, 3, QImage::Format_RGB32);
         tile.fill(QColor("#186fac"));
         QByteArray png;
@@ -46,6 +46,10 @@ class BlueTest {
         auto linked = xml.mid(start, end - start);
         linked.replace("r:embed=\"rId1\"", "r:link=\"rId2\"").replace("id=\"1\"", "id=\"2\"");
         xml.insert(end, linked);
+        if (cell) {
+            xml.replace("<w:body>", R"(<w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>)");
+            xml.replace("<w:p><w:pPr><w:pStyle", "</w:tc></w:tr></w:tbl><w:p><w:pPr><w:pStyle");
+        }
         QMap<QByteArray, QByteArray> parts{
             {"[Content_Types].xml", R"xml(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
               <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -1394,6 +1398,20 @@ public:
         REQUIRE(readWord(engine, memo).info["comment_entries"].toArray().first().toObject()["text"]
                 == "Сверить <сумму> & НДС");
         win.commentsButton->click();
+        const auto cellImage = tmp.filePath("CellImage.docx");
+        pictureSample(cellImage, true);
+        REQUIRE(win.openFile(cellImage));
+        auto cellStart = win.edit->document()->find("Start");
+        REQUIRE(cellStart.currentTable());
+        const auto expectedCell = QString("Start") + QChar(QChar::ObjectReplacementCharacter) + "End";
+        REQUIRE(cellStart.block().text() == expectedCell);
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->insertPlainText(" 2026");
+        const auto cellCopy = tmp.filePath("CellImage-copy.docx");
+        REQUIRE(win.saveFile(cellCopy) && win.source && win.openFile(cellCopy));
+        REQUIRE(win.edit->document()->find("Start").block().text() == expectedCell);
+        REQUIRE(win.edit->toPlainText().contains("Report 2026"));
+        qInfo()<<"Inline picture inside a Word table, external link ignored and text-only round trip OK";
         auto picture = tmp.filePath("Image.docx");
         auto bytes = pictureSample(picture);
         REQUIRE(win.openFile(picture));

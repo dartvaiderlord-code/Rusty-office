@@ -289,7 +289,9 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
     Array tableStyles, tableProperties;
     std::optional<blueTable::Reader> tables;
     if (data.info["tables"].toInt() > 0) {
-        tables.emplace(zip, styles);
+        tables.emplace(zip, styles, [&](QXmlStreamReader &xml, int at, Array &placements) {
+            pictures.read(xml, at, placements);
+        });
         try {
             tableStyles = engine.request({{"op", "table_styles"}}).toArray();
         } catch (const QString &) {
@@ -437,6 +439,14 @@ QTextCharFormat character(Obj run) {
     if (highlight.isValid())
         f.setBackground(highlight);
     return f;
+}
+
+QTextImageFormat wordPicture(const Obj &placement) {
+    QTextImageFormat shape;
+    shape.setName(imageName(placement["index"].toInt()));
+    shape.setWidth(placement["width"].toDouble());
+    shape.setHeight(placement["height"].toDouble());
+    return shape;
 }
 
 void displayWord(QTextDocument *doc, const WordData &data) {
@@ -594,11 +604,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
                     equations::insert(c, f);
                     ++m;
                 } else {
-                    QTextImageFormat shape;
-                    shape.setName(imageName(p["index"].toInt()));
-                    shape.setWidth(p["width"].toDouble());
-                    shape.setHeight(p["height"].toDouble());
-                    c.insertImage(shape);
+                    c.insertImage(wordPicture(p));
                     ++inserted;
                 }
             }

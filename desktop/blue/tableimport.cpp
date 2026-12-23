@@ -342,7 +342,8 @@ Obj Reader::stylePart(QXmlStreamReader &xml, bool conditional) const {
     return part;
 }
 
-Reader::Reader(const Package &zip, const WordStyles &styles) : styles(styles) {
+Reader::Reader(const Package &zip, const WordStyles &styles, ReadDrawing draw)
+    : styles(styles), readDrawing(std::move(draw)) {
     QByteArray bytes;
     try {
         bytes = zip.part("word/styles.xml", 8 << 20);
@@ -424,9 +425,12 @@ Obj Reader::read(QXmlStreamReader &xml, const Array &texts, const Obj &style, co
                         if (xml.name() == "tcPr") {
                             cell.direct = properties(xml);
                         } else if (xml.name() == "p") {
-                            auto part = styles.read(xml, QString(), [](QXmlStreamReader &s, int) {
-                                s.skipCurrentElement();
+                            Array placements;
+                            auto part = styles.read(xml, QString(), [&](QXmlStreamReader &s, int at) {
+                                readDrawing(s, at, placements);
                             }, false, true, font, format);
+                            if (!placements.isEmpty())
+                                part["pictures"] = placements;
                             cell.paragraphs.append(part);
                         } else {
                             complex |= xml.name() == "tbl";
@@ -594,6 +598,11 @@ void insertParagraphs(QTextTableCell cell, const Obj &details) {
         auto paragraph = entry.toObject();
         const auto fields = paragraph.value("format").toObject();
         auto format = paragraphFormat(fields);
+        const auto pictures = paragraph.value("pictures").toArray();
+        // Picture indices in cells are not body picture indices. Preserve
+        // their original XML on edits outside the cell.
+        if (!pictures.isEmpty())
+            format.setProperty(paragraph::ComplexProjection, true);
         auto mark = character(fields.value("mark").toObject());
         if (first) {
             cursor.setBlockFormat(format);
@@ -608,6 +617,18 @@ void insertParagraphs(QTextTableCell cell, const Obj &details) {
         double lineHeight = 0.;
         int lines = 1;
         first = false;
+        int offset = 0, image = 0;
+        auto draw = [&] {
+            while (image < pictures.size()) {
+                const auto placement = pictures.at(image).toObject();
+                if (placement["offset"].toInt() > offset)
+                    break;
+                auto shape = wordPicture(placement);
+                lineHeight = qMax(lineHeight, shape.height());
+                cursor.insertImage(shape);
+                ++image;
+            }
+        };
         auto runs = paragraph.value("runs").toArray();
         if (runs.isEmpty()) {
             auto text = paragraph.value("text").toString();
@@ -617,6 +638,8 @@ void insertParagraphs(QTextTableCell cell, const Obj &details) {
             for (auto item : runs) {
                 const auto run = item.toObject();
                 auto text = run.value("text").toString();
+                draw();
+                offset += text.size();
                 const auto chars = character(run);
                 auto font = chars.font().resolve(defaultFont);
                 lineHeight = qMax(lineHeight, QFontMetricsF(font).height());
@@ -624,6 +647,7 @@ void insertParagraphs(QTextTableCell cell, const Obj &details) {
                 cursor.insertText(text.replace('\n', QChar::LineSeparator), chars);
             }
         }
+        draw();
         if (lineHeight <= 0.)
             lineHeight = QFontMetricsF(mark.font().resolve(defaultFont)).height();
         natural += lineHeight * lines * fields.value("line_spacing").toDouble(1.) +

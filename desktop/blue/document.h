@@ -81,6 +81,7 @@ struct WordDraft {
     Array encodedPictures() const;
 };
 WordDraft wordEdits(QTextDocument *document, const Obj &metadata);
+QTextImageFormat wordPicture(const Obj &placement);
 QImage loadPictureFile(const QString &path);
 QImage loadPictureBytes(QByteArray bytes);
 QTextTableFormat tableStyle();
