@@ -2677,7 +2677,8 @@ class Blue : public OfficeWindow {
         button(
             group(layout, "Текущий абзац"), "eraser", "Снять разрыв", [this] { edit->pageBreak(false); },
             true);
-        auto spacingGroup = group(layout, "Абзац");
+        auto spacingGroup = row();
+        group(layout, "Абзац")->addLayout(spacingGroup);
         button(spacingGroup, "pilcrow", "Отступы и интервалы", [this] { paragraphSettings(); }, true);
         button(spacingGroup, "ruler", "Табуляция", [this] {
             if (!edit->isReadOnly())
@@ -2783,7 +2784,8 @@ class Blue : public OfficeWindow {
         shortcut(QKeySequence("Ctrl+PgUp"), [this] { jumpPage(edit->currentPage() - 1); });
         shortcut(QKeySequence("Ctrl+PgDown"), [this] { jumpPage(edit->currentPage() + 1); });
         button(group(view, "Документ"), "book-open", "Предпросмотр", [this] { preview(); }, true);
-        auto fit = group(view, "Вписать");
+        auto fit = row();
+        group(view, "Вписать")->addLayout(fit);
         button(fit, "maximize-2", "По ширине", [this] { fitPage(false); }, true);
         button(fit, "file-text", "Одна страница", [this] { fitPage(true); }, true);
         viewGroup(view);

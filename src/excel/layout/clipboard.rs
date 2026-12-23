@@ -1,6 +1,8 @@
 //! Numeric style IDs are workbook-local. Keep the exact IDs when the style
 //! table matches, otherwise import the supported, validated formatting subset.
+mod fill;
 pub(in crate::excel) mod references;
+pub use fill::Direction;
 
 use super::*;
 use crate::{excel, recovery::digest};
@@ -27,6 +29,11 @@ pub enum Mode {
 pub struct Fill {
     pub rows: usize,
     pub columns: usize,
+    /// Only fill-handle gestures extrapolate. Paste and Ctrl+D/R repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<Direction>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,17 +126,22 @@ impl Clip {
         }
         let destination = Address::parse(at)?;
         destination.offset(rows - 1, cols - 1)?;
+        let drag = self.fill.as_ref().and_then(|f| f.direction);
+        if drag.is_some() && !matches!(mode, Mode::All | Mode::Formulas) {
+            return Err(invalid("directional fill requires formulas or all"));
+        }
         let formulas =
             matches!(mode, Mode::All | Mode::Formulas | Mode::Move) && !self.formulas.is_empty();
         if !formulas && self.fill.is_none() {
             return Ok((rows, cols));
         }
         let mut expressions = HashMap::new();
-        if formulas {
+        let mut pattern = fill::Pattern::default();
+        if formulas || drag.is_some() {
             let start = Address::parse(
                 self.origin
                     .as_deref()
-                    .ok_or_else(|| invalid("missing formula origin"))?,
+                    .ok_or_else(|| invalid("missing clipboard origin"))?,
             )?;
             let source = Rect(start, start.offset(height - 1, width - 1)?);
             for (key, expression) in &self.formulas {
@@ -149,6 +161,10 @@ impl Clip {
                 );
                 expressions.insert(offset, (cell, expr));
             }
+            if let Some(direction) = drag {
+                let target = Rect(destination, destination.offset(rows - 1, cols - 1)?);
+                pattern = fill::Pattern::new(self, direction, source, target, &expressions)?;
+            }
         }
         if mode != Mode::Formats {
             let mut size = 0;
@@ -156,7 +172,7 @@ impl Clip {
             for r in 0..rows {
                 let mut row = Vec::with_capacity(cols);
                 for c in 0..cols {
-                    let pos = (r % height, c % width);
+                    let pos = pattern.source(r, c, height, width);
                     let value = if let Some(&(cell, expr)) = expressions.get(&pos) {
                         let formula = if mode == Mode::Move {
                             expr.to_owned()
@@ -164,6 +180,11 @@ impl Clip {
                             references::translate(expr, cell, destination.offset(r, c)?)?
                         };
                         excel::Value::Formula { formula }
+                    } else if let Some(n) = pattern.number(r, c) {
+                        if !n.is_finite() {
+                            return Err(invalid("numeric fill overflow"));
+                        }
+                        excel::Value::Number(n)
                     } else {
                         self.values[pos.0][pos.1].clone()
                     };
@@ -190,11 +211,11 @@ impl Clip {
             }
             format.ids = (0..rows)
                 .map(|r| {
-                    format.ids[r % height]
-                        .iter()
-                        .copied()
-                        .cycle()
-                        .take(cols)
+                    (0..cols)
+                        .map(|c| {
+                            let (y, x) = pattern.source(r, c, height, width);
+                            format.ids[y][x]
+                        })
                         .collect()
                 })
                 .collect();

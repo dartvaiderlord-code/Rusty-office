@@ -53,6 +53,7 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
     void setSelection(const QRect &rect, QItemSelectionModel::SelectionFlags flags) override;
     void paintEvent(QPaintEvent *event) override;
+    void focusOutEvent(QFocusEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
@@ -81,7 +82,7 @@ public:
     void scrollTo(const QModelIndex &idx, ScrollHint hint = EnsureVisible) override;
     QString origin, shown;
     std::function<void(QString)> startFormula;
-    std::function<void(QRect, QRect)> fill;
+    std::function<void(QRect, QRect, bool)> fill;
     std::function<void(bool, int, int, int)> resizeFinished;
     QRect filterArea;
     QSet<int> filteredColumns;

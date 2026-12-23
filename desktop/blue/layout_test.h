@@ -53,6 +53,54 @@ w:bottom="1134" w:header="567" w:footer="567" w:gutter="0"/></w:sectPr></w:body>
         REQUIRE(zip_close(package) == 0);
     }
 public:
+    static void ribbon(Blue &win) {
+        auto tabs = win.ribbonTabs();
+        auto stack = win.findChild<QStackedWidget *>("tools");
+        REQUIRE(stack && tabs);
+        const auto size = win.QWidget::size();
+        const auto initial = tabs->currentIndex();
+        auto check = [&](const QString &title, const QString &left, const QString &right, const QString &file) {
+            int index = 0;
+            while (index < tabs->count() && tabs->tabText(index) != title)
+                ++index;
+            REQUIRE(index < tabs->count());
+            tabs->setCurrentIndex(index);
+            auto area = qobject_cast<QScrollArea *>(stack->currentWidget());
+            REQUIRE(area);
+            for (int w : {850, 1240, 1600}) {
+                win.resize(w, size.height());
+                QTest::qWait(55);
+                QMap<QString, QRect> rects;
+                for (auto button : area->widget()->findChildren<QToolButton *>("big")) {
+                    REQUIRE(button->isVisible());
+                    const QRect rect(button->mapTo(area->widget(), {}), button->size());
+                    REQUIRE(area->widget()->rect().contains(rect));
+                    for (const auto &other : rects)
+                        REQUIRE(!other.intersects(rect));
+                    rects.insert(button->text(),rect);
+                }
+                REQUIRE(rects.contains(left) && rects.contains(right));
+                const auto a = rects.value(left), b = rects.value(right);
+                qInfo() << "Ribbon row" << title << w << a << b;
+                REQUIRE(a.right() < b.left() && qAbs(a.center().y() - b.center().y()) <= 1);
+                REQUIRE(area->verticalScrollBar()->maximum() == 0);
+                for (auto label : area->findChildren<QLabel *>("groupTitle"))
+                    REQUIRE(label->mapTo(area->viewport(), QPoint(0, label->height())).y()
+                            <= area->viewport()->height());
+                if (w == 1600)
+                    REQUIRE(area->horizontalScrollBar()->maximum() == 0);
+                if (w == 1240) {
+                    REQUIRE(win.grab(QRect(0, 0, win.width(), area->mapTo(&win, QPoint(0, area->height())).y())).save(file));
+                }
+            }
+        };
+        check("Разметка", "Отступы и интервалы", "Табуляция", "blue-layout-ribbon.png");
+        check("Вид", "По ширине", "Одна страница", "blue-view-ribbon.png");
+        tabs->setCurrentIndex(initial);
+        win.resize(size);
+        QTest::qWait(60);
+    }
+
     static void run(Blue &win, const QTemporaryDir &tmp) {
         auto file = tmp.filePath("Пример разметки.docx");
         fixture(file);

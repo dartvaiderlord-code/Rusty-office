@@ -9,7 +9,17 @@ class MarginPreview : public QWidget {
     QRectF page, content;
     qreal pixels = 1;
     int grabSide = -1;
-    int hit(const QPoint &p) const {
+    // A unit, paper or margin change can schedule a repaint after the next
+    // input event. Hit testing and dragging must use the current settings.
+    void updateGeometryForPaper() {
+        pixels=qMin((width()-32)/paper.width(),(height()-32)/paper.height());
+        auto size=paper*pixels;
+        page=QRectF(QPointF((width()-size.width())/2.,(height()-size.height())/2.),size);
+        content=page.adjusted(margins["left"].toDouble()*pixels,margins["top"].toDouble()*pixels,
+                             -margins["right"].toDouble()*pixels,-margins["bottom"].toDouble()*pixels);
+    }
+    int hit(const QPoint &p) {
+        updateGeometryForPaper();
         if (!page.adjusted(-7, -7, 7, 7).contains(p)) return -1;
         const qreal distance[] = {p.x()-content.left(), p.x()-content.right(),
                                   p.y()-content.top(), p.y()-content.bottom()};
@@ -18,6 +28,7 @@ class MarginPreview : public QWidget {
         return -1;
     }
     void drag(const QPoint &p) {
+        updateGeometryForPaper();
         const qreal distance[] = {p.x()-page.left(), page.right()-p.x(), p.y()-page.top(), page.bottom()-p.y()};
         auto extent = grabSide < 2 ? paper.width() : paper.height();
         auto max = extent - margins[sides[grabSide ^ 1]].toDouble() - 1;
@@ -42,11 +53,7 @@ class MarginPreview : public QWidget {
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
-        pixels=qMin((width()-32)/paper.width(),(height()-32)/paper.height());
-        auto size=paper*pixels;
-        page=QRectF(QPointF((width()-size.width())/2.,(height()-size.height())/2.),size);
-        content=page.adjusted(margins["left"].toDouble()*pixels,margins["top"].toDouble()*pixels,
-                             -margins["right"].toDouble()*pixels,-margins["bottom"].toDouble()*pixels);
+        updateGeometryForPaper();
         p.fillRect(rect(), QColor("#e9edf3"));
         p.fillRect(page.translated(2,3), QColor("#ced6e2"));
         p.fillRect(page, QColor("#f6f8fc"));

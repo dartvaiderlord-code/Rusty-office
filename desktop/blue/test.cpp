@@ -1062,6 +1062,7 @@ public:
         win.start({});
         win.resize(1240, 820);
         checkRibbonGeometry(win);
+        LayoutTest::ribbon(win);
         checkTemplate(win);
         LayoutTest::run(win,tmp);
         blueTableTests::run(win, win.edit->document(), tmp);
