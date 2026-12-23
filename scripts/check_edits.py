@@ -374,6 +374,51 @@ def check_sizes(binary, root):
     print("XLSX sparse row heights, grouped widths, hidden spans and unrelated parts OK")
 
 
+def check_fill_handle(binary, root):
+    """Reopen real XLSX packages after dragging through a partial source block."""
+    source, up, left, copied = (root / f"fill-{s}.xlsx" for s in ("input", "up", "left", "copy"))
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Ряды"
+    sheet["A1"] = 2
+    for r, value in ((5, 10), (6, 12)):
+        sheet[f"B{r}"] = value
+        sheet[f"C{r}"] = f"=B{r}*$A$1"
+    sheet["B6"].font = Font(bold=True)
+    sheet["E8"], sheet["F8"] = 10, 12
+    sheet["E9"], sheet["F9"] = "=E8+$A$1", "=F8+$A$1"
+    sheet["E10"], sheet["F10"] = "день", "ночь"
+    sheet["F10"].fill = PatternFill("solid", fgColor="FF174860")
+    book.save(source)
+
+    def drag(src, dest, origin, at, height, width, rows, columns, direction, copy=False):
+        clip = request(binary, src, {"op": "copy_range", "sheet": sheet.title, "at": origin,
+                                     "rows": height, "columns": width})
+        clip["fill"] = {"rows": rows, "columns": columns, "direction": direction, "copy": copy}
+        request(binary, src, {"op": "paste_range", "sheet": sheet.title, "at": at,
+                              "mode": "all", "content": clip}, dest)
+
+    drag(source, up, "B5", "B2", 2, 2, 3, 2, "up")
+    drag(up, left, "E8", "B8", 3, 2, 3, 3, "left")
+    saved = openpyxl.load_workbook(left).active
+    values = openpyxl.load_workbook(left, data_only=True).active
+    assert saved["A1"].value == 2
+    for row, col, amount, text in zip(range(2, 7), "BCDEF", (4, 6, 8, 10, 12),
+                                       ("ночь", "день", "ночь", "день", "ночь")):
+        assert saved[f"B{row}"].value == saved[f"{col}8"].value == amount
+        assert bool(saved[f"B{row}"].font.bold) == (row % 2 == 0)
+        assert saved[f"C{row}"].value == Translator("=B5*$A$1", origin="C5").translate_formula(f"C{row}")
+        assert values[f"C{row}"].value == amount * 2
+        assert saved[f"{col}9"].value == f"={col}8+$A$1"
+        assert values[f"{col}9"].value == amount + 2
+        assert saved[f"{col}10"].value == text
+        assert (saved[f"{col}10"].fill.fgColor.rgb == "FF174860") == (text == "ночь")
+    drag(source, copied, "E8", "B8", 3, 2, 3, 3, "left", copy=True)
+    saved = openpyxl.load_workbook(copied).active
+    assert [c.value for c in saved["B8:F8"][0]] == [12, 10, 12, 10, 12]
+    print("Green fill up and left, partial blocks, numeric series, Ctrl, styles and formula caches OK")
+
+
 def check_sheet_drawing(binary, root):
     source, styled, output = (root / f"{n}.xlsx" for n in ("drawing", "styled", "placed"))
     make_book(source)
@@ -432,4 +477,5 @@ if __name__ == "__main__":
         check_filter(executable, folder)
         check_sort(executable, folder)
         check_sizes(executable, folder)
+        check_fill_handle(executable, folder)
         check_sheet_drawing(executable, folder)
