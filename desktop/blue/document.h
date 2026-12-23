@@ -11,7 +11,8 @@ enum Property {
     KeepTogether,
     WidowControl,
     LinkId,
-    Comment
+    Comment,
+    ComplexProjection
 };
 int level(const QString &style);
 } // namespace paragraph

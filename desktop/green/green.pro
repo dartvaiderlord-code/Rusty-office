@@ -22,3 +22,6 @@ SOURCES += borders.cpp border_dialog.cpp
 HEADERS += borders.h border_dialog.h border_tools.h
 
 HEADERS += data_tools.h
+
+SOURCES += excel_tables.cpp
+HEADERS += excel_tables.h excel_table_dialog.h

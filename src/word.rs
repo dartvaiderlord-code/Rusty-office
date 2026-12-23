@@ -138,8 +138,34 @@ pub struct FormatSpan {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParagraphLayout {
+    pub line: Option<LineHeight>,
+    pub tabs: Option<Vec<TabStop>>,
+    pub mark: Option<Font>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineHeight {
+    ExactPt(f64),
+    MinimumPt(f64),
+    Multiple(f64),
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabStop {
+    pub position_pt: f64,
+    pub align: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Direct paragraph metrics. Does not rewrite runs, drawings or equations.
+    PatchParagraphLayout {
+        paragraph: usize,
+        layout: ParagraphLayout,
+    },
     /// Change margins, paper or orientation in a single-section package.
     PatchPageSetup {
         setup: pages::Setup,
@@ -181,6 +207,13 @@ pub enum Edit {
         format: Option<ParagraphFormat>,
         style: Option<String>,
         page_break: Option<bool>,
+    },
+    /// Replace one equation at its original index, guarded by its projected MathML.
+    PatchEquation {
+        paragraph: usize,
+        index: usize,
+        from_mathml: String,
+        latex: String,
     },
     /// Move an embedded inline picture to a Unicode offset in the edited text.
     PatchPictureMove {
@@ -428,6 +461,7 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
         let mut result = Value::Null;
         match edit {
             Edit::PatchPageSetup { .. }
+            | Edit::PatchParagraphLayout { .. }
             | Edit::PatchStory { .. }
             | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
@@ -437,6 +471,7 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
             | Edit::PatchTableProperties { .. }
             | Edit::PatchPictureSize { .. }
             | Edit::PatchPictureMove { .. }
+            | Edit::PatchEquation { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. } => unreachable!(),
             Edit::Paragraph {
@@ -688,6 +723,86 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
     Ok(results)
 }
 
+// The model writer can emit literal tabs and line feeds inside w:t.
+// Word advances to a tab stop only for w:tab. Limit normalization to text
+// supplied in this batch, leaving unrelated runs and field codes unchanged.
+pub(crate) fn controls(data: &[u8], edits: &[Edit]) -> Result<Option<Vec<u8>>> {
+    use std::{
+        collections::{HashMap, HashSet},
+        io::Cursor,
+    };
+    let mut changed = HashSet::new();
+    let mut include = |text: &String| {
+        if text.contains(['\t', '\n']) {
+            changed.insert(text.clone());
+        }
+    };
+    for edit in edits {
+        match edit {
+            Edit::Paragraph { text, .. }
+            | Edit::ListItem { text, .. }
+            | Edit::AppendRun { text, .. }
+            | Edit::SetCell { text, .. }
+            | Edit::Insert { text, .. }
+            | Edit::NewPage { text } => include(text),
+            Edit::Table { rows, .. } => rows.iter().flatten().for_each(&mut include),
+            _ => (),
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    const PART: &str = "word/document.xml";
+    let mut zip = zip::ZipArchive::new(Cursor::new(data))?;
+    let xml = package::xml(&mut zip, PART, 32 << 20)?;
+    let dom = roxmltree::Document::parse(&xml)?;
+    let ns = namespaces::WORD.1;
+    let mut pos = 0;
+    let mut result = String::new();
+    for node in dom.descendants().filter(|n| n.has_tag_name((ns, "t"))) {
+        let text = node.text().unwrap_or_default();
+        if !changed.contains(text)
+            || node.children().count() != 1
+            || node.attributes().any(|a| a.name() != "space")
+            || !node.parent().is_some_and(|p| {
+                p.has_tag_name((ns, "r")) && p.lookup_namespace_uri(Some("w")) == Some(ns)
+            })
+        {
+            continue;
+        }
+        result.push_str(&xml[pos..node.range().start]);
+        let mut start = 0;
+        for (i, c) in text
+            .match_indices(['\t', '\n'])
+            .chain(std::iter::once((text.len(), "")))
+        {
+            if i > start {
+                result.push_str(r#"<w:t xml:space="preserve">"#);
+                result.push_str(&quick_xml::escape::escape(&text[start..i]));
+                result.push_str("</w:t>");
+            }
+            result.push_str(match c {
+                "\t" => "<w:tab/>",
+                "\n" => "<w:br/>",
+                _ => "",
+            });
+            if result.len() > 32 << 20 {
+                return Err(invalid("Word text expansion exceeds the XML limit"));
+            }
+            start = i + c.len();
+        }
+        pos = node.range().end;
+    }
+    if pos == 0 {
+        return Ok(None);
+    }
+    result.push_str(&xml[pos..]);
+    if result.len() > 32 << 20 {
+        return Err(invalid("Word text expansion exceeds the XML limit"));
+    }
+    package::patch(data, HashMap::from([(PART.into(), result)])).map(Some)
+}
+
 pub fn paragraphs(doc: &Document, start: usize, count: usize) -> Result<Value> {
     if count > 10_000 {
         return Err(invalid("paragraph window too large"));
@@ -788,6 +903,9 @@ pub(crate) fn append(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Optio
             return Err(invalid("Strict Word append requires plain paragraphs"));
         }
         let mut item = Document::detached_text_paragraph(text);
+        if text.contains(['\t', '\n']) {
+            item.runs = vec![clipboard::text_run(text)];
+        }
         decorate(
             &mut rdocx::Paragraph::detached(&mut item),
             style,

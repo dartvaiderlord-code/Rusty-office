@@ -63,6 +63,8 @@ void apply(QTextTable *table, const Obj &style) {
         const auto fill = rowColor(style, r);
         for (int c = 0; c < table->columns(); ++c) {
             auto cell = table->cellAt(r, c);
+            if (cell.row() != r || cell.column() != c)
+                continue;
             auto fmt = cell.format();
             if (fmt.background() != QBrush(fill)) {
                 fmt.setBackground(fill);

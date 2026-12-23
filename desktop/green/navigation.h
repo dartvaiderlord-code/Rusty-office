@@ -191,7 +191,7 @@ public:
                 bool valid = false;
                 const double number = raw.toDouble(&valid);
                 if (valid) {
-                    const auto fmt = sheet.format(entry.at.y(), column);
+                    const auto fmt = sheet.displayedFormat(entry.at.y(), column);
                     label = NumberFormat::display(number, fmt, sheet.layout["date1904"].toBool());
                     if (label.isEmpty())
                         label = raw;

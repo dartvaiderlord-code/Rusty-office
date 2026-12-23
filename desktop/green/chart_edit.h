@@ -52,7 +52,11 @@ inline Obj edit(QWidget *parent, Worker &worker, const QString &sheet, const QSt
 
     auto select = [&](int n) {
         const bool insert = n == 0;
-        bool supported = insert || charts[n - 1].problem.isEmpty();
+        const bool scatter = !insert && charts[n - 1].type == Chart::Scatter;
+        const bool supported = insert || (!scatter && charts[n - 1].problem.isEmpty());
+        kind->setEnabled(supported);
+        title->setEnabled(supported);
+        source->setEnabled(supported);
         anchor->setEnabled(insert);
         remove->setVisible(!insert);
         remove->setEnabled(supported);
@@ -61,7 +65,9 @@ inline Obj edit(QWidget *parent, Worker &worker, const QString &sheet, const QSt
         title->setText(insert ? QString() : charts[n - 1].title);
         kind->setCurrentIndex(insert ? 0 : qMax(0, int(charts[n - 1].type) - 1));
         source->setText(range);
-        if (!supported)
+        if (scatter)
+            note->setText("Точечная диаграмма доступна для просмотра через «Вид → Диаграммы».");
+        else if (!supported)
             note->setText(charts[n - 1].problem);
         else if (insert)
             note->setText(charts.size() >= 32 ? "На листе уже 32 диаграммы." : "");

@@ -672,6 +672,16 @@ pub(in crate::excel) fn snapshot_import(
     Some(xml)
 }
 
+pub(super) fn has_total(data: Node<'_, '_>) -> bool {
+    data.descendants()
+        .filter(|n| n.has_tag_name("f"))
+        .filter_map(|n| n.text())
+        .any(|expression| {
+            let formula = expression.to_ascii_uppercase();
+            formula.contains("SUBTOTAL") || formula.contains("AGGREGATE")
+        })
+}
+
 // A total on a different sheet can refer to this filter. In addition to
 // updating live scalar results, request a host pass for extended formulas.
 fn needs_recalculation(
@@ -679,15 +689,6 @@ fn needs_recalculation(
     sheet: &str,
     data: Node<'_, '_>,
 ) -> Result<bool> {
-    fn has_total(data: Node<'_, '_>) -> bool {
-        data.descendants()
-            .filter(|n| n.has_tag_name("f"))
-            .filter_map(|n| n.text())
-            .any(|expression| {
-                let formula = expression.to_ascii_uppercase();
-                formula.contains("SUBTOTAL") || formula.contains("AGGREGATE")
-            })
-    }
     if has_total(data) {
         return Ok(true);
     }
@@ -785,4 +786,45 @@ pub(super) fn apply(
     Document::parse(&result)?;
     Document::parse(&workbook)?;
     Ok((result, workbook))
+}
+
+// A table AutoFilter belongs to xl/tables/*.xml. Its rows remain in the
+// worksheet, and there is no worksheet _FilterDatabase name to rewrite.
+pub(super) fn apply_table(
+    zip: &mut package::Archive<'_>,
+    sheet_name: &str,
+    sheet: Node<'_, '_>,
+    table: Node<'_, '_>,
+    filters: &[Filter],
+) -> Result<(String, String)> {
+    let data = require(sheet, "sheetData")?;
+    let filter = require(table, "autoFilter")?;
+    if table.default_namespace() != table.tag_name().namespace()
+        || data.default_namespace() != sheet.tag_name().namespace()
+        || table
+            .children()
+            .filter(|n| n.has_tag_name("autoFilter"))
+            .count()
+            != 1
+        || needs_recalculation(zip, sheet_name, data)?
+    {
+        return Err(unsupported());
+    }
+    let old = state(filter)?;
+    let area = old.rect;
+    validate(area, filters)?;
+    let shared = strings(zip)?;
+    let managed = managed_rows(Some(old), data, &shared)?;
+    let hidden = excluded(data, area, filters, &shared)?;
+    let mut edits = Vec::new();
+    let manual = adjust_rows(data, &managed, &hidden, &mut edits)?;
+    mode(sheet, !filters.is_empty(), &mut edits)?;
+    let worksheet = splice(sheet.document().input_text(), edits)?;
+    let tag = filter_xml(area, filters, &hidden, &manual);
+    let result = splice(table.document().input_text(), vec![(filter.range(), tag)])?;
+    if worksheet.len() > 32 << 20 || result.len() > 8 << 20 {
+        return Err(unsupported());
+    }
+    Document::parse(&worksheet)?;
+    Ok((worksheet, result))
 }

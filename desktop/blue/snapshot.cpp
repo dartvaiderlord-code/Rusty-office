@@ -1,4 +1,6 @@
 #include "document.h"
+#include "paragraphlayout.h"
+#include "equation.h"
 #include "tableproperties.h"
 
 // A table has one source index, while each of its simple cells can be edited
@@ -7,6 +9,7 @@
 WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
     auto add = [this](QTextBlock block, Block b) {
         b.paragraph = block.blockFormat();
+        b.multiple |= b.paragraph.boolProperty(paragraph::ComplexProjection);
         b.defaultFont = block.charFormat();
         b.links = wordLinks(block);
         b.comments = wordComments(block);
@@ -32,6 +35,8 @@ WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
             for (int i = 0; i < table->rows(); ++i)
                 for (int j = 0; j < table->columns(); ++j) {
                     auto cell = table->cellAt(i, j);
+                    if (cell.row() != i || cell.column() != j)
+                        continue;
                     Block b;
                     b.table = tables.size() - 1;
                     b.index = table->format().property(paragraph::Source).toInt() - 1;
@@ -142,6 +147,42 @@ bool spansFor(const Block &a, const Block &b, bool textChanged, Array &spans) {
             left = 0;
         }
     }
+    return true;
+}
+
+// A replacement is identified by its original paragraph and the ordinal
+// of the object in that paragraph. Preserve adjacent text and sibling OMML.
+bool equationChanges(const Block &before, Block &now, Array &edits) {
+    int index = 0, next = 0;
+    for (int i = 0; i < before.formats.size(); ++i) {
+        const auto &old = before.formats.at(i);
+        if (!equations::isEquation(old))
+            continue;
+        while (next < now.formats.size() && !equations::isEquation(now.formats.at(next)))
+            ++next;
+        if (next == now.formats.size() || before.pieces.at(i) != now.pieces.at(next))
+            return false;
+        const auto &piece = before.pieces.at(i);
+        const auto &replacement = now.formats.at(next);
+        if (old != replacement) {
+            if (piece != QString(QChar::ObjectReplacementCharacter) || before.index < 0 ||
+                before.row >= 0 || replacement.boolProperty(equations::Limited))
+                return false;
+            const auto latex = replacement.stringProperty(equations::Source);
+            const auto previous = old.stringProperty(equations::MathML);
+            if (previous.isEmpty() || latex.isEmpty() ||
+                previous == replacement.stringProperty(equations::MathML))
+                return false;
+            edits.append(Obj{{"op", "patch_equation"}, {"paragraph", before.index},
+                             {"index", index}, {"from_mathml", previous}, {"latex", latex}});
+            now.formats[next] = old;
+        }
+        index += piece.count(QChar::ObjectReplacementCharacter);
+        ++next;
+    }
+    for (; next < now.formats.size(); ++next)
+        if (equations::isEquation(now.formats.at(next)))
+            return false;
     return true;
 }
 
@@ -279,7 +320,8 @@ bool compare(const Block &a, const Block &b, Array &edits, const QTextCharFormat
         return false;
     if (expected != b.cell)
         return false;
-    if (a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces &&
+    const bool mark = a.pieces.isEmpty() && b.pieces.isEmpty() && a.defaultFont != b.defaultFont;
+    if (!mark && a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces &&
         a.comments == b.comments)
         return true;
     if (a.index < 0 || a.multiple)
@@ -308,7 +350,8 @@ bool compare(const Block &a, const Block &b, Array &edits, const QTextCharFormat
                 if (old.contains(QChar::ObjectReplacementCharacter) ||
                     now.contains(QChar::ObjectReplacementCharacter)) {
                     // Segment boundaries prevent text crossing a drawing in XML.
-                    if (old != now || !a.formats.at(i).isImageFormat() ||
+                    if (old != now || (!a.formats.at(i).isImageFormat() &&
+                                       !equations::isEquation(a.formats.at(i))) ||
                         old.count(QChar::ObjectReplacementCharacter) != old.size())
                         return false;
                     continue;
@@ -333,8 +376,39 @@ bool compare(const Block &a, const Block &b, Array &edits, const QTextCharFormat
     Obj options;
     if (!spans.isEmpty())
         options["spans"] = spans;
-    if (a.paragraph != b.paragraph) {
+    if (a.paragraph != b.paragraph || mark) {
         auto props = changed(paragraphInfo(a.paragraph), paragraphInfo(b.paragraph));
+        Obj layout;
+        if (mark && !cell)
+            layout["mark"] = fontInfo(b.defaultFont);
+        if (paragraph::line(a.paragraph) != paragraph::line(b.paragraph)) {
+            if (!cell) {
+                props.remove("line_spacing");
+                layout["line"] = paragraph::line(b.paragraph);
+            } else if (!paragraph::line(b.paragraph).contains("multiple"))
+                return false;
+        }
+        if (paragraph::tabs(a.paragraph) != paragraph::tabs(b.paragraph)) {
+            if (cell)
+                return false;
+            // Direct removal alone would expose inherited style tabs again.
+            QMap<int,Obj> positions;
+            for (auto v : paragraph::tabs(a.paragraph)) {
+                auto old = v.toObject();
+                old["align"] = "clear";
+                positions[qRound(old["position_pt"].toDouble()*20.)] = old;
+            }
+            for (auto v : paragraph::tabs(b.paragraph)) {
+                auto tab = v.toObject();
+                positions[qRound(tab["position_pt"].toDouble()*20.)] = tab;
+            }
+            Array stops;
+            for (const auto &tab : positions)
+                stops.append(tab);
+            layout["tabs"] = stops;
+        }
+        if (!layout.isEmpty())
+            edits.append(paragraph::patch(a.index, layout));
         if (!props.isEmpty())
             options["format"] = props;
         auto style = b.paragraph.stringProperty(paragraph::Style);
@@ -397,7 +471,8 @@ std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
     QMap<int, blueTable::Properties> changed;
     for (int i = 0; i < tables.size(); ++i) {
         const auto &before = tables.at(i), &after = next.tables.at(i);
-        if (before == after)
+        if (before == after || (setup != next.setup &&
+                               blueTable::Properties(before).frame(before, next.setup) == after))
             continue;
         int index = before.intProperty(paragraph::Source) - 1;
         if (index < 0)
@@ -423,7 +498,7 @@ std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
             properties.append(blueTable::propertiesPatch(index, delta));
         else if (!restyle && current.value() != old.value())
             return {};
-        if (current.frame(expected) != after)
+        if (current.frame(expected, next.setup) != after)
             return {};
         changed.insert(i, current);
     }
@@ -437,7 +512,8 @@ std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
         if (props != changed.cend()) {
             auto style = blueTable::style(next.tables.at(a.table));
             auto fallback = blueTable::borderLine(style.value("border").toString("9AACC4"));
-            expected = props->cell(expected, a.row, a.column, grids.at(a.table), fallback);
+            expected = props->cell(expected, a.row, a.column, grids.at(a.table), fallback,
+                                   next.tables.at(a.table).borderCollapse());
         }
         if (movedInUnchangedText(a, b)) {
             auto from = a, to = b;
@@ -446,7 +522,8 @@ std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
                 return {};
         } else if (a.formats != b.formats && a.pieces.contains(QString(QChar::ObjectReplacementCharacter))) {
             auto adjusted = b;
-            if (!pictureSizes(a, adjusted, edits) || !compare(a, adjusted, edits, expected))
+            if (!equationChanges(a, adjusted, edits) || !pictureSizes(a, adjusted, edits) ||
+                !compare(a, adjusted, edits, expected))
                 return {};
         } else if (!compare(a, b, edits, expected)) {
             return {};

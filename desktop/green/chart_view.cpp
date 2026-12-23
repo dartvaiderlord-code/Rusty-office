@@ -19,9 +19,220 @@ void text(QPainter &p, QRect rect, const QString &label, int flags = Qt::AlignCe
                p.fontMetrics().elidedText(label, Qt::ElideRight, qMax(0, rect.width())));
 }
 
+// Both axes of a scatter chart are numeric. Use extra precision for the
+// span, including opposite signs near the limits of a double.
+struct Scale {
+    long double lo = 0, hi = 1, step = 1, start = 0;
+    bool reversed = false;
+
+    bool configure(double minimum, double maximum, const Axis &options, int ticks) {
+        const bool fixedLo = std::isfinite(options.minimum), fixedHi = std::isfinite(options.maximum);
+        lo = fixedLo ? options.minimum : minimum;
+        hi = fixedHi ? options.maximum : maximum;
+        reversed = options.reverse;
+        if (hi <= lo) {
+            if (fixedHi && fixedLo)
+                return false;
+            const auto center = fixedHi ? hi : lo;
+            const auto delta = center == 0 ? 1.L : std::abs(center * .1L);
+            if (!fixedLo)
+                lo = center - delta;
+            if (!fixedHi)
+                hi = center + delta;
+        }
+        const auto span = hi - lo;
+        if (!(span > 0) || !std::isfinite(span))
+            return false;
+        const auto raw = span / ticks;
+        const auto power = std::pow(10.L, std::floor(std::log10(raw)));
+        if (!power || !std::isfinite(power))
+            return false;
+        const auto base = raw / power;
+        step = power * (base <= 1 ? 1 : base <= 2 ? 2 : base <= 2.5 ? 2.5 : base <= 5 ? 5 : 10);
+        if (std::isfinite(options.major) && options.major > 0 && options.major <= span * 2 &&
+            span / options.major <= ticks * 1.5)
+            step = options.major;
+        if (!fixedLo)
+            lo = std::floor((lo - (lo == 0 ? 0 : span * .025L)) / step) * step;
+        if (!fixedHi)
+            hi = std::ceil((hi + (hi == 0 ? 0 : span * .025L)) / step) * step;
+        start = (fixedLo ? lo : std::round(lo / step) * step);
+        return hi > lo && std::isfinite(hi - lo);
+    }
+
+    double ratio(long double value) const {
+        auto fraction = (value - lo) / (hi - lo);
+        return double(reversed ? 1 - fraction : fraction);
+    }
+};
+
+void marker(QPainter &p, const Series &s, QPointF at, QColor ink, bool legend = false) {
+    if (s.marker == "none")
+        return;
+    if (s.markerColor.isValid())
+        ink = s.markerColor;
+    const auto r = legend ? qMin(7., s.markerSize * .5) : s.markerSize * .5;
+    p.setBrush(ink);
+    p.setPen(Qt::NoPen);
+    const auto x = at.x(), y = at.y();
+    if (s.marker == "square")
+        p.drawRect(QRectF(x - r, y - r, 2 * r, 2 * r));
+    else if (s.marker == "diamond")
+        p.drawPolygon(QPolygonF() << QPointF(x, y - r) << QPointF(x + r, y)
+                                  << QPointF(x, y + r) << QPointF(x - r, y));
+    else if (s.marker == "triangle")
+        p.drawPolygon(QPolygonF() << QPointF(x, y - r) << QPointF(x + r, y + r) << QPointF(x - r, y + r));
+    else if (s.marker == "plus" || s.marker == "x" || s.marker == "star" || s.marker == "dash") {
+        p.setPen(QPen(ink, 1.7));
+        if (s.marker != "x") {
+            p.drawLine(QPointF(x - r, y), QPointF(x + r, y));
+            if (s.marker != "dash")
+                p.drawLine(QPointF(x, y - r), QPointF(x, y + r));
+        }
+        if (s.marker == "x" || s.marker == "star") {
+            p.drawLine(QPointF(x - r, y - r), QPointF(x + r, y + r));
+            p.drawLine(QPointF(x - r, y + r), QPointF(x + r, y - r));
+        }
+    } else
+        p.drawEllipse(at, r, r);
+}
+
+struct ScatterPlot {
+    QRectF plot;
+    Scale x, y;
+    bool valid = false;
+
+    ScatterPlot(const Chart &chart, QRect bounds) {
+        const int right = qMin(200, bounds.width() / 4) + 32;
+        plot = bounds.adjusted(98, 62, -right, -70);
+        if (plot.isEmpty())
+            return;
+        double xmin = qInf(), xmax = -qInf(), ymin = qInf(), ymax = -qInf();
+        for (const auto &s : chart.series)
+            for (int i = 0; i < qMin(s.xValues.size(), s.values.size()); ++i) {
+                if (!std::isfinite(s.xValues[i]) || !std::isfinite(s.values[i]))
+                    continue;
+                xmin = qMin(xmin, s.xValues[i]);
+                xmax = qMax(xmax, s.xValues[i]);
+                ymin = qMin(ymin, s.values[i]);
+                ymax = qMax(ymax, s.values[i]);
+            }
+        valid = std::isfinite(xmin) && x.configure(xmin, xmax, chart.xAxis, qBound(2, int(plot.width() / 76), 10))
+                                    && y.configure(ymin, ymax, chart.yAxis, qBound(2, int(plot.height() / 46), 10));
+    }
+
+    QPointF point(const Series &s, int i) const {
+        return {plot.left() + x.ratio(s.xValues[i]) * plot.width(),
+                plot.bottom() - y.ratio(s.values[i]) * plot.height()};
+    }
+
+    void ticks(QPainter &p, const Scale &axis, bool across) const {
+        for (int i = 0; i <= 24; ++i) {
+            auto value = axis.start + i * axis.step;
+            if (value > axis.hi + axis.step * 1e-8L)
+                break;
+            if (std::abs(value) < axis.step * 1e-8L)
+                value = 0;
+            const double f = axis.ratio(value);
+            p.setPen(QPen(QColor(value == 0 ? "#8294aa" : "#dce3ed"), 1));
+            const auto label = number(double(value));
+            if (across) {
+                int pos = qRound(plot.left() + plot.width() * f);
+                p.drawLine(QPointF(pos, plot.top()), QPointF(pos, plot.bottom()));
+                const double spacing = plot.width() * double(axis.step / (axis.hi - axis.lo));
+                const int width = int(qBound(24., spacing, 96.));
+                text(p, QRect(pos - width / 2, int(plot.bottom() + 6), width, 23), label);
+            } else {
+                int pos = qRound(plot.bottom() - plot.height() * f);
+                p.drawLine(QPointF(plot.left(), pos), QPointF(plot.right(), pos));
+                text(p, QRect(23, pos - 11, int(plot.left()) - 31, 22), label, Qt::AlignRight | Qt::AlignVCenter);
+            }
+        }
+    }
+
+    void draw(QPainter &p, const Chart &chart) const {
+        if (!valid) {
+            text(p, plot.toRect(), "Проверьте границы числовых осей.");
+            return;
+        }
+        ticks(p, x, true);
+        ticks(p, y, false);
+        text(p, QRect(int(plot.left()), int(plot.bottom() + 33), int(plot.width()), 26),
+             chart.categoriesTitle.isEmpty() ? "X" : chart.categoriesTitle);
+        p.save();
+        p.translate(0, plot.bottom());
+        p.rotate(-90);
+        text(p, QRect(0, 1, int(plot.height()), 22), chart.valuesTitle.isEmpty() ? "Y" : chart.valuesTitle);
+        p.restore();
+        p.save();
+        for (int j = 0; j < chart.series.size(); ++j) {
+            const auto &s = chart.series[j];
+            const QColor ink = s.color.isValid() ? s.color : color(j);
+            const int count = qMin(s.xValues.size(), s.values.size());
+            if (s.connected) {
+                p.save();
+                p.setClipRect(plot, Qt::IntersectClip);
+                p.setPen(QPen(ink, s.lineWidth, Qt::SolidLine, Qt::RoundCap));
+                bool linked = false;
+                QPointF prev;
+                for (int i = 0; i < count; ++i) {
+                    const auto pos = point(s, i);
+                    if (!std::isfinite(pos.x()) || !std::isfinite(pos.y())) {
+                        linked = false;
+                        continue;
+                    }
+                    if (linked)
+                        p.drawLine(prev, pos);
+                    prev = pos;
+                    linked = true;
+                }
+                p.restore();
+            }
+            if (s.marker != "none")
+                for (int i = 0; i < count; ++i) {
+                    auto pos = point(s, i);
+                    if (std::isfinite(pos.x()) && std::isfinite(pos.y()) && plot.contains(pos))
+                        marker(p, s, pos, ink);
+                }
+        }
+        p.restore();
+    }
+
+    QString tooltip(const Chart &chart, QPoint mouse) const {
+        if (!valid)
+            return {};
+        double nearest = 14;
+        QString label;
+        for (const auto &s : chart.series)
+            for (int i = 0; i < qMin(s.xValues.size(), s.values.size()); ++i) {
+                auto pos = point(s, i);
+                const auto distance = QLineF(mouse, pos).length();
+                if (distance < nearest && plot.contains(pos)) {
+                    nearest = distance;
+                    const QLocale ru(QLocale::Russian);
+                    label = QString("%1\nX = %2\nY = %3").arg(s.name,
+                        ru.toString(s.xValues[i], 'g', 15), ru.toString(s.values[i], 'g', 15));
+                }
+            }
+        return label;
+    }
+};
+
 class Canvas : public QWidget {
 public:
     Chart chart;
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ToolTip && chart.type == Chart::Scatter && chart.problem.isEmpty()) {
+            auto help = static_cast<QHelpEvent *>(event);
+            const auto label = ScatterPlot(chart, rect()).tooltip(chart, help->pos());
+            if (!label.isEmpty())
+                QToolTip::showText(help->globalPos(), Qt::convertFromPlainText(label), this);
+            else
+                QToolTip::hideText();
+            return true;
+        }
+        return QWidget::event(event);
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         paint(p, rect(), chart);
@@ -38,13 +249,21 @@ public:
         endResetModel();
     }
     int rowCount(const QModelIndex &p = {}) const override { return p.isValid() ? 0 : chart.count(); }
-    int columnCount(const QModelIndex &p = {}) const override { return p.isValid() ? 0 : chart.series.size() + 1; }
+    int columnCount(const QModelIndex &p = {}) const override {
+        return p.isValid() ? 0 : chart.type == Chart::Scatter ? 2 * chart.series.size() : chart.series.size() + 1;
+    }
     QVariant data(const QModelIndex &idx, int role) const override {
         if (!idx.isValid() || role != Qt::DisplayRole)
             return {};
-        if (idx.column() == 0)
-            return chart.label(idx.row());
-        double value = chart.series[idx.column() - 1].values.value(idx.row(), qQNaN());
+        double value;
+        if (chart.type == Chart::Scatter) {
+            const auto &s = chart.series[idx.column() / 2];
+            value = (idx.column() % 2 ? s.values : s.xValues).value(idx.row(), qQNaN());
+        } else {
+            if (idx.column() == 0)
+                return chart.label(idx.row());
+            value = chart.series[idx.column() - 1].values.value(idx.row(), qQNaN());
+        }
         return std::isfinite(value) ? QLocale(QLocale::Russian).toString(value, 'g', 15) : QString();
     }
     QVariant headerData(int i, Qt::Orientation o, int role) const override {
@@ -52,6 +271,8 @@ public:
             return {};
         if (o == Qt::Vertical)
             return i + 1;
+        if (chart.type == Chart::Scatter)
+            return chart.series.value(i / 2).name + (i % 2 ? " · Y" : " · X");
         return i == 0 ? QString("Категория") : chart.series.value(i - 1).name;
     }
 };
@@ -83,13 +304,25 @@ void paint(QPainter &p, QRect bounds, const Chart &chart) {
     const int shown = qMin(entries, (bounds.height() - 96) / 26);
     for (int i = 0; i < shown; ++i) {
         int y = 62 + i * 26;
-        p.fillRect(legendLeft + 6, y + 6, 12, 12, ink(i));
+        if (chart.type == Chart::Scatter) {
+            const auto &s = chart.series[i];
+            if (s.connected) {
+                p.setPen(QPen(ink(i), qMin(4., s.lineWidth)));
+                p.drawLine(legendLeft + 1, y + 12, legendLeft + 23, y + 12);
+            }
+            marker(p, s, QPointF(legendLeft + 12, y + 12), ink(i), true);
+        } else
+            p.fillRect(legendLeft + 6, y + 6, 12, 12, ink(i));
         text(p, QRect(legendLeft + 25, y, legendWidth - 32, 24),
              pie ? chart.label(i) : chart.series[i].name, Qt::AlignLeft | Qt::AlignVCenter);
     }
     if (shown < entries)
         text(p, QRect(legendLeft, 62 + shown * 26, legendWidth, 24), QString("Ещё %1").arg(entries - shown));
 
+    if (chart.type == Chart::Scatter) {
+        ScatterPlot(chart, bounds).draw(p, chart);
+        return;
+    }
     double scale = 0;
     bool positive = false, negative = false;
     for (const auto &s : chart.series)
@@ -221,6 +454,7 @@ void show(QWidget *parent, Worker &worker, const QString &sheet) {
     }
     QDialog dialog(parent);
     dialog.setWindowTitle("Диаграммы — " + sheet);
+    dialog.setObjectName("chartViewer");
     dialog.resize(850, 560);
     auto layout = new QVBoxLayout(&dialog);
     auto picker = new QComboBox;
@@ -229,9 +463,13 @@ void show(QWidget *parent, Worker &worker, const QString &sheet) {
     for (const auto &chart : charts)
         picker->addItem(chart.title);
     layout->addWidget(picker);
+    if (charts.size() == 1)
+        picker->hide();
     auto tabs = new QTabWidget;
     auto canvas = new Canvas;
     auto table = new QTableView;
+    canvas->setObjectName("chartCanvas");
+    table->setObjectName("chartValues");
     Data data;
     table->setModel(&data);
     table->horizontalHeader()->setDefaultSectionSize(155);
@@ -239,7 +477,7 @@ void show(QWidget *parent, Worker &worker, const QString &sheet) {
     tabs->addTab(canvas, "Диаграмма");
     tabs->addTab(table, "Данные");
     layout->addWidget(tabs, 1);
-    auto notice = new QLabel("Часть значений взята из сохранённого кеша диаграммы и может устареть.");
+    auto notice = new QLabel;
     notice->setWordWrap(true);
     layout->addWidget(notice);
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
@@ -251,7 +489,15 @@ void show(QWidget *parent, Worker &worker, const QString &sheet) {
         canvas->chart = charts[i];
         canvas->update();
         data.load(charts[i]);
-        notice->setVisible(charts[i].cached);
+        QStringList notes;
+        if (charts[i].cached)
+            notes << "Часть значений взята из сохранённого кеша диаграммы и может устареть.";
+        if (charts[i].straightApproximation)
+            notes << "Сглаженные линии показаны прямыми отрезками.";
+        if (charts[i].type == Chart::Scatter && charts[i].problem.isEmpty() && notes.isEmpty())
+            notes << "Наведите указатель на точку, чтобы увидеть её координаты X и Y.";
+        notice->setText(notes.join(" "));
+        notice->setVisible(!notes.isEmpty());
     };
     QObject::connect(picker, QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog, select);
     select(0);

@@ -1,5 +1,6 @@
 #include "document.h"
-#include "tableproperties.h"
+#include "paragraphlayout.h"
+#include "tableimport.h"
 #include "equation.h"
 #include "wordstyles.h"
 #include "office.h"
@@ -19,7 +20,11 @@ void setDocumentPage(QTextDocument *document, const Obj &setup) {
     frame.setRightMargin(margins["right"].toDouble(20) * scale);
     frame.setTopMargin(margins["top"].toDouble(20) * scale);
     frame.setBottomMargin(margins["bottom"].toDouble(20) * scale);
+    QTextCursor action(document);
+    action.beginEditBlock();
     root->setFrameFormat(frame);
+    blueTable::reflow(document);
+    action.endEditBlock();
 }
 static Obj sectionPage(const Obj &section) {
     double width = section["width_mm"].toDouble(210);
@@ -279,9 +284,12 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
     auto lists = numbering(zip.part("word/numbering.xml", 4 << 20));
     InlinePictures pictures(zip, data.images);
     const WordStyles styles(zip);
+    data.info["tab_pt"] = styles.defaultTabPt();
     int count = data.info["paragraphs"].toInt(), p = 0, t = 0;
     Array tableStyles, tableProperties;
+    std::optional<blueTable::Reader> tables;
     if (data.info["tables"].toInt() > 0) {
+        tables.emplace(zip, styles);
         try {
             tableStyles = engine.request({{"op", "table_styles"}}).toArray();
         } catch (const QString &) {
@@ -302,20 +310,28 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
             continue;
         if (stream.name() == "tbl") {
             auto rows = engine.request({{"op", "table"}, {"index", t++}});
-            auto details = styles.table(stream, rows.toArray());
-            Obj table{{"table", rows}, {"cells", details}};
-            if (t <= tableStyles.size() && tableStyles.at(t - 1).isObject())
-                table["table_style"] = tableStyles.at(t - 1);
-            if (t <= tableProperties.size() && tableProperties.at(t - 1).isObject())
-                table["table_properties"] = tableProperties.at(t - 1);
-            data.blocks.append(table);
+            if (!tables)
+                throw QString("Не удалось сопоставить таблицу с документом.");
+            auto table = tables->read(stream, rows.toArray(), tableStyles.at(t - 1).toObject(),
+                                      tableProperties.at(t - 1).toObject());
+            if (!table.isEmpty()) {
+                table["source_index"] = t;
+                data.blocks.append(table);
+            }
         } else if (stream.name() == "p" && p < count) {
             if (p % 10000 == 0)
                 paragraphs = engine.request({{"op", "paragraphs"}, {"start", p}, {"count", 10000}}).toArray();
             auto para = paragraphs.at(p++ % 10000).toObject();
             Array placements;
             auto layout = styles.read(stream, para["text"].toString(), [&](QXmlStreamReader &xml, int at) {
+                const auto order = double(xml.characterOffset());
+                const auto before = placements.size();
                 pictures.read(xml, at, placements);
+                if (placements.size() > before) {
+                    auto picture = placements.last().toObject();
+                    picture["order"] = order;
+                    placements[before] = picture;
+                }
             });
             if (!layout.isEmpty()) {
                 auto props = layout["format"].toObject();
@@ -329,7 +345,26 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
                     para["page_break_before"] = props.value("page_break_before");
                 if (props.contains("list") && props["list"] != "0")
                     para["numbered"] = lists.value(props.value("list").toString());
-                if (para["equations"].toArray().isEmpty()) {
+                auto equations = para["equations"].toArray();
+                const auto offsets = layout["math_offsets"].toArray();
+                if (equations.size() == offsets.size()) {
+                    for (int i = 0; i < equations.size(); ++i) {
+                        auto equation = equations.at(i).toObject();
+                        equation["offset_utf16"] = offsets.at(i);
+                        equation["order"] = layout["math_order"].toArray().at(i);
+                        equations[i] = equation;
+                    }
+                    if (!equations.isEmpty() && layout["text"].toString().trimmed().isEmpty() &&
+                        placements.isEmpty() && !props.contains("align")) {
+                        auto alignment = equations.first().toObject()["display_alignment"].toString();
+                        for (const auto &item : equations)
+                            if (item.toObject()["display_alignment"].toString() != alignment)
+                                alignment.clear();
+                        if (!alignment.isEmpty())
+                            para["alignment"] = alignment;
+                    }
+                    para["equations"] = equations;
+                    para["layout_objects"] = true;
                     para["text"] = layout.value("text");
                     para["runs"] = layout.value("runs");
                     para["comments"] = layout.value("comments");
@@ -378,6 +413,10 @@ QTextCharFormat character(Obj run) {
         f.setFontFamily(run["family"].toString());
     if (run["points"].isDouble())
         f.setFontPointSize(qBound(1., run["points"].toDouble(), 500.));
+    if (run["tracking_pt"].isDouble()) {
+        f.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+        f.setFontLetterSpacing(run["tracking_pt"].toDouble() / .75);
+    }
     if (run["bold"].isBool())
         f.setFontWeight(run["bold"].toBool() ? QFont::Bold : QFont::Normal);
     f.setFontItalic(run["italic"].toBool());
@@ -403,6 +442,9 @@ QTextCharFormat character(Obj run) {
 void displayWord(QTextDocument *doc, const WordData &data) {
     doc->setUndoRedoEnabled(false);
     doc->clear();
+    auto options = doc->defaultTextOption();
+    options.setTabStopDistance(data.info["tab_pt"].toDouble(36.) / .75);
+    doc->setDefaultTextOption(options);
     auto page = data.info.contains("page") ? data.info["page"].toObject() : sectionPage({});
     for (QString key : {"header", "footer"})
         page[key] = data.info.value(key).toString();
@@ -418,55 +460,24 @@ void displayWord(QTextDocument *doc, const WordData &data) {
     bool next = false;
     int tableIndex = 0;
     QTextList *list = nullptr;
-    for (auto entry : data.blocks) {
-        auto block = entry.toObject();
+    bool previousBreak = false;
+    for (int bi = 0; bi < data.blocks.size(); ++bi) {
+        const auto block = data.blocks.at(bi).toObject();
         if (block.contains("table")) {
-            auto rows = block["table"].toArray();
-            auto style = tableStyle();
-            style.setProperty(paragraph::Source, ++tableIndex);
-            if (rows.isEmpty() || rows.first().toArray().isEmpty())
-                continue;
-            auto table = c.insertTable(rows.size(), rows.first().toArray().size(), style);
-            for (int i = 0; i < rows.size(); ++i) {
-                auto cells = rows.at(i).toArray();
-                auto details = block["cells"].toArray().at(i).toArray();
-                for (int j = 0; j < cells.size() && j < table->columns(); ++j) {
-                    auto cell = table->cellAt(i, j);
-                    auto properties = details.at(j).toObject();
-                    QColor fill("#" + properties["fill"].toString());
-                    if (fill.isValid()) {
-                        auto cellStyle = cell.format();
-                        cellStyle.setBackground(fill);
-                        cell.setFormat(cellStyle);
-                    }
-                    auto cursor = cell.firstCursorPosition();
-                    const auto format = properties["format"].toObject();
-                    auto align = format.value("align").toString();
-                    auto fmt = cursor.blockFormat();
-                    if (align == "center")
-                        fmt.setAlignment(Qt::AlignHCenter);
-                    else if (align == "right")
-                        fmt.setAlignment(Qt::AlignRight);
-                    else if (align == "justify")
-                        fmt.setAlignment(Qt::AlignJustify);
-                    if (format.contains("before_pt"))
-                        fmt.setTopMargin(format.value("before_pt").toDouble() / .75);
-                    if (format.contains("after_pt"))
-                        fmt.setBottomMargin(format.value("after_pt").toDouble() / .75);
-                    cursor.setBlockFormat(fmt);
-                    const auto runs = properties["runs"].toArray();
-                    if (runs.isEmpty())
-                        cursor.insertText(cells.at(j).toString());
-                    else
-                        for (auto entry : runs) {
-                            auto run = entry.toObject();
-                            cursor.insertText(run["text"].toString(), character(run));
-                        }
-                }
+            auto table = block;
+            // Qt suppresses adjacent paragraph spacing at a table boundary.
+            // Retain the requested gaps on the corresponding frame edges.
+            if (bi > 0) {
+                auto above = data.blocks.at(bi - 1).toObject().value("format").toObject();
+                table["above_pt"] = above.value("after_pt");
             }
-            blueTable::apply(table, block["table_style"].toObject());
-            blueTable::Properties(block["table_properties"].toObject()).update(table);
-            c.setPosition(table->lastPosition() + 1);
+            if (bi + 1 < data.blocks.size()) {
+                auto below = data.blocks.at(bi + 1).toObject().value("format").toObject();
+                table["below_pt"] = below.value("before_pt");
+            }
+            ++tableIndex;
+            blueTable::insert(c, table, block.value("source_index").toInt(tableIndex));
+            previousBreak = false;
             list = nullptr;
             next = false;
             continue;
@@ -481,8 +492,39 @@ void displayWord(QTextDocument *doc, const WordData &data) {
             fmt.setProperty(paragraph::KeepTogether, format["keep_together"].toBool());
         if (format["widow_control"].isBool())
             fmt.setProperty(paragraph::WidowControl, format["widow_control"].toBool());
-        fmt.setBottomMargin(format["after_pt"].toDouble(6.75) * 4 / 3);
-        fmt.setTopMargin(format["before_pt"].toDouble() * 4 / 3);
+        auto sameStyle = [&](int pos) {
+            if (pos < 0 || pos >= data.blocks.size())
+                return false;
+            const auto other = data.blocks.at(pos).toObject();
+            return !other.contains("table") && other.value("style") == block.value("style");
+        };
+        const bool contextual = format["contextual"].toBool();
+        fmt.setBottomMargin(contextual && sameStyle(bi + 1) ? 0 : format["after_pt"].toDouble() / .75);
+        fmt.setTopMargin(contextual && sameStyle(bi - 1) ? 0 : format["before_pt"].toDouble() / .75);
+        if (format["bidi"].toBool())
+            fmt.setLayoutDirection(Qt::RightToLeft);
+        const auto tabs = format["tabs"].toObject();
+        QMap<int, QTextOption::Tab> stops;
+        for (auto it = tabs.begin(); it != tabs.end(); ++it) {
+            const auto kind = it.value().toString();
+            if (kind == "clear" || kind == "bar" || kind == "num")
+                continue;
+            const int pos = it.key().toInt();
+            QTextOption::Tab tab;
+            tab.position = pos / 15.;
+            if (kind == "right" || kind == "end")
+                tab.type = QTextOption::RightTab;
+            else if (kind == "center")
+                tab.type = QTextOption::CenterTab;
+            else if (kind == "decimal") {
+                tab.type = QTextOption::DelimiterTab;
+                tab.delimiter = block["text"].toString().contains(',') ? ',' : '.';
+            } else
+                tab.type = QTextOption::LeftTab;
+            stops[pos] = tab;
+        }
+        if (!stops.isEmpty())
+            fmt.setTabPositions(stops.values());
         fmt.setTextIndent(format["first_line_pt"].toDouble() * 4 / 3);
         fmt.setLeftMargin(format["left_pt"].toDouble() * 4 / 3);
         fmt.setRightMargin(format["right_pt"].toDouble() * 4 / 3);
@@ -493,14 +535,39 @@ void displayWord(QTextDocument *doc, const WordData &data) {
             fmt.setAlignment(Qt::AlignRight);
         if (align == "justify")
             fmt.setAlignment(Qt::AlignJustify);
-        if (block["page_break_before"].toBool())
+        const auto mark = character(format["mark"].toObject());
+        const auto runs = block["runs"].toArray();
+        const auto math = block["equations"].toArray();
+        const auto pictures = block["pictures"].toArray();
+        const auto text = block["text"].toString();
+        const auto last = runs.isEmpty() ? Obj{} : runs.last().toObject();
+        const auto section = format["section_break"].toString();
+        bool endsWithBreak = last["page_break"].toBool();
+        if (endsWithBreak && ((!pictures.isEmpty() && pictures.last().toObject()["offset"].toInt() >= text.size()) ||
+                              (!math.isEmpty() && math.last().toObject()["offset_utf16"].toInt() >= text.size())))
+            endsWithBreak = false;
+        const bool follows = bi + 1 < data.blocks.size();
+        const bool before = block["page_break_before"].toBool() || previousBreak;
+        previousBreak = follows && (endsWithBreak || section == "nextPage" || section == "oddPage" || section == "evenPage");
+        if (before && bi > 0)
             fmt.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
-        double spacing = block["spacing"].toDouble(format["line_spacing"].toDouble(1.0));
-        fmt.setLineHeight(qBound(50., spacing * 100., 500.), QTextBlockFormat::ProportionalHeight);
-        if (next)
-            c.insertBlock(fmt, QTextCharFormat());
+        if (previousBreak && data.blocks.at(bi + 1).toObject().contains("table"))
+            fmt.setPageBreakPolicy(fmt.pageBreakPolicy() | QTextFormat::PageBreak_AlwaysAfter);
+        if (format["has_symbols"].toBool() || text.contains('\n'))
+            fmt.setProperty(paragraph::ComplexProjection, true);
+        const auto height = format["line_pt"].toDouble();
+        if (height > 0)
+            fmt.setLineHeight(height / .75, format["line_rule"] == "exact" ?
+                              QTextBlockFormat::FixedHeight : QTextBlockFormat::MinimumHeight);
         else
+            fmt.setLineHeight(qBound(10., format["line_spacing"].toDouble(1.) * 100., 10000.),
+                              QTextBlockFormat::ProportionalHeight);
+        if (next)
+            c.insertBlock(fmt, mark);
+        else {
             c.setBlockFormat(fmt);
+            c.setBlockCharFormat(mark);
+        }
         next = true;
         if (block.contains("numbered")) {
             auto type = block["numbered"].toBool() ? QTextListFormat::ListDecimal : QTextListFormat::ListDisc;
@@ -511,42 +578,61 @@ void displayWord(QTextDocument *doc, const WordData &data) {
         } else
             list = nullptr;
         int start = c.position();
-        auto runs = block["runs"].toArray();
-        QString text;
-        for (auto run : runs)
-            text += run.toObject()["text"].toString();
-        auto math = block["equations"].toArray();
-        if (math.isEmpty() && text != block["text"].toString()) {
-            c.insertText(block["text"].toString(), QTextCharFormat());
-        } else {
-            int m = 0;
-            for (int i = 0; i <= runs.size(); ++i) {
-                while (m < math.size() && math.at(m).toObject()["before_run"].toInt() == i)
-                    equations::insert(c, math.at(m++).toObject());
-                if (i < runs.size()) {
-                    auto run = runs.at(i).toObject();
-                    c.insertText(run["text"].toString(), character(run));
+        int inserted = 0, m = 0, offset = 0;
+        // A tab, soft break or hard break each occupies one UTF-16 position.
+        // Pictures and equations occupy no text positions in the source XML.
+        auto inlineObjects = [&](int run) {
+            for (;;) {
+                const auto f = m < math.size() ? math.at(m).toObject() : Obj{};
+                const auto p = inserted < pictures.size() ? pictures.at(inserted).toObject() : Obj{};
+                const bool formula = m < math.size() && (block["layout_objects"].toBool()
+                    ? f["offset_utf16"].toInt() <= offset : f["before_run"].toInt() <= run);
+                const bool image = inserted < pictures.size() && p["offset"].toInt() <= offset;
+                if (!formula && !image)
+                    break;
+                if (formula && (!image || f["order"].toDouble() < p["order"].toDouble())) {
+                    equations::insert(c, f);
+                    ++m;
+                } else {
+                    QTextImageFormat shape;
+                    shape.setName(imageName(p["index"].toInt()));
+                    shape.setWidth(p["width"].toDouble());
+                    shape.setHeight(p["height"].toDouble());
+                    c.insertImage(shape);
+                    ++inserted;
                 }
             }
+        };
+        QString joined;
+        for (auto item : runs)
+            joined += item.toObject()["text"].toString();
+        if (math.isEmpty() && joined != text)
+            c.insertText(QString(text).replace('\n', QChar::LineSeparator), mark);
+        else {
+            for (int i = 0; i < runs.size(); ++i) {
+                inlineObjects(i);
+                const auto run = runs.at(i).toObject();
+                auto part = run["text"].toString();
+                if (run["page_break"].toBool()) {
+                    if (i + 1 != runs.size() || !endsWithBreak || !follows) {
+                        auto continuation = fmt;
+                        continuation.setPageBreakPolicy(QTextFormat::PageBreak_AlwaysBefore);
+                        if (c.atBlockStart() && !(c.blockFormat().pageBreakPolicy() & QTextFormat::PageBreak_AlwaysBefore)
+                            && bi > 0)
+                            c.setBlockFormat(continuation);
+                        else {
+                            continuation.setTextIndent(0);
+                            continuation.setTopMargin(0);
+                            c.insertBlock(continuation, mark);
+                        }
+                    }
+                } else
+                    c.insertText(part.replace('\n', QChar::LineSeparator), character(run));
+                offset += part.size();
+            }
+            inlineObjects(runs.size());
         }
-        int inserted = 0;
-        const int end = c.position();
-        for (auto item : block["pictures"].toArray()) {
-            auto picture = item.toObject();
-            int pos = start + picture["offset"].toInt();
-            if (pos > end)
-                continue;
-            QTextImageFormat image;
-            image.setName(imageName(picture["index"].toInt()));
-            image.setWidth(picture["width"].toDouble());
-            image.setHeight(picture["height"].toDouble());
-            c.setPosition(pos + inserted);
-            c.insertImage(image);
-            ++inserted;
-        }
-        if (inserted)
-            c.setPosition(end + inserted);
-        if (!inserted && c.block().position() == start && c.block().text() == text) {
+        if (!inserted && !m && c.block().position() == start && c.block().text() == text) {
             for (auto item : block.value("comments").toArray()) {
                 const auto range = item.toObject();
                 auto note = notes.value(range["id"].toInt(-1));
@@ -614,6 +700,10 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
                 Array cells;
                 for (int j = 0; j < table->columns(); ++j) {
                     auto cell = table->cellAt(i, j);
+                    if (cell.row() != i || cell.column() != j) {
+                        cells.append(QString());
+                        continue;
+                    }
                     auto range = cell.firstCursorPosition();
                     range.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
                     if (range.selectedText().contains(QChar::ObjectReplacementCharacter))
@@ -732,6 +822,16 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
             format["left_pt"] = fmt.leftMargin() * .75;
         if (fmt.rightMargin())
             format["right_pt"] = fmt.rightMargin() * .75;
+        Obj layout;
+        if (fmt.lineHeightType() == QTextBlockFormat::FixedHeight ||
+            fmt.lineHeightType() == QTextBlockFormat::MinimumHeight)
+            layout["line"] = paragraph::line(fmt);
+        if (!fmt.tabPositions().isEmpty())
+            layout["tabs"] = paragraph::tabs(fmt);
+        if (block.text().isEmpty() && block.charFormat().fontPointSize() > 0)
+            layout["mark"] = fontInfo(block.charFormat());
+        if (!layout.isEmpty())
+            draft.cellFormats.append(paragraph::patch(index, layout));
         if (!format.isEmpty())
             edits.append(Obj{{"op", "paragraph_format"}, {"paragraph", index}, {"format", format}});
         ++index;

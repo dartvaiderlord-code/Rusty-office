@@ -15,6 +15,7 @@
 #include "function_test.h"
 #include "data_tools_test.h"
 #include "border_test.h"
+#include "excel_table_test.h"
 #include "conditional_test.h"
 #include "validation_test.h"
 #include "chart_test.h"
@@ -65,6 +66,32 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        const Obj chartFirst{{"sheets", Array{"Chart1", "Sheet1"}}, {"chart_sheets", Array{"Chart1"}}};
+        REQUIRE(Green::firstWorksheet(chartFirst) == "Sheet1");
+        const auto extra = qEnvironmentVariable("RUSTY_TEST_TABLES");
+        if (!extra.isEmpty()) {
+            REQUIRE(win.openFile(QDir(extra).filePath("SimpleScatterChart.xlsx")));
+            REQUIRE(win.info["chart_sheets"].toArray().contains("Chart1"));
+            REQUIRE(win.sheets->count() == 2 && win.sheets->tabData(1) == "Chart1");
+            REQUIRE(win.cells->sheet.name == "Sheet1" && !win.sheets->tabIcon(1).isNull());
+            win.worker.run([](Engine &engine) {
+                for (const auto &name : {"Chart1", "Sheet1"}) {
+                    const auto charts = SheetCharts::read(engine, name);
+                    REQUIRE(charts.size() == 1 && charts[0].type == SheetCharts::Chart::Scatter);
+                    REQUIRE(charts[0].problem.isEmpty() && !charts[0].cached && charts[0].series.size() == 1);
+                    const auto &s = charts[0].series.first();
+                    REQUIRE(!s.connected && s.marker == "circle" && s.markerColor.isValid());
+                    REQUIRE(s.values == QVector<double>({.5, 1.5}) && s.xValues == QVector<double>({0, 1}));
+                }
+            });
+            win.grid->setCurrentIndex(win.cells->index(1, 1));
+            QTimer::singleShot(90, &win, checkScatterViewer);
+            win.sheets->setCurrentIndex(1);
+            REQUIRE(win.sheets->currentIndex() == 0 && win.cells->sheet.name == "Sheet1");
+            REQUIRE(win.grid->currentIndex() == win.cells->index(1, 1));
+            qInfo("Apache POI scatter chart, chartsheet and worksheet selection OK");
+        }
+        GreenExcelTableTest::run(win, tmp, examples);
         GreenBordersTest::run(win, tmp);
         GreenPictureTest::run(win, tmp);
         GreenQuickEditTest::run(win, tmp);
