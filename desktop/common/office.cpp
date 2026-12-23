@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.1.0-alpha.11");
+    app.setApplicationVersion("0.9.0-beta.2");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -194,11 +194,87 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
 
 void OfficeWindow::start(QString file) {
     files->addSeparator();
+    fileAction("file-check-2", "Проверить совместимость…", {}, [this] {
+        if (worker.busy() || !commitPending())
+            return;
+        Obj report;
+        templateSnapshot([&](Engine &doc) {
+            report = doc.request({{"op", "compatibility"}}).toObject();
+        });
+        QDialog dialog(this);
+        dialog.setWindowTitle("Проверка совместимости");
+        auto layout = new QVBoxLayout(&dialog);
+        auto type = report["format"].toString().toUpper();
+        if (report["strict"].toBool())
+            type += " Strict";
+        if (report["read_only"].toBool())
+            type += "   •   Только чтение";
+        layout->addWidget(new QLabel(type));
+        auto list = new QTreeWidget;
+        list->setHeaderLabels({"Элемент", "Число", "Что проверить"});
+        list->setRootIsDecorated(false);
+        list->setAlternatingRowColors(true);
+        list->setWordWrap(true);
+        list->setSelectionMode(QAbstractItemView::NoSelection);
+        layout->addWidget(list, 1);
+        auto features = report["features"].toObject();
+        auto show = [&](const char *id, QString name, QString hint) {
+            int count = features[id].toInt();
+            if (count)
+                new QTreeWidgetItem(list, {name, QString::number(count), hint});
+        };
+        show("vba", "Проекты VBA", "Макросы не выполняются. Сохраните исходное расширение файла.");
+        show("activex", "ActiveX", "Проверьте элементы управления в Microsoft Office.");
+        show("embedded", "Вложения", "Встроенные объекты могут не отображаться.");
+        show("external_links", "Внешние ссылки", "Обновите данные связанной книги в Excel.");
+        show("connections", "Источники данных", "Для обновления подключений и модели данных нужен Excel.");
+        show("slicers", "Срезы и шкалы", "Сверьте состояние фильтров в Excel.");
+        show("pivots", "Сводные таблицы", "Green обновляет только поддерживаемые отчёты, созданные здесь.");
+        show("tables", "Таблицы Excel", "Структурные изменения листов могут быть недоступны.");
+        show("hidden_sheets", "Скрытые листы", "Проверьте содержимое скрытых листов перед отправкой книги.");
+        show("very_hidden_sheets", "Листы VeryHidden", "Такие листы не видны в обычном списке скрытых листов Excel.");
+        show("manual_calculation", "Ручной пересчёт", "Перед сравнением итогов пересчитайте книгу в Excel.");
+        show("iteration", "Итерационные вычисления", "Сверьте результат и точность расчёта циклических ссылок.");
+        show("incomplete_calculation", "Неполный пересчёт", "Некоторые результаты могут отсутствовать. Пересчитайте книгу в Excel.");
+        show("error_cells", "Ошибки в ячейках", "В файле сохранены значения ошибок. Проверьте формулы и ссылки.");
+        show("threaded_comment_parts", "Части с обсуждениями", "Проверьте ответы на комментарии в Excel.");
+        show("special_formulas", "Особые формулы", "Сверьте пересчёт групповых формул, массивов и таблиц подстановки.");
+        show("protected_sheets", "Защищённые листы", "Запись на защищённые листы ограничена.");
+        show("conditional", "Условные форматы", "Некоторые правила и значки могут не отображаться.");
+        show("validations", "Проверки данных", "Сверьте ограничения ввода и выпадающие списки.");
+        show("charts", "Диаграммы", "Сверьте подписи, значения рядов и расположение объектов.");
+        show("revisions", "Исправления", "Вложенные правки, перемещения и изменения стилей требуют проверки в Word.");
+        show("comments", "Ссылки на примечания", "Проверьте метки примечаний и ответы в Word.");
+        show("note_references", "Ссылки на сноски", "Сверьте нумерацию и размещение сносок после правок.");
+        show("story_references", "Ссылки на колонтитулы", "Один колонтитул может использоваться в нескольких разделах.");
+        show("fields", "Поля Word", "Проверьте обновляемые значения и ссылки.");
+        show("controls", "Поля формы", "Проверьте привязки и содержимое полей.");
+        show("equations", "Уравнения", "Сверьте математические символы и положение формул.");
+        show("floating", "Рисунки и фигуры", "Проверьте обтекание и расположение на странице.");
+        show("imported", "Вставки из файлов", "Проверьте импортированное содержимое в Word.");
+        list->resizeColumnToContents(0);
+        list->resizeColumnToContents(1);
+        if (!list->topLevelItemCount()) {
+            list->hide();
+            layout->addWidget(new QLabel("В проверенных частях известных признаков риска не найдено."));
+        }
+        auto note = new QLabel;
+        note->setWordWrap(true);
+        int skipped = report["skipped_parts"].toInt();
+        note->setText((skipped ? QString("Пропущено частей документа — %1. ").arg(skipped) : QString()) +
+                      "Проверка учитывает отдельные элементы разметки. Сверьте результат на копии файла.");
+        layout->addWidget(note);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog.resize(qMin(760, qMax(400, width() - 48)), list->topLevelItemCount() ? 400 : 175);
+        dialog.exec();
+    });
     fileAction("info", "О программе", {}, [this] {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office alpha.11 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 0.9.0 beta 2 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });

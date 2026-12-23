@@ -1,5 +1,6 @@
 //! Rusty-office — local, transactional document sessions for desktop and mobile.
 //! See the examples for the high-level edit protocol and native model API.
+mod compatibility;
 pub mod excel;
 mod ffi;
 mod namespaces;
@@ -8,6 +9,7 @@ pub mod paper;
 pub mod protocol;
 pub mod recovery;
 pub mod render;
+pub mod review;
 mod templates;
 pub mod word;
 

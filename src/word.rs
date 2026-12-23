@@ -7,7 +7,7 @@ pub mod pictures;
 mod preserve;
 use crate::{Result, invalid, namespaces, package};
 pub use format::{ParagraphFormat, Script};
-pub(crate) use preserve::{is_patch, patch_text};
+pub(crate) use preserve::{is_patch, patch_text, word_stories};
 use rdocx::{Alignment, Document, Length, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -139,6 +139,13 @@ pub struct FormatSpan {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// One literal text node from word_stories, inside an existing part.
+    PatchStory {
+        part: String,
+        index: usize,
+        from: String,
+        text: String,
+    },
     /// Add, edit or remove a classic Word comment over a guarded range.
     PatchComment {
         paragraph: usize,
@@ -387,7 +394,8 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
     for edit in edits {
         let mut result = Value::Null;
         match edit {
-            Edit::PatchText { .. }
+            Edit::PatchStory { .. }
+            | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }

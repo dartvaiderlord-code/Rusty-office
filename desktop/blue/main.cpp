@@ -1,6 +1,9 @@
 #include "office.h"
 #include "document.h"
 #include "equation.h"
+#include "review.h"
+#include "stories.h"
+#include "ruler.h"
 
 #include "clipboard.h"
 
@@ -417,6 +420,8 @@ public:
 class Blue : public OfficeWindow {
     Paper *paper = new Paper;
     TextEditor *edit = paper->edit;
+    ParagraphRuler *ruler = new ParagraphRuler(paper, edit);
+    QLineEdit *outlineSearch = new QLineEdit;
     Obj activePage;
     QComboBox *family = nullptr;
     QComboBox *size = new QComboBox;
@@ -454,6 +459,7 @@ class Blue : public OfficeWindow {
     }
     void scale(int v) override {
         paper->setTransform(QTransform::fromScale(v / 100., v / 100.));
+        ruler->update();
         paper->reveal();
     }
     bool needsCopy() const override {
@@ -487,6 +493,7 @@ class Blue : public OfficeWindow {
             if (!anchored.contains(item.toObject()["id"].toInt(-1)))
                 unanchoredComments.append(item);
         edit->moveCursor(QTextCursor::Start);
+        outlineSearch->clear();
         rebuildOutline();
         showComments();
         warning->setVisible(!name.isEmpty());
@@ -528,8 +535,27 @@ class Blue : public OfficeWindow {
             for (int deeper = level + 1; deeper < levels.size(); ++deeper)
                 levels[deeper] = nullptr;
         }
+        filterOutline();
+    }
+    void filterOutline() {
+        const auto text = outlineSearch->text().trimmed();
+        // Keep ancestors visible for nested matches, but don't include
+        // unrelated headings under them.
+        std::function<bool(QTreeWidgetItem *)> visit = [&](QTreeWidgetItem *item) {
+            bool visible = item->text(0).contains(text, Qt::CaseInsensitive);
+            for (int i = 0; i < item->childCount(); ++i)
+                visible |= visit(item->child(i));
+            item->setHidden(!visible);
+            return visible;
+        };
+        bool matches = false;
+        for (int i = 0; i < outline->topLevelItemCount(); ++i)
+            matches |= visit(outline->topLevelItem(i));
         outline->expandAll();
-        outlineHelp->setVisible(!outline->topLevelItemCount());
+        outlineHelp->setText(text.isEmpty() ? "Примените стиль «Заголовок» на вкладке «Главная», "
+                                             "чтобы перейти к разделу."
+                                           : "Заголовки не найдены.");
+        outlineHelp->setVisible(!matches);
     }
     Array currentComments() const {
         Array entries;
@@ -793,11 +819,116 @@ class Blue : public OfficeWindow {
         connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
         dlg.exec();
     }
+    bool propose(ReviewSession &session) {
+        auto cursor = edit->textCursor();
+        auto change = reviewRange(cursor, source.has_value());
+        const auto selected = cursor.selectedText();
+        if (selected.size() > 32767)
+            throw QString("Выберите фрагмент короче 32 768 знаков.");
+        QDialog dialog(this);
+        dialog.setObjectName("proposal");
+        dialog.setWindowTitle("Предложить исправление");
+        auto layout = new QFormLayout(&dialog);
+        auto author = new QLineEdit(QSettings().value("comments/author", "Rusty Office").toString());
+        author->setObjectName("author");
+        layout->addRow("Автор", author);
+        auto original = new QLineEdit(selected);
+        original->setReadOnly(true);
+        original->setPlaceholderText("Вставка в позиции курсора");
+        original->setMinimumWidth(380);
+        layout->addRow("Фрагмент", original);
+        auto text = new QLineEdit(selected);
+        text->setObjectName("proposedText");
+        text->setPlaceholderText(selected.isEmpty() ? "Введите текст" : "Удалить фрагмент");
+        layout->addRow("Новый текст", text);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto record = buttons->button(QDialogButtonBox::Ok);
+        auto validate = [=] {
+            record->setText(text->text().isEmpty() && !selected.isEmpty() ? "Предложить удаление"
+                                                                           : "Записать");
+            auto name = author->text().trimmed();
+            record->setEnabled(!name.isEmpty() && name.toUtf8().size() <= 255 && selected != text->text());
+        };
+        connect(text, &QLineEdit::textChanged, &dialog, validate);
+        connect(author, &QLineEdit::textChanged, &dialog, validate);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            if (!record->isEnabled())
+                return;
+            change["text"] = text->text();
+            change["author"] = author->text().trimmed();
+            if (attempt([&] { session.apply({{"op", "track_change"}, {"change", change}}); })) {
+                QSettings().setValue("comments/author", author->text().trimmed());
+                dialog.accept();
+            }
+        });
+        layout->addRow(buttons);
+        validate();
+        text->selectAll();
+        text->setFocus();
+        return dialog.exec() == QDialog::Accepted;
+    }
+    void reviewDocument(bool add = false) {
+        const auto editable = !edit->isReadOnly();
+        if (add && !editable)
+            throw QString("Документ защищён от изменений.");
+        // This path, shared with template export, refuses lossy conversion
+        // when unsaved edits cannot be patched onto the original package.
+        std::optional<ReviewSession> session;
+        templateSnapshot([&](Engine &doc) { session.emplace(worker, doc); });
+        if (add && !propose(*session))
+            return;
+        showReview(*session);
+    }
+    void recordEdits() {
+        if (edit->isReadOnly())
+            throw QString("Документ защищён от изменений.");
+        if (!source || !modified)
+            throw QString("Откройте сохранённый документ, измените текст и выберите «Записать правки» "
+                          "до сохранения изменений.");
+        auto changes = typedChanges(*source, WordSnapshot(edit->document()));
+        bool ok = false;
+        auto author = QInputDialog::getText(
+            this, "Записать правки",
+            QString("Изменено абзацев — %1. В каждом будет записана одна замена, вставка или удаление.\n"
+                    "Укажите автора исправлений.").arg(changes.size()), QLineEdit::Normal,
+            QSettings().value("comments/author", "Rusty Office").toString(), &ok).trimmed();
+        if (!ok)
+            return;
+        if (author.isEmpty() || author.toUtf8().size() > 255)
+            throw QString("Укажите имя автора длиной до 255 байт.");
+        std::optional<ReviewSession> session;
+        worker.run([&](Engine &current) { session.emplace(worker, current); });
+        // Only publish the group to the review timeline if every changed
+        // paragraph passed both Qt's and the original XML's checks.
+        session->applySeries(trackedRequests(changes, author));
+        QSettings().setValue("comments/author", author);
+        showReview(*session);
+    }
+    void showReview(ReviewSession &session) {
+        ReviewDialog dialog(this, session, !edit->isReadOnly(), [&] {
+            attempt([&] {
+                auto base = path.isEmpty() ? QString("Документ") : QFileInfo(path).completeBaseName();
+                auto name = destination(metadata["format"].toString("docx"), base + " — исправления");
+                if (!name.isEmpty()) {
+                    session.saveCopy(name, path);
+                    dialog.accept();
+                    message("Сохранена копия с исправлениями — " + name);
+                }
+            });
+        });
+        dialog.exec();
+        paper->focusEditor();
+    }
     void setupOutline() {
         auto workspace = row(nullptr, 0);
         body->addLayout(workspace, 1);
         workspace->addWidget(outlinePanel);
-        workspace->addWidget(paper, 1);
+        auto page = column(nullptr, 0);
+        page->addWidget(ruler);
+        page->addWidget(paper, 1);
+        workspace->addLayout(page, 1);
+        ruler->setVisible(QSettings().value("view/ruler", true).toBool());
         setupComments(workspace);
         outlinePanel->setFixedWidth(240);
         outlinePanel->setStyleSheet("QTreeWidget {background:transparent; border:0;} "
@@ -817,7 +948,10 @@ class Blue : public OfficeWindow {
         outline->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         outline->setTextElideMode(Qt::ElideRight);
         outlineHelp->setWordWrap(true);
-        outlineHelp->setText("Примените стиль «Заголовок» на вкладке «Главная», чтобы перейти к разделу.");
+        outlineSearch->setClearButtonEnabled(true);
+        outlineSearch->setPlaceholderText("Поиск по заголовкам");
+        col->addWidget(outlineSearch);
+        connect(outlineSearch, &QLineEdit::textChanged, this, [this] { filterOutline(); });
         outlineHelp->setStyleSheet("color:#52657e; padding:8px 8px 0 0;");
         col->addWidget(outlineHelp);
         col->addWidget(outline, 1);
@@ -833,6 +967,17 @@ class Blue : public OfficeWindow {
         };
         connect(outline, &QTreeWidget::itemClicked, this, jump);
         connect(outline, &QTreeWidget::itemActivated, this, jump);
+        connect(outlineSearch, &QLineEdit::returnPressed, this, [this, jump] {
+            auto text = outlineSearch->text().trimmed();
+            QTreeWidgetItemIterator it(outline, QTreeWidgetItemIterator::NotHidden);
+            for (; *it; ++it) {
+                if ((*it)->text(0).contains(text, Qt::CaseInsensitive)) {
+                    outline->setCurrentItem(*it);
+                    jump(*it, 0);
+                    break;
+                }
+            }
+        });
         outlinePanel->hide();
     }
     void marks(bool on) {
@@ -876,7 +1021,13 @@ class Blue : public OfficeWindow {
         bool ok = false;
         int n = QInputDialog::getInt(this, "Перейти на страницу", "Номер страницы", edit->currentPage(), 1,
                                      edit->document()->pageCount(), 1, &ok);
-        if (ok) {
+        if (ok)
+            jumpPage(n);
+    }
+    void jumpPage(int n) {
+        if (!edit->paginated)
+            togglePages(true);
+        if (n > 0 && n <= edit->document()->pageCount()) {
             int y = (n - 1) * edit->pageHeight;
             edit->setTextCursor(edit->cursorForPosition(
                 {0, y + qRound(edit->document()->rootFrame()->frameFormat().topMargin()) + 1}));
@@ -896,6 +1047,39 @@ class Blue : public OfficeWindow {
             paper->focusEditor();
         }
     }
+    void saveStories(const QByteArray &snapshot, const Array &edits, const QString &name) {
+        if (edit->isReadOnly() || edits.isEmpty())
+            throw QString("Нет доступных изменений.");
+        if (!path.isEmpty() && QFileInfo(path) == QFileInfo(name))
+            throw QString("Выберите другое имя для копии документа.");
+        worker.run([&](Engine &) {
+            Engine next;
+            next.openBytes(snapshot);
+            next.request({{"op", "word"}, {"edits", edits}});
+            next.save(name);
+        });
+    }
+    void editStories() {
+        Array parts;
+        QByteArray snapshot;
+        templateSnapshot([&](Engine &doc) {
+            parts = doc.request({{"op", "word_stories"}}).toArray();
+            snapshot = doc.output("original");
+        });
+        StoryDialog dialog(this, parts, !edit->isReadOnly(), [&] {
+            attempt([&] {
+                auto base = path.isEmpty() ? QString("Документ") : QFileInfo(path).completeBaseName();
+                auto name = destination(metadata["format"].toString("docx"), base + " — копия");
+                if (!name.isEmpty()) {
+                    saveStories(snapshot, dialog.edits(), name);
+                    dialog.accept();
+                    message("Сохранена копия — " + name);
+                }
+            });
+        });
+        dialog.exec();
+        paper->focusEditor();
+    }
     void pageText() {
         if (edit->isReadOnly())
             return;
@@ -908,6 +1092,24 @@ class Blue : public OfficeWindow {
         header->setMinimumWidth(310);
         auto numbers = new QCheckBox("Нумеровать страницы");
         numbers->setChecked(settings["page_numbers"].toBool());
+        if (source) {
+            auto existing = new QPushButton(glyph("file-text"), "Изменить исходные фрагменты…");
+            existing->setAutoDefault(false);
+            existing->setToolTip("Сохранить поля и оформление Word в отдельной копии");
+            form->addRow(existing);
+            auto check = [=] {
+                existing->setEnabled(header->text() == settings["header"].toString()
+                    && footer->text() == settings["footer"].toString()
+                    && numbers->isChecked() == settings["page_numbers"].toBool());
+            };
+            connect(header, &QLineEdit::textChanged, &dlg, check);
+            connect(footer, &QLineEdit::textChanged, &dlg, check);
+            connect(numbers, &QCheckBox::toggled, &dlg, check);
+            connect(existing, &QPushButton::clicked, &dlg, [&] {
+                if (attempt([&] { editStories(); }))
+                    dlg.reject();
+            });
+        }
         form->addRow("Верхний", header);
         form->addRow("Нижний", footer);
         form->addRow(numbers);
@@ -1690,7 +1892,8 @@ class Blue : public OfficeWindow {
                 r, icon, text,
                 [this, a] {
                     if (!edit->isReadOnly())
-                        edit->setAlignment(a);
+                        edit->setAlignment(a == Qt::AlignLeft || !alignButtons[a]->isChecked()
+                                               ? Qt::AlignLeft : a);
                     sync();
                 },
                 false, true);
@@ -1811,6 +2014,14 @@ class Blue : public OfficeWindow {
             palette->addAction(QIcon(sample), shade.second, this, [mark, color] { mark(QBrush(color)); });
         }
         auto review = tab("Рецензирование");
+        auto revisions = row();
+        group(review, "Исправления")->addLayout(revisions);
+        auto proposeEdit = button(revisions, "replace", "Предложить", [this] { reviewDocument(true); }, true);
+        proposeEdit->setToolTip("Предложить исправление в тексте (Ctrl+Shift+E)");
+        shortcut(QKeySequence("Ctrl+Shift+E"), [this] { reviewDocument(true); });
+        auto record = button(revisions, "file-clock", "Записать правки", [this] { recordEdits(); }, true);
+        record->setToolTip("Записать несохранённые изменения текста как исправления в копии");
+        button(revisions, "file-check-2", "Исправления", [this] { reviewDocument(); }, true);
         auto notes = row();
         group(review, "Примечания")->addLayout(notes);
         auto addNote = button(notes, "plus", "Новое примечание", [this] { comment(); }, true);
@@ -1823,6 +2034,7 @@ class Blue : public OfficeWindow {
             showComments();
             paper->focusEditor();
         }, true, true);
+        button(group(review, "Текст"), "file-text", "Сноски и колонтитулы", [this] { editStories(); }, true);
         button(group(review, "Подсчёт"), "hash", "Статистика", [this] { showStatistics(); }, true);
         shortcut(QKeySequence("Ctrl+Shift+G"), [this] { showStatistics(); });
         auto view = tab("Вид");
@@ -1834,12 +2046,21 @@ class Blue : public OfficeWindow {
             }, true, true);
         auto pages = row();
         group(view, "Отображение")->addLayout(pages);
+        auto showRuler = button(pages, "ruler", "Линейка", [this] {
+            const bool show = ruler->isHidden();
+            QSettings().setValue("view/ruler", show);
+            ruler->setVisible(show);
+            paper->focusEditor();
+        }, true, true);
+        showRuler->setChecked(QSettings().value("view/ruler", true).toBool());
         pageMode = button(
             pages, "file-text", "По страницам", [this] { togglePages(pageMode->isChecked()); }, true, true);
         pageMode->setChecked(edit->paginated);
         pageMode->setToolTip("Переключить постраничный и непрерывный вид");
         button(pages, "book-open", "Перейти к странице", [this] { gotoPage(); }, true);
         shortcut(QKeySequence("Ctrl+G"), [this] { gotoPage(); });
+        shortcut(QKeySequence("Ctrl+PgUp"), [this] { jumpPage(edit->currentPage() - 1); });
+        shortcut(QKeySequence("Ctrl+PgDown"), [this] { jumpPage(edit->currentPage() + 1); });
         button(group(view, "Документ"), "book-open", "Предпросмотр", [this] { preview(); }, true);
         viewGroup(view);
         fileAction("book-open", "Предварительный просмотр", QKeySequence("Ctrl+P"), [this] { preview(); });

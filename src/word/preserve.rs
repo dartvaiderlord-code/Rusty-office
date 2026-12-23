@@ -3,6 +3,7 @@
 mod comments;
 mod format;
 mod links;
+mod stories;
 use super::Edit;
 use crate::{Error, Result, invalid, namespaces, package};
 use format::Formatting;
@@ -10,6 +11,7 @@ use roxmltree::Node;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
+pub(crate) use stories::word_stories;
 
 const PART: &str = "word/document.xml";
 const MAX_XML: usize = 32 << 20;
@@ -32,7 +34,8 @@ struct Change<'a> {
 pub(crate) fn is_patch(edit: &Edit) -> bool {
     matches!(
         edit,
-        Edit::PatchText { .. }
+        Edit::PatchStory { .. }
+            | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
@@ -46,9 +49,14 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     let mut formatting = HashMap::new();
     let mut links = false;
     let mut comments = false;
+    let mut stories = false;
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchStory { .. } => {
+                stories = true;
+                continue;
+            }
             Edit::PatchComment { .. } => {
                 comments = true;
                 continue;
@@ -147,6 +155,13 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     }
     if links {
         edited = Some(links::apply(
+            edited.as_deref().unwrap_or(bytes),
+            strict,
+            edits,
+        )?);
+    }
+    if stories {
+        edited = Some(stories::apply(
             edited.as_deref().unwrap_or(bytes),
             strict,
             edits,
