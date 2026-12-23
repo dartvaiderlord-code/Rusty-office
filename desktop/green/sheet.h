@@ -1,6 +1,7 @@
 #pragma once
 #include "engine.h"
 #include "conditional.h"
+#include "borders.h"
 #include "validation.h"
 #include <QtGui>
 
@@ -24,11 +25,18 @@ struct Sheet {
     Obj layout;
     QVector<Obj> formats;
     QHash<quint64, int> ids;
+    QString styleDigest;
+    QHash<int, int> rowStyles;
+    QVector<int> columnStyles;
+    QVector<Borders::Cell> borders;
+    int styleId(int row, int column) const;
+    const Borders::Cell &border(int row, int column) const;
     ConditionalFormats conditions;
     ValidationLists lists;
     void read(Engine &engine, const QString &sheet);
     void refreshScales(Engine &engine);
     Obj format(int r, int c) const;
+    Obj stylePreset(int r, int c) const;
 };
 
 class Cells : public QAbstractTableModel {

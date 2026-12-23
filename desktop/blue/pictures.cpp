@@ -89,6 +89,11 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     auto resolution = new QLabel;
     resolution->setAlignment(Qt::AlignCenter);
     left->addWidget(resolution);
+    auto tip = new QLabel("Рисунок закреплён в строке. Перетащите его мышью в нужное место текста. "
+                          "Удерживайте Ctrl для копирования.");
+    tip->setWordWrap(true);
+    tip->setFixedWidth(260);
+    left->addWidget(tip);
     auto actions = new QGridLayout;
     left->addLayout(actions);
     auto turnLeft = new QPushButton("Влево на 90°"), turnRight = new QPushButton("Вправо на 90°");
@@ -116,13 +121,41 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     auto locked = new QCheckBox("Сохранять пропорции");
     locked->setObjectName("pictureLock");
     locked->setChecked(true);
-    grid->addRow("Ширина", width);
-    grid->addRow("Высота", height);
+    auto dimensions = [&](QString label, QSpinBox *pixels, QString name) {
+        auto row = new QHBoxLayout;
+        auto cm = new QDoubleSpinBox;
+        cm->setObjectName(name);
+        cm->setLocale(QLocale(QLocale::Russian));
+        cm->setRange(.03, pixels->maximum() * 2.54 / 96.);
+        cm->setSuffix(" см");
+        cm->setSingleStep(.1);
+        cm->setKeyboardTracking(false);
+        row->addWidget(cm);
+        row->addWidget(pixels);
+        grid->addRow(label, row);
+        return cm;
+    };
+    auto widthCm = dimensions("Ширина", width, "pictureWidthCm");
+    auto heightCm = dimensions("Высота", height, "pictureHeightCm");
+    auto scale = new QDoubleSpinBox;
+    scale->setObjectName("pictureScale");
+    scale->setLocale(QLocale(QLocale::Russian));
+    scale->setRange(.01, 320000.);
+    scale->setSingleStep(5.);
+    scale->setKeyboardTracking(false);
+    scale->setSuffix(" %");
+    scale->setToolTip("Масштаб относительно ширины рисунка после обрезки");
+    grid->addRow("Масштаб", scale);
     grid->addRow(locked);
     auto original = new QPushButton("Исходный размер");
     auto full = new QPushButton("По ширине страницы");
     grid->addRow(original);
     grid->addRow(full);
+    auto paragraph = new QComboBox;
+    paragraph->setObjectName("pictureAlignment");
+    paragraph->addItems({"Не менять", "По левому краю", "По центру", "По правому краю"});
+    paragraph->setToolTip("Рисунок закреплён в строке. Выравнивание относится ко всему абзацу.");
+    grid->addRow("Абзац", paragraph);
     auto cropBox = new QGroupBox("Обрезать края оригинала");
     right->addWidget(cropBox);
     auto cropGrid = new QFormLayout(cropBox);
@@ -145,6 +178,11 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     };
     auto update = [&] {
         auto area = region();
+        QSignalBlocker first(widthCm), second(heightCm), third(scale);
+        widthCm->setValue(width->value() * 2.54 / 96.);
+        heightCm->setValue(height->value() * 2.54 / 96.);
+        scale->setMaximum(bounds.width() * 100. / area.width());
+        scale->setValue(width->value() * 100. / area.width());
         auto display = QSize(width->value(), height->value());
         display.scale(preview->size() - QSize(14, 14), Qt::KeepAspectRatio);
         QPixmap pixmap(display.expandedTo({1, 1}));
@@ -154,7 +192,8 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
         painter.drawImage(pixmap.rect(), image, area);
         painter.end();
         preview->setPixmap(pixmap);
-        resolution->setText(QString("После обрезки   %1 × %2 пкс").arg(area.width()).arg(area.height()));
+        auto caption = area == image.rect() ? "Оригинал" : "После обрезки";
+        resolution->setText(QString("%1   %2 × %3 пкс").arg(caption).arg(area.width()).arg(area.height()));
     };
     auto setSize = [&](QSize size) {
         size = fit(size, bounds);
@@ -186,6 +225,7 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     auto reset = [&] {
         image = source.pixels;
         locked->setChecked(true);
+        paragraph->setCurrentIndex(0);
         resetCrop();
         proportions = source.extent;
         setSize(source.extent);
@@ -204,7 +244,20 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     };
     QObject::connect(width, qOverload<int>(&QSpinBox::valueChanged), &dialog, [&] { changeSize(true); });
     QObject::connect(height, qOverload<int>(&QSpinBox::valueChanged), &dialog, [&] { changeSize(false); });
+    auto metric = [&](QDoubleSpinBox *field, QSpinBox *pixels) {
+        QObject::connect(field, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, [&, pixels](double cm) {
+            pixels->setValue(qRound(cm * 96. / 2.54));
+            update();
+        });
+    };
+    metric(widthCm, width);
+    metric(heightCm, height);
+    QObject::connect(scale, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, [&](double percent) {
+        width->setValue(qRound(region().width() * percent / 100.));
+        update();
+    });
     QObject::connect(locked, &QCheckBox::toggled, &dialog, [&](bool on) {
+        scale->setEnabled(on);
         if (on)
             proportions = QSize(width->value(), height->value());
     });
@@ -240,6 +293,9 @@ std::optional<Source> edit(QWidget *parent, Source source, QSize bounds) {
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted)
         return {};
+    if (paragraph->currentIndex() > 0)
+        source.paragraphAlignment = QVector<Qt::Alignment>{Qt::AlignLeft, Qt::AlignHCenter, Qt::AlignRight}
+                                        .at(paragraph->currentIndex() - 1);
     source.extent = {width->value(), height->value()};
     source.pixels = region() == image.rect() ? image : image.copy(region());
     return source;

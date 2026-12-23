@@ -8,6 +8,7 @@ struct Source {
     QSize extent;
     QByteArray encoded;
     QString file;
+    std::optional<Qt::Alignment> paragraphAlignment;
 };
 
 bool available(const QMimeData *data);

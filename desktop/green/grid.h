@@ -19,6 +19,7 @@ class Grid : public QTableView {
     QPoint pointer;
     QRect fillSource, fillTarget;
     QPoint fillPress;
+    bool paintingFormat = false, pickingFormat = false;
     int rowsPinned = 0, columnsPinned = 0;
     QWidget *fixedTop = nullptr, *fixedLeft = nullptr;
     QList<QRect> merged;
@@ -26,6 +27,7 @@ class Grid : public QTableView {
     int sectionStart(QHeaderView *header, int index) const;
     void updateHeaders();
     void paintPanes(QPainter &painter);
+    void paintBorders(QPainter &painter);
     void paintFilters(QPainter &painter);
     QToolButton *listButton = nullptr;
     void updateValidationList();
@@ -60,6 +62,9 @@ protected:
 public:
     Grid();
     std::function<void(QPainter &)> paintPictures;
+    std::function<void(bool)> formatPicked;
+    void setFormatPainting(bool active);
+    bool formatPainting() const { return paintingFormat; }
     QRect visiblePane(QPoint cell) const {
         auto box = viewport()->rect();
         if (cell.y() >= rowsPinned)

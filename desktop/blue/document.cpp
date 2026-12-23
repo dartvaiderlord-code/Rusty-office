@@ -1,5 +1,5 @@
 #include "document.h"
-#include "tables.h"
+#include "tableproperties.h"
 #include "equation.h"
 #include "wordstyles.h"
 #include "office.h"
@@ -24,11 +24,19 @@ void setDocumentPage(QTextDocument *document, const Obj &setup) {
 static Obj sectionPage(const Obj &section) {
     double width = section["width_mm"].toDouble(210);
     double height = section["height_mm"].toDouble(297);
-    Obj setup{{"paper", "a4"}, {"orientation", width > height ? "landscape" : "portrait"}};
+    if (!section["width_mm"].isDouble() && section["orientation"] == "landscape")
+        qSwap(width, height);
+    Obj setup{{"orientation", width > height ? "landscape" : "portrait"}};
     for (QString name : {"a3", "a4", "a5", "letter", "legal"}) {
         auto size = paperSize({{"paper", name}, {"orientation", setup.value("orientation")}});
         if (qAbs(width - size.width()) < 1 && qAbs(height - size.height()) < 1)
             setup["paper"] = name;
+    }
+    if (!setup.contains("paper")) {
+        if (qMin(width, height) >= 10. && qMax(width, height) <= 558.8)
+            setup["custom_mm"] = Obj{{"width", qMin(width, height)}, {"height", qMax(width, height)}};
+        else
+            setup["paper"] = "a4";
     }
     auto margins = section["margins_mm"].toObject();
     for (QString key : {"left", "right", "top", "bottom"})
@@ -272,13 +280,18 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
     InlinePictures pictures(zip, data.images);
     const WordStyles styles(zip);
     int count = data.info["paragraphs"].toInt(), p = 0, t = 0;
-    Array tableStyles;
+    Array tableStyles, tableProperties;
     if (data.info["tables"].toInt() > 0) {
         try {
             tableStyles = engine.request({{"op", "table_styles"}}).toArray();
         } catch (const QString &) {
             // Complex / large packages may exceed the patch reader's limits.
             // Keep the cell properties from the streaming reader in that case.
+        }
+        try {
+            tableProperties = engine.request({{"op", "table_properties"}}).toArray();
+        } catch (const QString &) {
+            // An unsupported table layout must not prevent opening the document.
         }
     }
     Array paragraphs;
@@ -293,6 +306,8 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
             Obj table{{"table", rows}, {"cells", details}};
             if (t <= tableStyles.size() && tableStyles.at(t - 1).isObject())
                 table["table_style"] = tableStyles.at(t - 1);
+            if (t <= tableProperties.size() && tableProperties.at(t - 1).isObject())
+                table["table_properties"] = tableProperties.at(t - 1);
             data.blocks.append(table);
         } else if (stream.name() == "p" && p < count) {
             if (p % 10000 == 0)
@@ -450,6 +465,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
                 }
             }
             blueTable::apply(table, block["table_style"].toObject());
+            blueTable::Properties(block["table_properties"].toObject()).update(table);
             c.setPosition(table->lastPosition() + 1);
             list = nullptr;
             next = false;
@@ -613,6 +629,9 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
             auto style = blueTable::style(table->format());
             if (!style.isEmpty())
                 draft.cellFormats.append(blueTable::patch(tableIndex, style));
+            auto properties = blueTable::Properties(table->format()).value();
+            if (!properties.isEmpty())
+                draft.cellFormats.append(blueTable::propertiesPatch(tableIndex, properties));
             ++tableIndex;
             continue;
         }

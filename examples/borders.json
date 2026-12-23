@@ -1,0 +1,18 @@
+{
+  "op": "change_layout",
+  "sheet": "Заказы",
+  "changes": [
+    {
+      "action": "borders",
+      "range": "A1:D4",
+      "left": {"style": "medium", "color": "116655"},
+      "right": {"style": "medium", "color": "116655"},
+      "top": {"style": "double", "color": "07483E"},
+      "bottom": {"style": "double", "color": "07483E"},
+      "inside_h": {"style": "dashed", "color": "448372"},
+      "inside_v": {"style": "dotted", "color": "448372"}
+    },
+    {"action": "patch_style", "range": "A1:D4", "format": {"vertical": "center"}},
+    {"action": "patch_style", "range": "A4:D4", "format": {"bold": true}}
+  ]
+}

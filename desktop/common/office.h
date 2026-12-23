@@ -28,6 +28,7 @@ class OfficeWindow : public QMainWindow {
     QSlider *zoom = new QSlider(Qt::Horizontal);
     QLabel *zoomValue = new QLabel;
     QMenu *recent = new QMenu(this);
+    void showShortcuts();
     void populateRecent();
     void showVersions(const QString &source);
     void updateTitle();

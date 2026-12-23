@@ -66,8 +66,13 @@ QString worksheetPath(const Package &zip, const QString &sheet) {
 }
 
 // Keep a direct style separate from conditional paint overrides.
-static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colors) {
+static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colors,
+                               QVector<Borders::Cell> &borders) {
     QVector<Obj> fonts, styles;
+    QVector<Borders::Cell> definitions;
+    QVector<int> baseBorders;
+    bool hasLines = false;
+    borders.clear();
     QVector<QString> fills;
     QHash<int, QString> numberFormats;
     QXmlStreamReader reader(xml);
@@ -81,7 +86,8 @@ static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colo
             continue;
         auto attrs = reader.attributes();
         auto color = (name == "color" || name == "fgColor") ? colors.resolve(attrs) : QString();
-        if (name == "fonts" || name == "fills" || name == "cellXfs" || name == "numFmts")
+        if (name == "fonts" || name == "fills" || name == "cellXfs" || name == "numFmts" ||
+            name == "borders" || name == "cellStyleXfs")
             section = name.toString();
         if (section == "numFmts" && name == "numFmt") {
             bool ok;
@@ -113,8 +119,20 @@ static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colo
                 fills.push_back(QString());
             if (name == "fgColor" && !fills.isEmpty() && color.size() == 6)
                 fills.last() = color;
+        } else if (section == "borders" && name == "border") {
+            definitions.append(Borders::read(reader, colors));
+        } else if (section == "cellStyleXfs" && name == "xf") {
+            baseBorders.append(attrs.value("borderId").toInt());
         } else if (section == "cellXfs") {
             if (name == "xf") {
+                int border = baseBorders.value(attrs.value("xfId").toInt());
+                const auto apply = attrs.value("applyBorder");
+                if (attrs.hasAttribute("borderId") && apply != "0" && apply != "false")
+                    border = attrs.value("borderId").toInt();
+                const auto lines = definitions.value(border);
+                borders.append(lines);
+                for (auto line : lines)
+                    hasLines |= bool(line);
                 Obj fmt = fonts.value(attrs.value("fontId").toInt());
                 auto fill = fills.value(attrs.value("fillId").toInt());
                 if (!fill.isEmpty())
@@ -137,6 +155,8 @@ static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colo
             }
         }
     }
+    if (!hasLines)
+        borders.clear();
     return styles;
 }
 
@@ -154,8 +174,11 @@ void Sheet::read(Engine &engine, const QString &sheet) {
         // An optional theme should not prevent editing a worksheet.
     }
     const WorkbookColors palette(theme);
-    formats = cellStyles(styles, palette);
+    styleDigest = QString::fromLatin1(QCryptographicHash::hash(styles, QCryptographicHash::Sha256).toHex());
+    formats = cellStyles(styles, palette, borders);
     ids.clear();
+    rowStyles.clear();
+    columnStyles.clear();
     auto worksheet = zip.part(worksheetPath(zip, sheet), 128 << 20);
     pictures.clear();
     incompletePictures = false;
@@ -173,14 +196,39 @@ void Sheet::read(Engine &engine, const QString &sheet) {
     QXmlStreamReader cells(worksheet);
     while (!cells.atEnd()) {
         cells.readNext();
-        if (!cells.isStartElement() || cells.name() != "c")
+        if (!cells.isStartElement())
             continue;
-        int id = cells.attributes().value("s").toInt();
-        if (id <= 0 || id >= formats.size())
+        const auto element = cells.name();
+        if (element != "row" && element != "col" && element != "c")
             continue;
-        auto p = position(cells.attributes().value("r").toString());
-        if (p.x() >= 0)
-            ids.insert(key(p.y(), p.x()), id);
+        const auto attrs = cells.attributes();
+        if (element == "col") {
+            if (!attrs.hasAttribute("style"))
+                continue;
+            const int first = attrs.value("min").toInt(), last = attrs.value("max").toInt();
+            const int id = attrs.value("style").toInt();
+            if (first < 1 || last < first || last > Columns || id < 0 || id >= formats.size())
+                continue;
+            if (columnStyles.isEmpty())
+                columnStyles.fill(0, Columns);
+            std::fill(columnStyles.begin() + first - 1, columnStyles.begin() + last, id);
+            continue;
+        }
+        if (!attrs.hasAttribute("s"))
+            continue;
+        const int id = attrs.value("s").toInt();
+        if (id < 0 || id >= formats.size())
+            continue;
+        if (element == "row") {
+            const int r = attrs.value("r").toInt();
+            const auto custom = attrs.value("customFormat");
+            if (r >= 1 && r <= Rows && custom != "0" && custom != "false")
+                rowStyles.insert(r - 1, id);
+        } else {
+            auto pos = position(attrs.value("r").toString());
+            if (pos.x() >= 0)
+                ids.insert(key(pos.y(), pos.x()), id);
+        }
     }
 }
 void Sheet::refreshScales(Engine &engine) {
@@ -194,7 +242,36 @@ void Sheet::refreshScales(Engine &engine) {
     }
 }
 
-Obj Sheet::format(int r, int c) const { return formats.value(ids.value(key(r, c))); }
+int Sheet::styleId(int r, int c) const {
+    auto cell = ids.constFind(key(r, c));
+    if (cell != ids.cend())
+        return cell.value();
+    return rowStyles.value(r, columnStyles.value(c));
+}
+
+Obj Sheet::format(int r, int c) const { return formats.value(styleId(r, c)); }
+
+Obj Sheet::stylePreset(int r, int c) const {
+    // Presets are local settings and have to work across workbooks. Store
+    // resolved colors and patterns, never workbook-specific border IDs.
+    Obj result = format(r, c);
+    const auto &lines = border(r, c);
+    Obj edges;
+    for (auto side : {Borders::Left, Borders::Right, Borders::Top, Borders::Bottom, Borders::Up, Borders::Down})
+        if (lines[side])
+            edges[Borders::key(side)] = lines[side].json();
+    if (!edges.isEmpty())
+        result["edges"] = edges;
+    return result;
+}
+
+const Borders::Cell &Sheet::border(int r, int c) const {
+    static const Borders::Cell none{};
+    if (borders.isEmpty() || r < 0 || c < 0 || c >= Columns || r >= Rows)
+        return none;
+    const int style = styleId(r, c);
+    return style >= 0 && style < borders.size() ? borders.at(style) : none;
+}
 
 Obj Cells::cell(int r, int c) const {
     if (r < 0 || c < 0 || r >= Rows || c >= Columns || sheet.name.isEmpty())

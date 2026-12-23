@@ -13,6 +13,8 @@
 #include "quick_edit_test.h"
 #include "picture_test.h"
 #include "function_test.h"
+#include "data_tools_test.h"
+#include "border_test.h"
 #include "conditional_test.h"
 #include "validation_test.h"
 #include "chart_test.h"
@@ -63,9 +65,11 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        GreenBordersTest::run(win, tmp);
         GreenPictureTest::run(win, tmp);
         GreenQuickEditTest::run(win, tmp);
         GreenFunctionsTest::run(win, tmp);
+        GreenDataTest::run(win,tmp);
         GreenStructureTest::run(win, tmp);
         checkValidationLists(win, win.grid, win.cells);
         QTest::qWait(150);

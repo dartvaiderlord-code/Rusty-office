@@ -9,6 +9,7 @@
             qFatal("Failed: %s (%d)", #expr, __LINE__);                                                      \
     } while (false)
 
+#include "text_tools_test.h"
 class BlueTest {
     static QByteArray pictureSample(const QString &path) {
         QImage tile(4, 3, QImage::Format_RGB32);
@@ -396,6 +397,342 @@ class BlueTest {
         REQUIRE(win.openFile({}));
     }
 
+    static void checkPictureGestures(Blue &win, const QTemporaryDir &tmp) {
+        REQUIRE(win.openFile({}));
+        auto doc = win.edit->document();
+        auto viewport = win.edit->viewport();
+        win.edit->insertPlainText("📘 Фото \nПродажи выросли на 18 %.\nОтчёт за первый квартал");
+        auto text = win.edit->toPlainText();
+        auto first = win.edit->textCursor();
+        first.movePosition(QTextCursor::Start);
+        first.movePosition(QTextCursor::EndOfBlock);
+        pictures::Source source;
+        QImage chart(300, 180, QImage::Format_ARGB32_Premultiplied);
+        chart.fill(QColor("#eaf2fe"));
+        QPainter p(&chart);
+        p.setPen(QColor("#244479"));
+        p.setFont(QFont("Sans Serif", 12, QFont::DemiBold));
+        p.drawText(16, 29, "Продажи по месяцам");
+        p.setFont(QFont("Sans Serif", 10));
+        for (int i = 0; i < 6; ++i) {
+            int amount = QVector<int>{32, 55, 69, 54, 74, 92}.at(i);
+            p.fillRect(20 + i * 45, 146 - amount, 30, amount, QColor(i == 5 ? "#158675" : "#4884d8"));
+            p.drawText(QRect(20 + i * 45, 148, 30, 25), Qt::AlignCenter, QString::number(i + 1));
+        }
+        p.end();
+        source.pixels = chart;
+        win.placePicture(first, source);
+        auto file = tmp.filePath("Перемещение.docx");
+        REQUIRE(win.saveFile(file) && win.openFile(file));
+        auto image = [&] {
+            auto pos = win.edit->toPlainText().indexOf(QChar::ObjectReplacementCharacter);
+            REQUIRE(pos >= 0);
+            QTextCursor cursor(doc);
+            cursor.setPosition(pos);
+            auto found = TextEditor::pictureAt(cursor);
+            REQUIRE(!found.isNull());
+            win.edit->setTextCursor(found);
+            return found;
+        };
+        auto extent = [&] { return pictures::fromSelection(image()).extent; };
+        REQUIRE(extent() == chart.size());
+        QApplication::setActiveWindow(&win);
+        win.paper->focusEditor();
+        QTest::qWait(290);
+        REQUIRE(win.grab().save("blue-picture-handles.png"));
+        auto drag = [&](QPoint start, QPoint end, Qt::KeyboardModifiers modifiers, bool cancel, QString screenshot = {}) {
+            QTest::mousePress(viewport, Qt::LeftButton, modifiers, start);
+            QMouseEvent move(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton, modifiers);
+            QApplication::sendEvent(viewport, &move);
+            if (!screenshot.isEmpty())
+                REQUIRE(win.grab().save(screenshot));
+            if (cancel)
+                QTest::keyClick(win.paper, Qt::Key_Escape);
+            QTest::mouseRelease(viewport, Qt::LeftButton, modifiers, end);
+        };
+        auto frame = win.edit->pictureRect(image());
+        for (auto corner : {frame.topLeft(), frame.topRight(), frame.bottomLeft(), frame.bottomRight()}) {
+            QPoint change(corner.x() == frame.left() ? -50 : 50, corner.y() == frame.top() ? -30 : 30);
+            drag(corner, corner + change, Qt::NoModifier, false);
+            REQUIRE(extent() == QSize(350, 210));
+            win.history(false);
+            REQUIRE(extent() == chart.size());
+        }
+        QPoint right(frame.right(), frame.center().y());
+        drag(right, right + QPoint(40, 0), Qt::NoModifier, false);
+        REQUIRE(extent() == QSize(340, 180));
+        win.history(false);
+        REQUIRE(extent() == chart.size());
+        drag(right, right + QPoint(50, 0), Qt::ShiftModifier, false);
+        REQUIRE(extent() == QSize(350, 210));
+        win.history(false);
+        REQUIRE(extent() == chart.size());
+        auto target = doc->find("Продажи");
+        target.clearSelection();
+        auto to = win.edit->cursorRect(target).center();
+        auto original = win.edit->toPlainText();
+        drag(frame.center(), to, Qt::NoModifier, true);
+        REQUIRE(win.edit->toPlainText() == original);
+        drag(frame.center(), to, Qt::ControlModifier, false);
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
+        win.history(false);
+        REQUIRE(win.edit->toPlainText() == original);
+        REQUIRE(extent() == chart.size());
+        drag(frame.center(), to, Qt::NoModifier, false, "blue-picture-move.png");
+        REQUIRE(image().block().blockNumber() == 1);
+        REQUIRE(QString(win.edit->toPlainText()).remove(QChar::ObjectReplacementCharacter) == text);
+        auto changes = win.source->changes(WordSnapshot(doc));
+        REQUIRE(changes && changes->size() == 1);
+        auto move = changes->first().toObject();
+        REQUIRE(move["op"] == "patch_picture_move" && move["paragraph"] == 0 && move["offset"] == 7);
+        REQUIRE(move["to_paragraph"] == 1 && move["to_offset"] == 7);
+        win.history(false);
+        REQUIRE(win.edit->toPlainText() == original);
+        win.history(true);
+        REQUIRE(image().block().blockNumber() == 1);
+        QTimer::singleShot(50, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg);
+            auto width = dlg->findChild<QDoubleSpinBox *>("pictureWidthCm");
+            auto scale = dlg->findChild<QDoubleSpinBox *>("pictureScale");
+            REQUIRE(width && scale);
+            width->setValue(6.35);
+            REQUIRE(dlg->findChild<QSpinBox *>("pictureWidth")->value() == 240);
+            REQUIRE(dlg->findChild<QSpinBox *>("pictureHeight")->value() == 144);
+            REQUIRE(scale->value() == 80.);
+            scale->setValue(75.);
+            REQUIRE(dlg->findChild<QSpinBox *>("pictureWidth")->value() == 225);
+            dlg->findChild<QComboBox *>("pictureAlignment")->setCurrentIndex(2);
+            REQUIRE(dlg->grab().save("blue-picture-size.png"));
+            dlg->accept();
+        });
+        win.edit->resizePicture(image());
+        REQUIRE(extent() == QSize(225, 135));
+        REQUIRE(image().blockFormat().alignment() & Qt::AlignHCenter);
+        win.history(false);
+        REQUIRE(extent() == chart.size());
+        REQUIRE(!(image().blockFormat().alignment() & Qt::AlignHCenter));
+        win.history(true);
+        REQUIRE(extent() == QSize(225, 135));
+        changes = win.source->changes(WordSnapshot(doc));
+        REQUIRE(changes && changes->size() == 3);
+        auto moved = tmp.filePath("Другое расположение.docx");
+        REQUIRE(win.saveFile(moved) && win.source && win.openFile(moved));
+        REQUIRE(image().block().blockNumber() == 1);
+        REQUIRE(image().selectionStart() - image().block().position() == 7);
+        REQUIRE(extent() == QSize(225, 135));
+        REQUIRE(image().blockFormat().alignment() & Qt::AlignHCenter);
+        REQUIRE(pictures::fromSelection(image()).pixels == chart);
+        REQUIRE(win.openFile({}));
+    }
+
+    static void checkTableProperties(Blue &win, const QTemporaryDir &tmp) {
+        REQUIRE(win.openFile({}));
+        auto doc = win.edit->document();
+        auto grid = win.edit->textCursor().insertTable(4, 3, tableStyle());
+        blueTable::apply(grid, blueTable::preset(1));
+        const QStringList labels{"Показатель", "План", "Факт", "Январь", "180", "195",
+                                 "Февраль", "220", "235", "Март", "310", "322"};
+        for (int i = 0; i < labels.size(); ++i)
+            grid->cellAt(i / 3, i % 3).firstCursorPosition().insertText(labels.at(i));
+        auto target = grid->cellAt(1, 1).firstCursorPosition();
+        win.edit->setTextCursor(target);
+        auto original = blueTable::Properties(grid->format()).value();
+        QMenu menu;
+        win.edit->tableActions(&menu, target);
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->windowTitle() == "Свойства таблицы");
+            auto spin = [&](QString name, double value) {
+                auto field = dlg->findChild<QDoubleSpinBox *>(name);
+                REQUIRE(field);
+                field->setValue(value);
+            };
+            auto combo = [&](QString name, int index) {
+                auto field = dlg->findChild<QComboBox *>(name);
+                REQUIRE(field);
+                field->setCurrentIndex(index);
+            };
+            auto click = [&](QString name) {
+                auto button = dlg->findChild<QPushButton *>(name);
+                REQUIRE(button && button->isEnabled());
+                button->click();
+            };
+            auto tabs = dlg->findChild<QTabWidget *>("tablePropertyPages");
+            REQUIRE(tabs && tabs->currentIndex() == 0);
+            spin("preferredWidth", 15.);
+            spin("columnWidth", 4.5);
+            spin("rowHeight", 1.3);
+            combo("heightRule", 2);
+            combo("tableAlignment", 1);
+            REQUIRE(dlg->grab().save("blue-properties.png"));
+            tabs->setCurrentIndex(1);
+            spin("preferredCellWidth", 3.75);
+            combo("horizontalAlignment", 1);
+            combo("verticalAlignment", 2);
+            spin("padding_left", .25);
+            combo("paddingScope", 1);
+            spin("padding_right", .35);
+            REQUIRE(dlg->grab().save("blue-cells.png"));
+            tabs->setCurrentIndex(2);
+            combo("borderStyle", 2);
+            spin("borderWidth", 1.);
+            click("innerBorders");
+            combo("borderStyle", 1);
+            spin("borderWidth", 1.5);
+            click("outerBorders");
+            REQUIRE(dlg->grab().save("blue-borders.png"));
+            combo("borderScope", 1);
+            combo("borderStyle", 0);
+            spin("borderWidth", 2.);
+            click("border_bottom");
+            auto palette = dlg->findChild<QPushButton *>("cellFill")->menu();
+            REQUIRE(palette);
+            palette->popup(dlg->mapToGlobal(QPoint(15, 15)));
+            for (auto chip : palette->findChildren<QToolButton *>())
+                if (chip->toolTip() == "#FFC000")
+                    chip->click();
+            REQUIRE(!palette->isVisible());
+            dlg->accept();
+        });
+        trigger(&menu, "Свойства таблицы…");
+        auto verify = [](QTextTable *table) {
+            REQUIRE(table && table->columns() == 3 && table->rows() == 4);
+            auto model = blueTable::Properties(table->format());
+            auto cell = model.cells.value({1, 1});
+            REQUIRE(model.root["align"] == "center");
+            REQUIRE(!model.root["autofit"].toBool(true));
+            REQUIRE(qAbs(model.root["widths_cm"].toArray().at(1).toDouble() - 4.5) < .002);
+            REQUIRE(qAbs(model.root["heights_cm"].toArray().at(1).toDouble() - 1.3) < .002);
+            REQUIRE(model.root["height_rules"].toArray().at(1) == "exact");
+            REQUIRE(qAbs(model.root["padding_cm"].toObject()["left"].toDouble() - .25) < .002);
+            REQUIRE(qAbs(cell["width_cm"].toDouble() - 3.75) < .002);
+            REQUIRE(qAbs(cell["padding_cm"].toObject()["right"].toDouble() - .35) < .002);
+            REQUIRE(cell["valign"] == "bottom");
+            REQUIRE(cell["fill"] == "FFC000");
+            auto lines = model.root["borders"].toObject();
+            REQUIRE(lines["top"].toObject()["style"] == "double");
+            REQUIRE(lines["top"].toObject()["width_pt"].toDouble() == 1.5);
+            REQUIRE(lines["inside_h"].toObject()["style"] == "dashed");
+            REQUIRE(cell["borders"].toObject()["bottom"].toObject()["width_pt"].toDouble() == 2.);
+            auto target = table->cellAt(1, 1);
+            REQUIRE(target.firstCursorPosition().blockFormat().alignment() & Qt::AlignHCenter);
+            REQUIRE(target.format().background().color() == QColor("#FFC000"));
+            REQUIRE(target.format().toTableCellFormat().bottomBorderStyle() == QTextFrameFormat::BorderStyle_Solid);
+        };
+        verify(grid);
+        win.history(false);
+        REQUIRE(blueTable::Properties(grid->format()).value() == original);
+        win.history(true);
+        verify(grid);
+        auto file = tmp.filePath("Свойства.docx");
+        REQUIRE(win.saveFile(file) && win.openFile(file));
+        auto found = doc->find("180");
+        grid = found.currentTable();
+        verify(grid);
+        win.edit->setTextCursor(found);
+        QApplication::setActiveWindow(&win);
+        win.paper->focusEditor();
+        QTest::qWait(300);
+        REQUIRE(win.grab().save("blue-table-result.png"));
+        auto drag = [&](bool column, bool cancel) {
+            auto viewport = win.edit->viewport();
+            const auto corner = win.edit->cursorRect(grid->cellAt(0, 0).firstCursorPosition()).center();
+            QPoint start;
+            int stop = column ? viewport->width() : viewport->height();
+            for (int i = column ? corner.x() : corner.y(); i < stop; ++i) {
+                QPoint point = column ? QPoint(i, corner.y()) : QPoint(corner.x() + 15, i);
+                auto hit = blueTable::nearEdge(win.edit, point);
+                if (hit && hit->column == column && hit->index == 0) {
+                    start = column ? QPoint(hit->edge, point.y()) : QPoint(point.x(), hit->edge);
+                    break;
+                }
+            }
+            REQUIRE(!start.isNull());
+            auto end = start + (column ? QPoint(38, 0) : QPoint(0, 38));
+            QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+            QMouseEvent move(QEvent::MouseMove, end, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(viewport, &move);
+            if (cancel)
+                QTest::keyClick(win.paper, Qt::Key_Escape);
+            else if (column)
+                REQUIRE(win.grab().save("blue-table-drag.png"));
+            QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, end);
+        };
+        auto oldWidths = blueTable::columnWidths(grid);
+        drag(true, true);
+        REQUIRE(blueTable::columnWidths(grid) == oldWidths);
+        drag(true, false);
+        auto newWidths = blueTable::columnWidths(grid);
+        REQUIRE(qAbs(newWidths.at(0) - oldWidths.at(0) - 1.) < .01);
+        REQUIRE(qAbs(newWidths.at(1) - oldWidths.at(1) + 1.) < .01);
+        auto resized = win.source->changes(WordSnapshot(doc));
+        REQUIRE(resized && resized->size() == 1);
+        auto sizes = resized->first().toObject()["properties"].toObject();
+        REQUIRE(sizes["widths_cm"].toArray().at(2).isNull());
+        REQUIRE(sizes["cells"].toArray().first().toObject()["width_cm"] == 3.75);
+        win.history(false);
+        verify(grid);
+        auto oldHeights = blueTable::rowHeights(grid);
+        drag(false, false);
+        REQUIRE(qAbs(blueTable::rowHeights(grid).at(0) - oldHeights.at(0) - 1.) < .01);
+        win.history(false);
+        verify(grid);
+        auto selected = blueTable::select(grid, QRect(0, 1, 2, 2));
+        REQUIRE(blueTable::selection(selected) == QRect(0, 1, 2, 2));
+        auto previous = blueTable::Properties(grid->format());
+        blueTable::resize(selected, blueTable::SizeAction::EqualWidths);
+        auto widths = blueTable::columnWidths(grid);
+        REQUIRE(qAbs(widths.at(0) - widths.at(1)) < .001);
+        win.history(false);
+        verify(grid);
+        blueTable::resize(selected, blueTable::SizeAction::EqualHeights);
+        auto heights = blueTable::rowHeights(grid);
+        REQUIRE(qAbs(heights.at(1) - heights.at(2)) < .001);
+        win.history(false);
+        blueTable::resize(found, blueTable::SizeAction::FitText);
+        REQUIRE(blueTable::Properties(grid->format()).root["autofit"].toBool());
+        win.history(false);
+        blueTable::resize(found, blueTable::SizeAction::FitPage);
+        widths = blueTable::columnWidths(grid);
+        REQUIRE(qAbs(widths.at(0) + widths.at(1) + widths.at(2) - blueTable::pageWidth(grid)) < .01);
+        win.history(false);
+        verify(grid);
+        QMenu editMenu;
+        win.edit->tableActions(&editMenu, selected);
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QTabWidget *>("tablePropertyPages")->currentIndex() == 2);
+            REQUIRE(dlg->findChild<QComboBox *>("borderScope")->currentIndex() == 1);
+            dlg->findChild<QComboBox *>("borderStyle")->setCurrentIndex(3);
+            dlg->findChild<QPushButton *>("innerBorders")->click();
+            dlg->accept();
+        });
+        trigger(&editMenu, "Границы и заливка…");
+        auto changes = win.source->changes(WordSnapshot(doc));
+        REQUIRE(changes && changes->size() == 1);
+        auto patch = changes->first().toObject();
+        REQUIRE(patch["op"] == "patch_table_properties");
+        REQUIRE(patch["properties"].toObject().keys() == QStringList{"cells"});
+        REQUIRE(patch["properties"].toObject()["cells"].toArray().size() == 4);
+        auto adjusted = tmp.filePath("Границы.docx");
+        REQUIRE(win.saveFile(adjusted) && win.source && win.openFile(adjusted));
+        grid = doc->find("180").currentTable();
+        REQUIRE(grid);
+        auto after = blueTable::Properties(grid->format());
+        REQUIRE(after.cells.value({1, 0})["borders"].toObject()["right"].toObject()["style"] == "dotted");
+        REQUIRE(after.cells.value({1, 1})["borders"].toObject()["left"].toObject()["style"] == "dotted");
+        REQUIRE(after.root["widths_cm"] == previous.root["widths_cm"]);
+        REQUIRE(doc->find("180").charFormat().isValid());
+        QMenu insert;
+        win.edit->tableActions(&insert, grid->cellAt(0, 0).firstCursorPosition());
+        trigger(&insert, "Вставить столбец слева");
+        REQUIRE(blueTable::Properties(grid->format()).cells.value({1, 2})["fill"] == "FFC000");
+        REQUIRE(blueTable::Properties(grid->format()).root["widths_cm"].toArray().size() == 4);
+        win.history(false);
+        REQUIRE(win.openFile({}));
+    }
+
     static void checkTables(Blue &win, const QTemporaryDir &tmp) {
         REQUIRE(win.openFile({}));
         QTimer::singleShot(40, &win, [] {
@@ -623,6 +960,17 @@ class BlueTest {
         auto frame = win.edit->document()->rootFrame()->frameFormat();
         auto start = win.paper->mapFromScene(QPointF(0, 0)).x() +
                      qRound((frame.leftMargin() + win.edit->frameWidth()) * 1.25);
+        auto originalPage = documentPage(win.edit->document());
+        auto originalMargin = originalPage["margins_mm"].toObject()["left"].toDouble();
+        QTest::mousePress(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start - 13, 14));
+        QTest::mouseRelease(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start - 13 + 47, 14));
+        auto adjusted = documentPage(win.edit->document())["margins_mm"].toObject()["left"].toDouble();
+        REQUIRE(qAbs(adjusted - originalMargin - 10) < 0.6);
+        auto pageDelta = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(pageDelta && pageDelta->size() == 1 && pageDelta->first().toObject()["op"] == "patch_page_setup");
+        REQUIRE(qFuzzyIsNull(win.edit->textCursor().blockFormat().textIndent()));
+        win.history(false);
+        REQUIRE(!win.modified && documentPage(win.edit->document()) == originalPage);
         QTest::mousePress(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start, 5));
         QTest::mouseRelease(win.ruler, Qt::LeftButton, Qt::NoModifier, QPoint(start + 47, 5));
         auto fmt = win.edit->textCursor().blockFormat();
@@ -707,8 +1055,14 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        checkTableProperties(win, tmp);
+        BlueTextToolsTest::run(win,tmp);
+        win.activateWindow();
+        win.paper->focusEditor();
+        QTest::qWait(60);
         checkEditing(win, tmp);
         checkPictures(win, tmp);
+        checkPictureGestures(win, tmp);
         checkTables(win, tmp);
         QTest::qWait(100);
         QTest::keyClicks(win.paper, "Alpha");

@@ -388,6 +388,27 @@ def check_sheet_drawing(binary, root):
     assert sheet["C2"].value == 2.5 and sheet["C2"].number_format == NUMBER_CODE
     assert sheet["D2"].value == FORMULA and sheet["D2"].number_format == "0.00"
     assert sheet["D2"].fill.fgColor.rgb == "FFDCEEDD" and sheet["D2"].font.bold
+    framed = root / "borders.xlsx"
+    request(binary, styled, {"op": "change_layout", "sheet": "Input", "changes": [
+        {"action": "borders", "range": "A1:D3", "inside_h": {"style": "dashed"},
+         "inside_v": {"style": "mediumDashed"}, "top": {"style": "double", "color": "0D5056"}},
+        {"action": "borders", "range": "B2", "left": {"style": "none"},
+         "diagonal_down": {"style": "dashDot", "color": "983C88"}},
+        {"action": "patch_style", "range": "A1:D3", "format": {"italic": True, "wrap": True}},
+    ]}, framed)
+    check_parts(styled, framed, {"xl/styles.xml", "xl/worksheets/sheet1.xml"}, ["xl/charts/"])
+    after = openpyxl.load_workbook(framed)["Input"]
+    assert after["A1"].border.top.style == "double" and after["A1"].border.top.color.rgb == "FF0D5056"
+    assert after["B2"].border.diagonalDown and after["B2"].border.diagonal.style == "dashDot"
+    assert after["B2"].border.left.style is None and after["A2"].border.right.style is None
+    assert after["B2"].border.right.style == after["C2"].border.left.style == "mediumDashed"
+    assert after["B2"].border.bottom.style == after["B3"].border.top.style == "dashed"
+    for address in ("A1", "B2", "C2", "D2"):
+        old, new = sheet[address], after[address]
+        assert new.number_format == old.number_format and new.value == old.value
+        assert new.font.bold == old.font.bold and new.font.italic and new.alignment.wrap_text
+        assert new.fill.fgColor.rgb == old.fill.fgColor.rgb
+    print("Excel outer, shared and diagonal borders, mixed formats, date and formula preservation OK")
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     request(binary, styled, {"op": "edit_sheet_picture", "sheet": "Unit Price", "picture": {
         "action": "insert", "at": "C7", "width_px": 84, "height_px": 64, "png": png

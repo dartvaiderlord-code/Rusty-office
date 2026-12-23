@@ -1,3 +1,4 @@
+#include "color_menu.h"
 #include "office.h"
 #include "document.h"
 #include "equation.h"
@@ -5,8 +6,8 @@
 #include "stories.h"
 #include "ruler.h"
 #include "editing.h"
-#include "pictures.h"
-#include "tables.h"
+#include "picturehandles.h"
+#include "tableresize.h"
 
 #include "clipboard.h"
 
@@ -48,68 +49,62 @@ class TextEditor : public QTextEdit {
             return new MathClipboard(cursor);
         return QTextEdit::createMimeDataFromSelection();
     }
-    struct PictureDrag {
-        QTextCursor cursor;
-        QPoint press;
-        QRect original, preview;
-    };
-    std::optional<PictureDrag> pictureDrag;
+    std::optional<pictures::Drag> pictureDrag;
+    std::optional<blueTable::Resize> tableDrag;
     QRect previousOutline;
-    static QRect grip(QRect frame) {
-        return frame.isEmpty() ? QRect() : QRect(frame.bottomRight() - QPoint(5, 5), QSize(11, 11));
-    }
-    bool overGrip(QPoint pos) const {
+    std::optional<pictures::Drag> pictureHit(QPoint point) const {
         if (painting || isReadOnly())
-            return false;
+            return {};
+        auto cursor = textCursor();
+        auto frame = pictureRect(cursor);
+        auto axis = pictures::handleAt(frame, point);
+        if (!axis.isNull() || frame.contains(point))
+            return pictures::Drag(cursor, point, axis, frame);
+        cursor = pictureAt(cursorForPosition(point));
+        frame = pictureRect(cursor);
+        if (frame.contains(point))
+            return pictures::Drag(cursor, point, {}, frame);
+        return {};
+    }
+    void drawPictureFrame(QPainter &p) {
+        if (painting || isReadOnly())
+            return;
         auto frame = pictureRect(textCursor());
-        return !frame.isEmpty() && grip(frame).adjusted(-3, -3, 3, 3).contains(pos);
-    }
-    void drawPictureFrame(QPainter &p) const {
-        if (painting || isReadOnly())
-            return;
-        auto frame = pictureDrag ? pictureDrag->preview : pictureRect(textCursor());
-        if (frame.isEmpty())
-            return;
-        p.save();
-        const QColor blue("#175bc4");
-        p.setPen(QPen(Qt::white, 3));
-        p.drawRect(frame);
-        p.setPen(QPen(blue, 1, pictureDrag ? Qt::DashLine : Qt::SolidLine));
-        p.drawRect(frame);
-        p.setPen(QPen(Qt::white, 2));
-        p.setBrush(blue);
-        p.drawRect(grip(frame));
-        if (pictureDrag) {
-            const QString label = QString("%1 × %2 пкс").arg(frame.width()).arg(frame.height());
-            auto size = p.fontMetrics().size(Qt::TextSingleLine, label) + QSize(16, 8);
-            QRect badge(frame.bottomRight() - QPoint(size.width(), size.height() + 10), size);
-            badge.moveLeft(qBound(0, badge.left(), qMax(0, viewport()->width() - badge.width())));
-            badge.moveTop(qMax(0, badge.top()));
-            p.fillRect(badge, blue);
-            p.drawText(badge, Qt::AlignCenter, label);
+        if (!frame.isEmpty()) {
+            // The handles show selection. Restore the actual image colours
+            // over QTextEdit's semi-transparent selection highlight.
+            p.save();
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.drawImage(frame, pictures::fromSelection(textCursor()).pixels);
+            p.restore();
         }
-        p.restore();
-    }
-    void trackSize(QPoint pos) {
-        auto &drag = *pictureDrag;
-        auto delta = pos - drag.press;
-        auto size = drag.original.size();
-        // Project both components onto the original diagonal. Qt delivers
-        // viewport coordinates after the graphics view has undone its zoom.
-        QPointF axis(size.width(), size.height());
-        auto scale = 1. + QPointF::dotProduct(delta, axis) / QPointF::dotProduct(axis, axis);
-        auto requested = QSize(qMax(1, qRound(size.width() * scale)), qMax(1, qRound(size.height() * scale)));
-        drag.preview.setSize(pictures::fit(requested, pictureArea()));
-        viewport()->update();
+        if (pictureDrag)
+            pictureDrag->paint(this, p);
+        else
+            pictures::outline(p, frame);
     }
     void mousePressEvent(QMouseEvent *event) override {
-        if (event->button() == Qt::LeftButton && overGrip(event->pos())) {
-            auto frame = pictureRect(textCursor());
-            pictureDrag = PictureDrag{textCursor(), event->pos(), frame, frame};
-            viewport()->setCursor(Qt::SizeFDiagCursor);
-            viewport()->update();
-            event->accept();
-            return;
+        if (event->button() == Qt::LeftButton) {
+            auto hit = pictureHit(event->pos());
+            if (hit && (!hit->axis.isNull() || !event->modifiers().testFlag(Qt::ShiftModifier))) {
+                if (hit->cursor != textCursor())
+                    setTextCursor(hit->cursor);
+                pictureDrag = *hit;
+                viewport()->setCursor(hit->axis.isNull() ? Qt::ClosedHandCursor : pictures::pointer(hit->axis));
+                viewport()->update();
+                event->accept();
+                return;
+            }
+        }
+        if (!painting && event->button() == Qt::LeftButton && event->modifiers() == Qt::NoModifier) {
+            tableDrag = blueTable::nearEdge(this, event->pos());
+            if (tableDrag) {
+                tableDrag->begin();
+                viewport()->setCursor(tableDrag->column ? Qt::SplitHCursor : Qt::SplitVCursor);
+                viewport()->update();
+                event->accept();
+                return;
+            }
         }
         if (painting && event->button() == Qt::LeftButton &&
             !event->modifiers().testFlag(Qt::ShiftModifier)) {
@@ -122,36 +117,53 @@ class TextEditor : public QTextEdit {
     }
     void mouseMoveEvent(QMouseEvent *event) override {
         if (pictureDrag) {
-            trackSize(event->pos());
+            pictureDrag->track(this, event, pictureArea());
             event->accept();
             return;
         }
-        if (!event->buttons() && overGrip(event->pos())) {
-            viewport()->setCursor(Qt::SizeFDiagCursor);
+        if (tableDrag) {
+            tableDrag->move(event->pos());
+            viewport()->update();
+            event->accept();
             return;
         }
-        if (viewport()->cursor().shape() == Qt::SizeFDiagCursor)
+        if (!event->buttons() && !painting) {
+            if (auto hit = pictureHit(event->pos())) {
+                viewport()->setCursor(pictures::pointer(hit->axis));
+                return;
+            }
+            if (auto hit = blueTable::nearEdge(this, event->pos())) {
+                viewport()->setCursor(hit->column ? Qt::SplitHCursor : Qt::SplitVCursor);
+                return;
+            }
+        }
+        auto shape = viewport()->cursor().shape();
+        if (shape == Qt::SizeFDiagCursor || shape == Qt::SizeBDiagCursor || shape == Qt::SizeAllCursor ||
+            shape == Qt::SizeHorCursor || shape == Qt::SizeVerCursor ||
+            shape == Qt::SplitHCursor || shape == Qt::SplitVCursor)
             viewport()->setCursor(Qt::IBeamCursor);
         QTextEdit::mouseMoveEvent(event);
     }
     void focusOutEvent(QFocusEvent *event) override {
         cancelPictureDrag();
+        cancelTableDrag();
         QTextEdit::focusOutEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent *event) override {
+        if (tableDrag && event->button() == Qt::LeftButton) {
+            auto drag = *tableDrag;
+            drag.move(event->pos());
+            cancelTableDrag();
+            if (!isReadOnly())
+                drag.commit();
+            event->accept();
+            return;
+        }
         if (pictureDrag && event->button() == Qt::LeftButton) {
-            trackSize(event->pos());
+            pictureDrag->track(this, event, pictureArea());
             auto drag = *pictureDrag;
             cancelPictureDrag();
-            // The preview never mutates the document. Commit just once.
-            if (!isReadOnly() && drag.cursor == textCursor() && drag.cursor.charFormat().isImageFormat() &&
-                drag.preview.size() != drag.original.size() && drag.press != event->pos()) {
-                auto fmt = drag.cursor.charFormat().toImageFormat();
-                fmt.setWidth(drag.preview.width());
-                fmt.setHeight(drag.preview.height());
-                drag.cursor.setCharFormat(fmt);
-                setTextCursor(drag.cursor);
-            }
+            drag.finish(this, duplicatePicture);
             event->accept();
             return;
         }
@@ -257,8 +269,9 @@ class TextEditor : public QTextEdit {
                 if (cell.isValid() && cell.row() == table->rows() - 1 && cell.column() == table->columns() - 1) {
                     if ((table->rows() + 1) * table->columns() <= 100000) {
                         cursor.beginEditBlock();
+                        blueTable::Properties saved(table->format());
                         table->appendRows(1);
-                        blueTable::apply(table, blueTable::style(table->format()));
+                        blueTable::structure(table, saved, true, table->rows() - 1, false, false);
                         cursor.endEditBlock();
                         setTextCursor(table->cellAt(table->rows() - 1, 0).firstCursorPosition());
                     }
@@ -309,6 +322,8 @@ class TextEditor : public QTextEdit {
         QTextEdit::paintEvent(event);
         QPainter p(viewport());
         drawPictureFrame(p);
+        if (tableDrag)
+            tableDrag->draw(p);
         if (paginated) {
             auto setup = documentPage(document());
             int count = document()->pageCount();
@@ -373,6 +388,14 @@ public:
         connect(this, &QTextEdit::selectionChanged, this, outline);
         connect(this, &QTextEdit::textChanged, this, outline);
     }
+    bool cancelTableDrag() {
+        if (!tableDrag)
+            return false;
+        tableDrag.reset();
+        viewport()->setCursor(Qt::IBeamCursor);
+        viewport()->update();
+        return true;
+    }
     bool cancelPictureDrag() {
         if (!pictureDrag)
             return false;
@@ -405,8 +428,10 @@ public:
     std::function<void()> editLink;
     std::function<void(const QMimeData *)> pastePicture;
     std::function<void(QTextCursor)> resizePicture;
+    std::function<void(QTextCursor, pictures::Source)> duplicatePicture;
     std::function<void(QMenu *, QTextCursor)> pictureActions;
     std::function<void(QTextCursor)> styleTable;
+    std::function<void(QTextCursor, int)> tableOptions;
     bool painting = false;
     std::function<void()> applyPaint;
     bool paginated = QSettings().value("view/pages", true).toBool();
@@ -453,6 +478,7 @@ public:
         if (!at.isValid())
             return;
         menu->addSeparator();
+        blueTable::menu(this, menu, cursor, tableOptions);
         if (styleTable)
             menu->addAction(glyph("palette"), "Оформление таблицы…", this,
                             [this, cursor] { styleTable(cursor); });
@@ -469,6 +495,7 @@ public:
                 if (!cell.isValid())
                     return;
                 int r = cell.row(), c = cell.column();
+                blueTable::Properties saved(grid->format());
                 cursor.beginEditBlock();
                 if (row) {
                     r += offset;
@@ -494,7 +521,7 @@ public:
                             target.insertFragment(range.selection());
                     }
                 }
-                blueTable::apply(grid, blueTable::style(grid->format()));
+                blueTable::structure(grid, saved, row, row ? r : c, remove, duplicate);
                 cursor.endEditBlock();
                 setTextCursor(grid->cellAt(qMin(r, grid->rows() - 1), qMin(c, grid->columns() - 1))
                                   .firstCursorPosition());
@@ -522,7 +549,14 @@ public:
     }
     QMenu *buildMenu(QPoint pos) {
         auto menu = createStandardContextMenu(pos);
-        tableActions(menu, cursorForPosition(pos));
+        auto target = cursorForPosition(pos);
+        auto current = textCursor();
+        if (target.currentTable() && target.currentTable() == current.currentTable()) {
+            auto cell = target.currentTable()->cellAt(target);
+            if (cell.isValid() && blueTable::selection(current).contains(cell.column(), cell.row()))
+                target = current;
+        }
+        tableActions(menu, target);
         auto picture = pictureAt(cursorForPosition(pos));
         if (!picture.isNull() && pictureActions)
             pictureActions(menu, picture);
@@ -691,6 +725,7 @@ class Blue : public OfficeWindow {
             current = std::move(next);
         });
         edit->cancelPictureDrag();
+        edit->cancelTableDrag();
         stopPainter();
         sample.reset();
         findBar->hide();
@@ -1238,7 +1273,7 @@ class Blue : public OfficeWindow {
         state->setText(edit->isReadOnly()
                            ? "Только чтение"
                            : metadata["format"].toString().toUpper() + "    •    " +
-                                 activePage["paper"].toString().toUpper() +
+                                 activePage["paper"].toString("Свой формат").toUpper() +
                                  (activePage["orientation"] == "landscape" ? "    •    Альбомная" : ""));
     }
     void updateCounter() {
@@ -1882,6 +1917,11 @@ class Blue : public OfficeWindow {
         auto previous = cursor.charFormat();
         cursor.beginEditBlock();
         cursor.removeSelectedText();
+        if (input.paragraphAlignment) {
+            QTextBlockFormat block;
+            block.setAlignment(*input.paragraphAlignment);
+            cursor.mergeBlockFormat(block);
+        }
         cursor.insertImage(format);
         cursor.endEditBlock();
         if (replace)
@@ -1915,12 +1955,19 @@ class Blue : public OfficeWindow {
             placePicture(cursor, *result, true);
             return;
         }
+        cursor.beginEditBlock();
+        if (result->paragraphAlignment) {
+            QTextBlockFormat block;
+            block.setAlignment(*result->paragraphAlignment);
+            cursor.mergeBlockFormat(block);
+        }
         if (before.extent != result->extent) {
             auto format = cursor.charFormat().toImageFormat();
             format.setWidth(result->extent.width());
             format.setHeight(result->extent.height());
             cursor.setCharFormat(format);
         }
+        cursor.endEditBlock();
         edit->setTextCursor(cursor);
         paper->focusEditor();
     }
@@ -2213,7 +2260,7 @@ class Blue : public OfficeWindow {
             replacement->selectAll();
         });
         shortcut(Qt::Key_Escape, [this, close] {
-            if (edit->cancelPictureDrag())
+            if (edit->cancelPictureDrag() || edit->cancelTableDrag())
                 return;
             if (edit->painting)
                 stopPainter();
@@ -2223,6 +2270,10 @@ class Blue : public OfficeWindow {
         body->addWidget(findBar);
         findBar->hide();
     }
+    void textTools();
+    void cleanSpaces();
+    void convertTextTable(bool intoTable);
+    void reorderParagraphs(QString op);
     void tools() {
         auto home = tab("Главная");
         auto paste = clipboardGroup(
@@ -2231,6 +2282,9 @@ class Blue : public OfficeWindow {
         paste->addAction("Только текст     Ctrl+Shift+V", edit, &TextEditor::plainPaste);
         edit->pastePicture = [this](const QMimeData *data) {
             attempt([&] { placePicture(edit->textCursor(), pictures::fromClipboard(data)); });
+        };
+        edit->duplicatePicture = [this](QTextCursor target, pictures::Source image) {
+            attempt([&] { placePicture(target, image, true); });
         };
         edit->resizePicture = [this](QTextCursor cursor) { attempt([&] { pictureTools(cursor); }); };
         edit->pictureActions = [this](QMenu *menu, QTextCursor cursor) { pictureMenu(menu, cursor); };
@@ -2304,17 +2358,18 @@ class Blue : public OfficeWindow {
                 apply(f);
             },
             false, true);
-        button(
-            r, "palette", "Цвет текста",
-            [this] {
-                auto color = QColorDialog::getColor(edit->textColor(), this, "Цвет текста");
-                if (color.isValid()) {
-                    QTextCharFormat f;
-                    f.setForeground(color);
-                    apply(f);
-                }
-            },
-            false, false, "#c53746");
+        auto applyColor = [this](QColor color) {
+            if (color.isValid()) {
+                QTextCharFormat f;
+                f.setForeground(color);
+                apply(f);
+            }
+        };
+        auto customColor = [this, applyColor] {
+            applyColor(QColorDialog::getColor(edit->textColor(), this, "Цвет текста"));
+        };
+        auto textColor = button(r, "palette", "Цвет текста", customColor, false, false, "#c53746");
+        OfficeColors::install(textColor, applyColor, customColor);
         auto clearFormat = button(r, "eraser", "Очистить оформление", [this] {
             if (!edit->isReadOnly()) {
                 auto cursor = edit->textCursor();
@@ -2466,6 +2521,13 @@ class Blue : public OfficeWindow {
                 ->setEnabled(!edit->isReadOnly() && pictures::available(QApplication::clipboard()->mimeData()));
             pictureMenu(images, TextEditor::pictureAt(edit->textCursor()));
         });
+        edit->tableOptions = [this](QTextCursor cursor, int page) {
+            attempt([&] {
+                if (!edit->isReadOnly() && blueTable::options(this, cursor, page))
+                    edit->setTextCursor(cursor);
+                paper->focusEditor();
+            });
+        };
         edit->styleTable = [this](QTextCursor cursor) { attempt([&] { table(cursor); }); };
         auto tableButton = button(group(insert, "Таблицы"), "table-2", "Таблица", [this] { table(); }, true);
         tableButton->setToolTip("Вставить таблицу или изменить оформление текущей таблицы");
@@ -2486,27 +2548,37 @@ class Blue : public OfficeWindow {
             if (!cursor.isNull())
                 pictureTools(cursor);
         }, true);
+        formatImage->setToolTip("Изменить размер и обрезать. Перетаскивайте рисунок за середину, "
+                                "тяните за угол для масштаба или за сторону для ширины и высоты.");
         auto imageCommands = new QMenu(formatImage);
         splitButton(formatImage, imageCommands);
         connect(imageCommands, &QMenu::aboutToShow, this, [this, imageCommands] {
             imageCommands->clear();
             pictureMenu(imageCommands, TextEditor::pictureAt(edit->textCursor()));
         });
-        auto formatTable = button(home, "palette", "Стиль таблицы", [this] {
-            if (edit->textCursor().currentTable())
-                table();
+        auto formatTable = button(home, "settings-2", "Свойства таблицы", [this] {
+            edit->tableOptions(edit->textCursor(), 0);
         }, true);
+        formatTable->setText("Свойства");
+        formatTable->setToolTip("Свойства таблицы. В меню доступны стили, вставка, удаление и автоподбор.");
         splitButton(formatTable, tables);
+        auto borderTable = button(home, "grid-2x2", "Границы и заливка", [this] {
+            edit->tableOptions(edit->textCursor(), 2);
+        }, true);
+        borderTable->setText("Границы");
         home->setAlignment(formatImage, Qt::AlignTop);
         home->setAlignment(formatTable, Qt::AlignTop);
-        auto context = [this, formatImage, formatTable] {
+        home->setAlignment(borderTable, Qt::AlignTop);
+        auto context = [this, formatImage, formatTable, borderTable] {
             auto cursor = edit->textCursor();
             const bool image = !edit->isReadOnly() && !TextEditor::pictureAt(cursor).isNull();
             const bool grid = !edit->isReadOnly() && cursor.currentTable();
             formatImage->setVisible(image);
             formatTable->setVisible(grid);
+            borderTable->setVisible(grid);
             formatImage->setEnabled(image);
             formatTable->setEnabled(grid);
+            borderTable->setEnabled(grid);
         };
         connect(edit, &QTextEdit::cursorPositionChanged, this, context);
         connect(edit, &QTextEdit::selectionChanged, this, context);
@@ -2555,7 +2627,7 @@ class Blue : public OfficeWindow {
         button(group(insert, "Поля страницы"), "file-text", "Колонтитулы", [this] { pageText(); }, true);
         auto layout = tab("Разметка");
         button(
-            group(layout, "Бумага и нумерация"), "ruler", "Параметры страницы", [this] { pageSettings(); },
+            group(layout, "Параметры страницы"), "ruler", "Поля и размер", [this] { pageSettings(); },
             true);
         button(
             group(layout, "Страница"), "between-horizontal-start", "Разрыв (Ctrl+Enter)",
@@ -2606,6 +2678,7 @@ class Blue : public OfficeWindow {
             sample.fill(color);
             palette->addAction(QIcon(sample), shade.second, this, [mark, color] { mark(QBrush(color)); });
         }
+        textTools();
         auto review = tab("Рецензирование");
         auto revisions = row();
         group(review, "Исправления")->addLayout(revisions);
@@ -2662,6 +2735,21 @@ class Blue : public OfficeWindow {
 
 public:
     Blue() : OfficeWindow("Blue") {
+        ruler->openPageSettings = [this] { pageSettings(); };
+        ruler->changeMargin = [this](bool left, double mm) {
+            if (edit->isReadOnly())
+                return;
+            auto doc = edit->document();
+            auto settings = documentPage(doc);
+            auto margins = settings["margins_mm"].toObject();
+            for (QString key : {"left", "right", "top", "bottom"})
+                margins[key] = margins.value(key).toDouble(20);
+            margins[left ? "left" : "right"] = mm;
+            if (paperSize(settings).width() - margins["left"].toDouble() - margins["right"].toDouble() < 1)
+                return;
+            settings["margins_mm"] = margins;
+            setDocumentPage(doc, settings);
+        };
         tools();
         findTools();
         warning->setStyleSheet("background:#fff4d8; color:#59451c; padding:6px 16px; font-size:13px;");
@@ -2700,9 +2788,11 @@ public:
         connect(edit, &QTextEdit::selectionChanged, this, [this] { selectionTimer.start(80); });
         connect(&selectionTimer, &QTimer::timeout, this, &Blue::updateStatistics);
     }
+    friend class BlueTextToolsTest;
     friend class BlueTest;
 };
 
+#include "text_tools.h"
 #ifdef OFFICE_TEST
 #include "test.cpp"
 #else

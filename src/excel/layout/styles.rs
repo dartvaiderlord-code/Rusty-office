@@ -158,7 +158,7 @@ fn register(
 // A custom format ID is meaningful only in its original workbook. Import the
 // code itself, reusing an existing definition when possible. Never renumber
 // imported formats or rewrite cells that happen to reference them.
-fn custom_number_format(
+pub(super) fn custom_number_format(
     root: Node<'_, '_>,
     code: &str,
     edits: &mut Vec<(Range<usize>, String)>,
@@ -255,7 +255,10 @@ pub(super) fn define(styles: &str, f: &CellFormat) -> Result<(String, usize)> {
     } else {
         0
     };
-    let border_id = if let Some(color) = &f.border {
+    let border_id = if !f.edges.is_empty() {
+        let border = table_style::borders::portable(&f.edges)?;
+        register(require(root, "borders")?, &border, 65490, &mut edits)?
+    } else if let Some(color) = &f.border {
         let color = rgb(color)?;
         let mut border = String::from("<border>");
         for side in ["left", "right", "top", "bottom"] {
