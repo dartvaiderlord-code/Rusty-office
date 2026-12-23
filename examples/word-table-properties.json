@@ -1,0 +1,55 @@
+{
+  "op": "word",
+  "edits": [
+    {
+      "op": "patch_table_style",
+      "table": 0,
+      "style": {
+        "header": true,
+        "banded": true,
+        "border": "537B96",
+        "fill": "FFFFFF",
+        "header_fill": "C7DFEF",
+        "row_fill": "EDF5F9"
+      }
+    },
+    {
+      "op": "patch_table_properties",
+      "table": 0,
+      "properties": {
+        "header": true,
+        "align": "center",
+        "autofit": false,
+        "widths_cm": [9, 5],
+        "heights_cm": [1.2, 0.9, 0],
+        "height_rules": ["exact", "at_least", "auto"],
+        "padding_cm": {"top": 0.15, "left": 0.3, "bottom": 0.15, "right": 0.3},
+        "borders": {
+          "top": {"style": "double", "color": "255172", "width_pt": 1.5},
+          "left": {"style": "single", "color": "255172", "width_pt": 1},
+          "bottom": {"style": "double", "color": "255172", "width_pt": 1.5},
+          "right": {"style": "single", "color": "255172", "width_pt": 1},
+          "inside_h": {"style": "dashed", "color": "537B96", "width_pt": 0.75},
+          "inside_v": {"style": "dotted", "color": "537B96", "width_pt": 0.5}
+        },
+        "cells": [
+          {"row": 0, "column": 0, "valign": "center", "align": "center"},
+          {"row": 0, "column": 1, "valign": "center", "align": "center"},
+          {"row": 1, "column": 1, "valign": "bottom", "align": "right"},
+          {
+            "row": 2,
+            "column": 1,
+            "valign": "center",
+            "align": "right",
+            "fill": "FFF0D0",
+            "padding_cm": {"left": 0.2, "right": 0.4},
+            "borders": {
+              "top": {"style": "none"},
+              "bottom": {"style": "single", "color": "A7600D", "width_pt": 2}
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

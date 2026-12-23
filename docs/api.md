@@ -18,6 +18,11 @@
 
 ## Новые команды редактирования
 
+- В [примере XLSX](../examples/borders.json) действие `borders` меняет только перечисленные линии. Задайте `range` и одну или несколько сторон из `left`, `right`, `top`, `bottom`, `inside_h`, `inside_v`, `diagonal_up`, `diagonal_down`. Линия задаётся объектом с `style` из SpreadsheetML и необязательным `color` из шести цифр RGB. Значение `{"style":"none"}` стирает линию. Обе диагонали ячейки используют один стиль. Объединения нужно захватывать полностью.
+- Действие `patch_style` в `change_layout` применяет только перечисленные в `format` свойства. Например, `{"action":"patch_style","range":"B2:D8","format":{"wrap":true,"italic":false}}`. Заливка `none` и цвет текста `auto` сбрасывают соответствующее свойство. Для границ используйте отдельное действие `borders`.
+- Внутри `word.edits` операция `patch_page_setup` принимает `setup` с полями `margins_mm` (все четыре стороны), `orientation` и размером бумаги `paper` или `custom_mm`. Достаточно указать только изменённые параметры. Для нестандартного листа задайте, например, `{"custom_mm":{"width":185,"height":255},"orientation":"landscape"}`. В миллиметрах должно выполняться 10 ≤ width ≤ height ≤ 558,8. Применяется к документу с одним разделом.
+- [Свойства таблицы DOCX](../examples/word-table-properties.json) и [перенос рисунка](word-patches.md) меняются через `patch_table_properties` и `patch_picture_move`.
+
 - [Сноски и колонтитулы](word-stories.md) — запрос `word_stories` и операция `patch_story` в запросе `word`.
 - [Исправления Word](review.md) — `review_changes`, `track_change`, `review_decision`.
 - [Строки и столбцы Excel](structure.md) — `shift_cells`.

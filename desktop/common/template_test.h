@@ -15,6 +15,91 @@ inline void checkTemplate(OfficeWindow &win) {
     checkVersionCopy(win, out, path);
     checkWorkspace(win, word);
     checkPrintJob(tmp);
+    QTimer pageTimer;
+    QObject::connect(&pageTimer, &QTimer::timeout, &win, [&] {
+        auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || dialog->objectName() != "pageSettings")
+            return;
+        pageTimer.stop();
+        auto preset = dialog->findChild<QComboBox *>("marginPreset");
+        auto unit = dialog->findChild<QComboBox *>("marginUnit");
+        auto left = dialog->findChild<QDoubleSpinBox *>("margin_left");
+        auto preview = dialog->findChild<QWidget *>("marginPreview");
+        auto buttons = dialog->findChild<QDialogButtonBox *>();
+        if (!preset || !unit || !left || !preview || !buttons)
+            qFatal("Missing page settings controls");
+        unit->setCurrentIndex(0);
+        preset->setCurrentIndex(2);
+        if (qAbs(left->value() - (word ? 12.7 : 6.35)) > .01)
+            qFatal("Incorrect narrow margins");
+        left->setValue(210);
+        if (buttons->button(QDialogButtonBox::Ok)->isEnabled())
+            qFatal("Margins outside page accepted");
+        preset->setCurrentIndex(1);
+        unit->setCurrentIndex(1);
+        preview->repaint();
+        const auto scale = qMin((preview->width() - 32) / 210., (preview->height() - 32) / 297.);
+        const auto x = (preview->width() - 210 * scale) / 2.;
+        QPoint at(qRound(x + left->value() * 10 * scale), preview->height() / 2);
+        QTest::mousePress(preview, Qt::LeftButton, Qt::NoModifier, at);
+        QTest::mouseRelease(preview, Qt::LeftButton, Qt::NoModifier,
+                            QPoint(qRound(x + 32 * scale), at.y()));
+        if (qAbs(left->value() - 3.2) > .11 || preset->currentIndex() != 0)
+            qFatal("Margin preview drag");
+        left->setValue(3.2);
+        if (!dialog->grab().save(word ? "blue-margins.png" : "green-margins.png"))
+            qFatal("Page setup screenshot");
+        if (word) {
+            auto paper=dialog->findChild<QComboBox *>("paperChoice");
+            paper->setCurrentIndex(paper->findData("custom"));
+            dialog->findChild<QDoubleSpinBox *>("paper_width")->setValue(185);
+            dialog->findChild<QDoubleSpinBox *>("paper_height")->setValue(255);
+        }
+        buttons->button(QDialogButtonBox::Ok)->click();
+    });
+    pageTimer.start(45);
+    auto pageSetup = pageDialog(&win, {{"paper","a4"}}, !word);
+    if (pageSetup["margins_mm"].toObject()["left"].toDouble() != 32)
+        qFatal("Page setup units");
+    if (word && (pageSetup.contains("paper") || paperSize(pageSetup)!=QSizeF(185,255)))
+        qFatal("Custom paper");
+    qInfo() << "Margin presets, units, validation and dragging OK";
+    bool guideOk = false;
+    QTimer guideTimer;
+    QObject::connect(&guideTimer,&QTimer::timeout,&win,[&] {
+        auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || dialog->objectName() != "shortcutGuide") return;
+        guideTimer.stop();
+        auto query = dialog->findChild<QLineEdit *>("keyQuery");
+        auto list = dialog->findChild<QTreeWidget *>("keyResults");
+        auto categories = dialog->findChild<QListWidget *>("keySections");
+        auto star = dialog->findChild<QPushButton *>("toggleFavorite");
+        if (!query || !list || !categories || !star || list->topLevelItemCount()<45)
+            qFatal("Shortcut guide missing commands");
+        categories->setCurrentRow(categories->count()-2);
+        if (!dialog->grab().save(word ? "blue-keys.png" : "green-keys.png"))
+            qFatal("Shortcut screenshot");
+        categories->setCurrentRow(0);
+        query->setText(word ? "АбЗаЦЫ вверх" : "ФУНКЦИЮ");
+        if (list->topLevelItemCount()!=1) qFatal("Shortcut search by title");
+        auto oldLabel=star->text();
+        star->click();
+        if (star->text()==oldLabel) qFatal("Shortcut pin failed");
+        star->click();
+        query->setText("Ctrl+Shift+S");
+        if (list->topLevelItemCount()<1) qFatal("Shortcut search by key");
+        query->setText("not-a-real-shortcut");
+        if (list->topLevelItemCount()!=0 || star->isEnabled()) qFatal("Shortcut empty filter");
+        guideOk=true;
+        dialog->accept();
+    });
+    QApplication::setActiveWindow(&win);
+    guideTimer.start(35);
+    QTest::keyClick(&win,Qt::Key_F1);
+    if (!guideOk) qFatal("F1 shortcut guide not opened");
+    QApplication::setActiveWindow(&win);
+    QTest::qWait(50);
+    qInfo() << "F1 shortcut guide, section, search and favorites OK";
     QByteArray png;
     QBuffer buffer(&png);
     buffer.open(QIODevice::WriteOnly);

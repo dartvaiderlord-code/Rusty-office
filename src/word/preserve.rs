@@ -4,6 +4,8 @@ mod comments;
 mod fields;
 mod format;
 mod links;
+mod page;
+mod relocate;
 mod resize;
 mod stories;
 mod tables;
@@ -15,8 +17,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
 pub(crate) use stories::word_stories;
-pub use tables::TableStyle;
+pub(crate) use tables::properties::table_properties;
 pub(crate) use tables::table_styles;
+pub use tables::{
+    TableStyle,
+    properties::{
+        Border as TableBorder, Cell as CellProperties, Side as TableSide, TableProperties,
+    },
+};
 
 const PART: &str = "word/document.xml";
 const MAX_XML: usize = 32 << 20;
@@ -39,13 +47,16 @@ struct Change<'a> {
 pub(crate) fn is_patch(edit: &Edit) -> bool {
     matches!(
         edit,
-        Edit::PatchStory { .. }
+        Edit::PatchPageSetup { .. }
+            | Edit::PatchStory { .. }
             | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
             | Edit::PatchTableStyle { .. }
+            | Edit::PatchTableProperties { .. }
             | Edit::PatchPictureSize { .. }
+            | Edit::PatchPictureMove { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. }
     )
@@ -53,15 +64,47 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
 
 pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Vec<u8>> {
     let mut pending = HashMap::new();
+    let mut page_setup = None;
     let mut formatting = HashMap::new();
     let mut styles = HashMap::new();
+    let mut layouts = HashMap::new();
     let mut pictures = resize::Pictures::new();
+    let mut moves = 0;
     let mut links = false;
     let mut comments = false;
     let mut stories = false;
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchPictureMove {
+                paragraph,
+                offset,
+                from_width_px,
+                from_height_px,
+                to_paragraph,
+                to_offset,
+            } => {
+                let key = (*offset, resize::extent(*from_width_px, *from_height_px)?);
+                let request = pictures
+                    .entry(*paragraph)
+                    .or_default()
+                    .entry(key)
+                    .or_default();
+                if moves >= 256
+                    || request
+                        .destination
+                        .replace(relocate::Destination {
+                            paragraph: *to_paragraph,
+                            offset: *to_offset,
+                            order: moves,
+                        })
+                        .is_some()
+                {
+                    return Err(invalid("duplicate or excessive picture moves"));
+                }
+                moves += 1;
+                continue;
+            }
             Edit::PatchPictureSize {
                 paragraph,
                 offset,
@@ -74,16 +117,31 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
                 if pictures
                     .entry(*paragraph)
                     .or_default()
-                    .insert(key, resize::extent(*width_px, *height_px)?)
+                    .entry(key)
+                    .or_default()
+                    .size
+                    .replace(resize::extent(*width_px, *height_px)?)
                     .is_some()
                 {
                     return Err(invalid("duplicate inline picture size patch"));
                 }
                 continue;
             }
+            Edit::PatchTableProperties { table, properties } => {
+                if layouts.insert(*table, properties.as_ref()).is_some() {
+                    return Err(invalid("duplicate table property patch"));
+                }
+                continue;
+            }
             Edit::PatchTableStyle { table, style } => {
                 if styles.insert(*table, style).is_some() {
                     return Err(invalid("duplicate table style patch"));
+                }
+                continue;
+            }
+            Edit::PatchPageSetup { setup } => {
+                if page_setup.replace(setup).is_some() {
+                    return Err(invalid("duplicate page setup patch"));
                 }
                 continue;
             }
@@ -182,8 +240,16 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     // Coordinates for formatting and links refer to the final text. Commit
     // only after every phase has succeeded and the resulting model reopens.
     let mut edited = None;
-    if !pending.is_empty() || !pictures.is_empty() {
-        edited = Some(patch(bytes, strict, pending, HashMap::new(), pictures)?);
+    if !pending.is_empty() || !pictures.is_empty() || page_setup.is_some() {
+        edited = Some(patch(
+            bytes,
+            strict,
+            pending,
+            HashMap::new(),
+            pictures,
+            HashMap::new(),
+            page_setup,
+        )?);
     }
     if !formatting.is_empty() || !styles.is_empty() {
         edited = Some(patch(
@@ -192,6 +258,20 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
             formatting,
             styles,
             HashMap::new(),
+            HashMap::new(),
+            None,
+        )?);
+    }
+    // A selected cell can override a newly applied table palette.
+    if !layouts.is_empty() {
+        edited = Some(patch(
+            edited.as_deref().unwrap_or(bytes),
+            strict,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            layouts,
+            None,
         )?);
     }
     if links {
@@ -220,6 +300,8 @@ fn patch(
     mut pending: HashMap<Target, Change<'_>>,
     mut styles: HashMap<usize, &TableStyle>,
     mut pictures: resize::Pictures,
+    mut layouts: HashMap<usize, &TableProperties>,
+    page_setup: Option<&super::pages::Setup>,
 ) -> Result<Vec<u8>> {
     let mut rows = HashSet::new();
     let mut tables = HashSet::new();
@@ -257,21 +339,28 @@ fn patch(
     // Visit each source block only once. Unchanged blocks (including complex
     // fields, shapes and equations) are copied verbatim without interpretation.
     let mut patches = Vec::new();
+    if let Some(setup) = page_setup {
+        page::apply(&xml, ns, body, setup, &mut patches)?;
+    }
     let mut budget = MAX_XML;
+    let mut moved = relocate::Drawings::default();
     let (mut paragraph, mut table) = (0, 0);
     for block in body.children().filter(Node::is_element) {
-        if pending.is_empty() && styles.is_empty() && pictures.is_empty() {
+        if pending.is_empty() && styles.is_empty() && pictures.is_empty() && layouts.is_empty() {
             break;
         }
         if block.has_tag_name((ns, "p")) {
             if let Some(requests) = pictures.remove(&paragraph) {
-                resize::apply(ns, block, &requests, &mut patches)?;
+                resize::apply(ns, paragraph, block, &requests, &mut patches, &mut moved)?;
             }
             if let Some(change) = pending.remove(&Target::Paragraph(paragraph)) {
                 update(&xml, ns, block, change, &mut patches, &mut budget)?;
             }
             paragraph += 1;
         } else if block.has_tag_name((ns, "tbl")) {
+            if let Some(layout) = layouts.remove(&table) {
+                tables::properties::apply(&xml, ns, block, layout, &mut patches, &mut budget)?;
+            }
             if let Some(style) = styles.remove(&table) {
                 tables::apply(&xml, ns, block, style, &mut patches, &mut budget)?;
             }
@@ -314,12 +403,24 @@ fn patch(
             ));
         }
     }
-    if !pending.is_empty() || !styles.is_empty() || !pictures.is_empty() {
+    if !pending.is_empty() || !styles.is_empty() || !pictures.is_empty() || !layouts.is_empty() {
         return Err(invalid("unknown Word patch target"));
     }
     if patches.is_empty() {
         return Ok(bytes.to_vec());
     }
+    let mut output = assemble(&xml, ns, body, patches)?;
+    if !moved.is_empty() {
+        output = moved.place(&output, ns)?;
+    }
+    if output == xml {
+        return Ok(bytes.to_vec());
+    }
+    roxmltree::Document::parse(&output)?;
+    package::patch(bytes, HashMap::from([(PART.into(), output)]))
+}
+
+fn assemble(xml: &str, ns: &str, body: Node<'_, '_>, mut patches: Vec<Patch>) -> Result<String> {
     // A table's properties and its cell text can be patched in one request.
     patches.sort_by_key(|(range, _)| (range.start, range.end));
     check_fields(ns, body, &patches)?;
@@ -334,14 +435,10 @@ fn patch(
         cursor = range.end;
     }
     output.push_str(&xml[cursor..]);
-    if output == xml {
-        return Ok(bytes.to_vec());
-    }
     if output.len() > MAX_XML {
         return Err(invalid("edited Word XML exceeds 32 MiB"));
     }
-    roxmltree::Document::parse(&output)?;
-    package::patch(bytes, HashMap::from([(PART.into(), output)]))
+    Ok(output)
 }
 
 // A complex field such as a table of contents can span several paragraphs.
@@ -525,19 +622,35 @@ fn fill_empty(
     text: &str,
     out: &mut Vec<Patch>,
 ) -> Result<()> {
-    if p.children()
-        .any(|n| n.is_element() && !n.has_tag_name((ns, "pPr")) && !n.has_tag_name((ns, "r")))
-        || p.children()
-            .filter(|n| n.has_tag_name((ns, "r")))
-            .any(|run| {
-                run.children().any(|n| {
-                    n.is_element() && !n.has_tag_name((ns, "rPr")) && !n.has_tag_name((ns, "t"))
-                })
-            })
-    {
-        return Err(invalid("cannot insert text into an object-only paragraph"));
+    // A picture-only paragraph may receive text in the same transaction
+    // that moves its last drawing elsewhere. Never write into a removed run.
+    let removed = |node: Node<'_, '_>| {
+        out.iter()
+            .rev()
+            .take_while(|(span, _)| span.start >= p.range().start)
+            .any(|(span, value)| value.is_empty() && *span == node.range())
+    };
+    let mut run = None;
+    for child in p.children().filter(Node::is_element) {
+        if child.has_tag_name((ns, "pPr")) {
+            continue;
+        }
+        if !child.has_tag_name((ns, "r")) {
+            return Err(invalid("cannot insert text into an object-only paragraph"));
+        }
+        if child.children().any(|n| n.has_tag_name((ns, "drawing"))) && removed(child) {
+            continue;
+        }
+        if child.children().any(|n| {
+            n.is_element()
+                && !n.has_tag_name((ns, "rPr"))
+                && !n.has_tag_name((ns, "t"))
+                && !(n.has_tag_name((ns, "drawing")) && removed(n))
+        }) {
+            return Err(invalid("cannot insert text into an object-only paragraph"));
+        }
+        run.get_or_insert(child);
     }
-    let run = p.children().find(|n| n.has_tag_name((ns, "r")));
     let parent = run.unwrap_or(p);
     let r = parent.range();
     let escaped = quick_xml::escape::escape(text);

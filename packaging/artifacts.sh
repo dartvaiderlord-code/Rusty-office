@@ -20,9 +20,10 @@ cp target/desktop/test-blue/blue.png target/desktop/test-green/green.png "$out"
 "$cli" edit "$out/example-orders.xlsx" "$out/example-column.xlsx" examples/new-chart.json
 cp target/desktop/test-blue/{blue-picture,blue-table,blue-context,blue-colors}.png "$out"
 cp target/desktop/test-green/{green-functions,green-picture,green-table,green-complete}.png "$out"
-"$cli" edit target/example-draft.docx "$out/example-table.docx" examples/word-table-style.json
+"$cli" edit target/example-draft.docx "$out/example-table.docx" examples/word-table-properties.json
 "$cli" edit "$out/example-orders.xlsx" target/example-banded.xlsx examples/table-style.json
-python3 - "$out/green-table.png" <<'PYTHON' | "$cli" edit target/example-banded.xlsx "$out/example-pictures.xlsx" -
+"$cli" edit target/example-banded.xlsx target/example-bordered.xlsx examples/borders.json
+python3 - "$out/green-table.png" <<'PYTHON' | "$cli" edit target/example-bordered.xlsx "$out/example-pictures.xlsx" -
 from pathlib import Path
 import base64, json, struct, sys
 png = Path(sys.argv[1]).read_bytes()
@@ -31,7 +32,9 @@ print(json.dumps({"op":"edit_sheet_picture", "sheet":"Заказы", "picture":{
     "action":"insert", "at":"A7", "width_px":560, "height_px":round(height*560/width),
     "alt":"Оформление диапазона в Green по Ctrl+T", "png":base64.b64encode(png).decode("ascii")}}))
 PYTHON
+cp target/desktop/test-blue/{blue-properties,blue-borders,blue-cells,blue-table-result,blue-table-drag,blue-keys,blue-margins,blue-picture-handles,blue-picture-size,blue-picture-move}.png "$out"
+cp target/desktop/test-green/{green-borders,green-borders-sheet,green-split,green-unique,green-keys,green-margins}.png "$out"
 cd "$out"
-test "$(find . -maxdepth 1 -type f | wc -l)" = 22
+test "$(find . -maxdepth 1 -type f | wc -l)" = 38
 sha256sum *.zip *.tar.gz *.rpm *.png *.docx *.xlsx > SHA256SUMS.txt
 sha256sum --check SHA256SUMS.txt

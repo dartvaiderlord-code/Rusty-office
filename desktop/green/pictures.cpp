@@ -456,14 +456,18 @@ void PictureLayer::copyCells() {
     result.fill(Qt::white);
     QPainter painter(&result);
     auto font=grid->font();
+    QVector<Borders::Section> rows, columns;
     int y=0;
     for(int r=area.top(); r<=area.bottom(); ++r) {
         const int rowHeight=height(r);
         if (!rowHeight) continue;
+        rows.append(Borders::Section{r, y, y + rowHeight});
         int x=0;
         for(int c=area.left(); c<=area.right(); ++c) {
             const int cellWidth=width(c);
             if (!cellWidth) continue;
+            if (rows.size() == 1)
+                columns.append(Borders::Section{c, x, x + cellWidth});
             if (grid->columnSpan(r,c)>1 || grid->rowSpan(r,c)>1)
                 throw QString("Для снимка выберите диапазон без объединений.");
             auto index=cells->index(r,c);
@@ -491,6 +495,7 @@ void PictureLayer::copyCells() {
         }
         y+=rowHeight;
     }
+    Borders::paint(painter, cells->sheet, rows, columns, 1.);
     painter.end();
     QApplication::clipboard()->setImage(result);
 }

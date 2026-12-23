@@ -96,7 +96,7 @@ const R_ORDER: &[&str] = &[
     "rPrChange",
 ];
 
-type Attrs = BTreeMap<&'static str, Option<String>>;
+pub(super) type Attrs = BTreeMap<&'static str, Option<String>>;
 #[derive(Default)]
 struct Props(BTreeMap<&'static str, Attrs>);
 impl Props {
@@ -323,7 +323,7 @@ pub(super) fn prefix<'a>(ns: &str, node: Node<'a, 'a>) -> Result<(&'a str, Strin
     Err(invalid("cannot bind Word formatting namespace"))
 }
 
-fn fresh(ns: &str, parent: Node<'_, '_>, name: &str, attrs: &Attrs) -> Result<String> {
+pub(super) fn fresh(ns: &str, parent: Node<'_, '_>, name: &str, attrs: &Attrs) -> Result<String> {
     let (w, extra) = prefix(ns, parent)?;
     let mut tag = format!("<{w}:{name}{extra}");
     for (key, value) in attrs {
@@ -512,7 +512,7 @@ pub(super) fn length(node: Node<'_, '_>) -> usize {
     }
 }
 
-fn clipped(xml: &str, n: Node<'_, '_>, text: &str, output: &mut String) -> Result<()> {
+pub(super) fn clipped(xml: &str, n: Node<'_, '_>, text: &str, output: &mut String) -> Result<()> {
     let mut edits = Vec::new();
     super::write_text(xml, n, text, &mut edits)?;
     let mut pos = n.range().start;

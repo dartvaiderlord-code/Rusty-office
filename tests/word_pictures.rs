@@ -344,5 +344,271 @@ fn strict_picture_size_patch_never_rewrites_the_package_dialect() -> Result<()> 
     );
     assert!(after.contains("http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"));
     assert!(Session::from_bytes(source.snapshot())?.is_strict());
+    request(
+        &mut source,
+        json!({"op":"word","edits":[
+            {"op":"patch_picture_move","paragraph":0,"offset":1,"from_width_px":200,
+             "from_height_px":160,"to_paragraph":1,"to_offset":0}
+        ]}),
+    )?;
+    let moved = String::from_utf8(part(source.bytes(), main)?).unwrap();
+    let seq = sequences(
+        &moved,
+        "http://purl.oclc.org/ooxml/wordprocessingml/main",
+        "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+    )?;
+    assert_eq!(seq[0], ["А", "Б"]);
+    assert_eq!(seq[1], ["200"]);
+    assert!(Session::from_bytes(source.snapshot())?.is_strict());
+    Ok(())
+}
+
+fn relocate(offset: usize, old: u32, to_paragraph: usize, to_offset: usize) -> Value {
+    json!({"op":"patch_picture_move","paragraph":0,"offset":offset,
+        "from_width_px":old,"from_height_px":80,"to_paragraph":to_paragraph,"to_offset":to_offset})
+}
+
+fn sequences(xml: &str, w: &str, wp: &str) -> Result<Vec<Vec<String>>> {
+    let doc = roxmltree::Document::parse(xml)?;
+    let body = doc
+        .descendants()
+        .find(|n| n.has_tag_name((w, "body")))
+        .unwrap();
+    Ok(body
+        .children()
+        .filter(|n| n.has_tag_name((w, "p")))
+        .map(|p| {
+            p.descendants()
+                .filter_map(|n| {
+                    if n.has_tag_name((wp, "extent")) {
+                        Some(
+                            (n.attribute("cx").unwrap().parse::<u32>().unwrap() / 9525).to_string(),
+                        )
+                    } else if n.has_tag_name((w, "t")) {
+                        n.text().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .collect())
+}
+
+#[test]
+fn picture_move_splits_final_unicode_text_and_keeps_package_objects() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100),picture(0,2,70),picture(0,0,45)]}),
+    )?;
+    let before = doc.snapshot();
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[
+            resize(1,100,150.,120.),
+            relocate(2,70,1,2),relocate(1,100,1,2),relocate(0,45,1,5),
+            {"op":"patch_text","paragraph":0,"from":"АБ","text":"АБВ"},
+            {"op":"patch_text","paragraph":1,"from":"","text":"Х📦 & Я"},
+            {"op":"patch_format","paragraph":1,"from":"Х📦 & Я","spans":[{"start":0,"end":6,"font":{"italic":true}}]}
+        ]}),
+    )?;
+    let saved = doc.snapshot();
+    let xml = String::from_utf8(part(&saved, "word/document.xml")?).unwrap();
+    let seq = sequences(&xml, W, WP)?;
+    assert_eq!(seq[0].concat(), "АБВ");
+    assert_eq!(seq[1], ["Х📦", "70", "150", " & ", "45", "Я"]);
+    assert_eq!(xml.matches("<w:drawing>").count(), 3);
+    assert_eq!(xml.matches(r#"cx="1428750" cy="1143000""#).count(), 2);
+    assert!(xml.contains(r#"xml:space="preserve"> &amp; "#));
+    for name in [
+        "word/media/rusty1.png",
+        "word/media/rusty2.png",
+        "word/media/rusty3.png",
+        "word/_rels/document.xml.rels",
+        "[Content_Types].xml",
+    ] {
+        assert_eq!(part(&before, name)?, part(&saved, name)?);
+    }
+    let mut reopened = Session::from_bytes(saved.clone())?;
+    assert_eq!(reopened.word()?.paragraph(1).unwrap().text(), "Х📦 & Я");
+    assert_eq!(
+        reopened
+            .word()?
+            .table(0)
+            .unwrap()
+            .cell(0, 0)
+            .unwrap()
+            .text(),
+        "Текст в таблице"
+    );
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*before);
+    doc.redo()?;
+    assert_eq!(doc.bytes(), &*saved);
+    Ok(())
+}
+
+#[test]
+fn picture_moves_in_one_paragraph_use_original_positions_and_request_order() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,0,20),picture(0,1,30),picture(0,2,40)]}),
+    )?;
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[
+            relocate(0,20,0,2),resize(0,20,25.,90.),relocate(2,40,0,1)
+        ]}),
+    )?;
+    let xml = String::from_utf8(part(doc.bytes(), "word/document.xml")?).unwrap();
+    assert_eq!(sequences(&xml, W, WP)?[0], ["А", "30", "40", "Б", "25"]);
+    request(&mut doc, json!({"op":"word","edits":[relocate(1,40,1,0)]}))?;
+    let xml = String::from_utf8(part(doc.bytes(), "word/document.xml")?).unwrap();
+    let seq = sequences(&xml, W, WP)?;
+    assert_eq!(seq[0], ["А", "30", "Б", "25"]);
+    assert_eq!(seq[1], ["40"]);
+    Ok(())
+}
+
+#[test]
+fn ambiguous_duplicate_and_out_of_bounds_moves_keep_original_package() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100),picture(0,1,100),picture(0,0,40)]}),
+    )?;
+    let before = doc.snapshot();
+    let revision = doc.revision();
+    for invalid in [
+        relocate(1, 100, 1, 0),
+        relocate(0, 41, 1, 0),
+        relocate(0, 40, 2, 0),
+        relocate(0, 40, 1, 1),
+        relocate(0, 40, 0, 3),
+    ] {
+        assert!(
+            request(
+                &mut doc,
+                json!({"op":"word","edits":[resize(0,40,70.,90.),invalid]})
+            )
+            .is_err()
+        );
+        assert_eq!(doc.bytes(), &*before);
+        assert_eq!(doc.revision(), revision);
+    }
+    assert!(
+        request(
+            &mut doc,
+            json!({"op":"word","edits":[relocate(0,40,0,1),relocate(0,40,1,0)]})
+        )
+        .is_err()
+    );
+    assert_eq!(doc.bytes(), &*before);
+    Ok(())
+}
+
+#[test]
+fn picture_only_paragraph_accepts_text_after_drawing_moves_away() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(1,0,45)]}),
+    )?;
+    let text = json!({"op":"patch_text","paragraph":1,"from":"","text":"Подпись"});
+    let original = doc.snapshot();
+    assert!(request(&mut doc, json!({"op":"word","edits":[text]})).is_err());
+    assert_eq!(doc.bytes(), &*original);
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[text,
+            {"op":"patch_picture_move","paragraph":1,"offset":0,"from_width_px":45,"from_height_px":80,"to_paragraph":0,"to_offset":1}
+        ]}),
+    )?;
+    let xml = String::from_utf8(part(doc.bytes(), "word/document.xml")?).unwrap();
+    let seq = sequences(&xml, W, WP)?;
+    assert_eq!(seq[0], ["А", "45", "Б"]);
+    assert_eq!(seq[1], ["Подпись"]);
+    Ok(())
+}
+
+fn mixed_run(rotated: bool) -> Result<Session> {
+    use std::io::Write;
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100)]}),
+    )?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(doc.bytes()))?;
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..zip.len() {
+        let mut item = zip.by_index(index)?;
+        if item.name()? == "word/document.xml" {
+            let mut xml = String::new();
+            item.read_to_string(&mut xml)?;
+            if rotated {
+                xml = xml
+                    .replace("<a:xfrm>", r#"<a:xfrm rot="5400000">"#)
+                    .replace(
+                        r#"<a:ext cx="952500" cy="762000"/>"#,
+                        r#"<a:ext cx="762000" cy="952500"/>"#,
+                    );
+            }
+            let xml = xml
+                .replace(
+                    "<w:drawing>",
+                    "<w:rPr><w:smallCaps/></w:rPr><w:t>Х</w:t><w:drawing>",
+                )
+                .replace("</w:drawing>", "</w:drawing><w:t>Я</w:t>");
+            out.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            out.write_all(xml.as_bytes())?;
+        } else {
+            out.raw_copy_file(item)?;
+        }
+    }
+    Session::from_bytes(out.finish()?.into_inner())
+}
+
+#[test]
+fn moving_an_embedded_picture_out_of_a_mixed_run_keeps_its_neighbours() -> Result<()> {
+    let mut mixed = mixed_run(false)?;
+    request(
+        &mut mixed,
+        json!({"op":"word","edits":[relocate(2,100,1,0),resize(2,100,120.,120.)]}),
+    )?;
+    let xml = String::from_utf8(part(mixed.bytes(), "word/document.xml")?).unwrap();
+    let seq = sequences(&xml, W, WP)?;
+    assert_eq!(seq[0], ["А", "Х", "Я", "Б"]);
+    assert_eq!(seq[1], ["120"]);
+    assert_eq!(xml.matches("<w:smallCaps/>").count(), 2);
+    assert_eq!(xml.matches("<w:drawing>").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn moving_a_rotated_drawing_preserves_transform_and_still_guards_resize() -> Result<()> {
+    let mut doc = mixed_run(true)?;
+    let source = doc.snapshot();
+    let before = String::from_utf8(part(&source, "word/document.xml")?).unwrap();
+    let drawing =
+        &before[before.find("<w:drawing>").unwrap()..before.find("</w:drawing>").unwrap()];
+    assert!(drawing.contains(r#"rot="5400000""#));
+    assert!(drawing.contains(r#"<a:ext cx="762000" cy="952500"/>"#));
+    assert!(
+        request(
+            &mut doc,
+            json!({"op":"word","edits":[relocate(2,100,1,0),resize(2,100,125.,120.)]})
+        )
+        .is_err()
+    );
+    assert_eq!(doc.bytes(), &*source);
+    request(&mut doc, json!({"op":"word","edits":[relocate(2,100,1,0)]}))?;
+    let after = String::from_utf8(part(doc.bytes(), "word/document.xml")?).unwrap();
+    assert!(after.contains(drawing));
+    assert_eq!(sequences(&after, W, WP)?[1], ["100"]);
     Ok(())
 }

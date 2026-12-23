@@ -1,5 +1,6 @@
 <RCC><qresource prefix="/">
   <file>style.qss</file>
+  <file>icons/keyboard.svg</file>
   <file>icons/align-center.svg</file>
   <file>icons/align-justify.svg</file>
   <file>icons/align-left.svg</file>
