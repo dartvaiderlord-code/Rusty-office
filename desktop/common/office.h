@@ -59,6 +59,7 @@ protected:
     void shortcut(const QKeySequence &key, Action fn);
     QAction *fileAction(QString icon, QString text, QKeySequence key, Action fn);
     QHBoxLayout *tab(QString title);
+    QTabBar *ribbonTabs() const { return tabs; }
     QVBoxLayout *group(QHBoxLayout *page, QString title);
     QToolButton *button(QBoxLayout *box, QString icon, QString name, Action fn, bool large = false,
                         bool toggle = false, QString color = {});

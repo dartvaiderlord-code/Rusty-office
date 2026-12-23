@@ -1,4 +1,5 @@
 #include "document.h"
+#include "tables.h"
 #include "equation.h"
 #include "wordstyles.h"
 #include "office.h"
@@ -200,6 +201,12 @@ QImage loadPictureFile(const QString &path) {
     auto bytes = file.read((8 << 20) + 1);
     if (file.error() != QFileDevice::NoError || bytes.size() > (8 << 20) || !file.atEnd())
         throw QString("Не удалось прочитать файл. Допустимый размер рисунка — до 8 МиБ.");
+    return loadPictureBytes(std::move(bytes));
+}
+
+QImage loadPictureBytes(QByteArray bytes) {
+    if (bytes.size() > (8 << 20))
+        throw QString("Допустимый размер PNG или JPEG — до 8 МиБ.");
     qint64 pixels = 8'000'000;
     auto image = decodePicture(bytes, pixels, true);
     if (image.isNull())
@@ -265,6 +272,15 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
     InlinePictures pictures(zip, data.images);
     const WordStyles styles(zip);
     int count = data.info["paragraphs"].toInt(), p = 0, t = 0;
+    Array tableStyles;
+    if (data.info["tables"].toInt() > 0) {
+        try {
+            tableStyles = engine.request({{"op", "table_styles"}}).toArray();
+        } catch (const QString &) {
+            // Complex / large packages may exceed the patch reader's limits.
+            // Keep the cell properties from the streaming reader in that case.
+        }
+    }
     Array paragraphs;
     QXmlStreamReader stream(zip.part("word/document.xml", 64 << 20));
     while (!stream.atEnd()) {
@@ -274,7 +290,10 @@ WordData readWord(Engine &engine, const QString &path, bool asTemplate) {
         if (stream.name() == "tbl") {
             auto rows = engine.request({{"op", "table"}, {"index", t++}});
             auto details = styles.table(stream, rows.toArray());
-            data.blocks.append(Obj{{"table", rows}, {"cells", details}});
+            Obj table{{"table", rows}, {"cells", details}};
+            if (t <= tableStyles.size() && tableStyles.at(t - 1).isObject())
+                table["table_style"] = tableStyles.at(t - 1);
+            data.blocks.append(table);
         } else if (stream.name() == "p" && p < count) {
             if (p % 10000 == 0)
                 paragraphs = engine.request({{"op", "paragraphs"}, {"start", p}, {"count", 10000}}).toArray();
@@ -430,6 +449,7 @@ void displayWord(QTextDocument *doc, const WordData &data) {
                         }
                 }
             }
+            blueTable::apply(table, block["table_style"].toObject());
             c.setPosition(table->lastPosition() + 1);
             list = nullptr;
             next = false;
@@ -590,6 +610,9 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
                 rows.append(cells);
             }
             edits.append(Obj{{"op", "table"}, {"rows", rows}});
+            auto style = blueTable::style(table->format());
+            if (!style.isEmpty())
+                draft.cellFormats.append(blueTable::patch(tableIndex, style));
             ++tableIndex;
             continue;
         }
@@ -620,7 +643,7 @@ WordDraft wordEdits(QTextDocument *doc, const Obj &metadata) {
                     throw QString("Рисунок недоступен. Изменения остались в редакторе.");
                 for (int n = 0; n < frag.length(); ++n)
                     draft.pictures.append(WordDraft::Picture{index, runs,
-                        QSize(qMax(1, qRound(image.width())), qMax(1, qRound(image.height()))), pixels});
+                        QSize(qMax(1, qRound(image.width())), qMax(1, qRound(image.height()))), pixels, frag.position() + n});
                 continue;
             }
             auto text = frag.text().replace(QChar::LineSeparator, '\n');

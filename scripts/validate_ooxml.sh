@@ -22,6 +22,13 @@ JSON
 "png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}
 JSON
 
+"$office" edit "$work/picture.docx" "$work/table-picture.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[
+    {"op":"patch_table_style","table":0,"style":{"header":true,"banded":true,"border":"607894","header_fill":"C6D9EE","row_fill":"E3EEF7","fill":"FFFFFF"}},
+    {"op":"patch_picture_size","paragraph":1,"offset":22,"from_width_px":32,"from_height_px":24,"width_px":48,"height_px":36}
+]}
+JSON
+
 "$office" new-excel "$work/blank.xlsx" Заказы
 "$office" edit "$work/blank.xlsx" "$work/orders.xlsx" examples/excel.json >/dev/null
 "$office" edit "$work/orders.xlsx" "$work/layout.xlsx" examples/layout.json >/dev/null
@@ -78,6 +85,16 @@ JSON
 {"op":"shift_cells","sheet":"Заказы","axis":"column","index":1,"count":1,"delete":true}
 JSON
 "$office" edit "$work/orders.xlsx" "$work/columns.xlsx" examples/new-chart.json >/dev/null
+"$office" edit "$work/columns.xlsx" "$work/stripe.xlsx" examples/table-style.json >/dev/null
+"$office" edit "$work/stripe.xlsx" "$work/sheet-picture.xlsx" - >/dev/null <<'JSON'
+{"op":"edit_sheet_picture","sheet":"Заказы","picture":{"action":"insert","at":"F6","width_px":144,"height_px":88,"alt":"Пример рисунка","png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}
+JSON
+"$office" edit "$work/sheet-picture.xlsx" "$work/sheet-moved.xlsx" - >/dev/null <<'JSON'
+{"op":"edit_sheet_picture","sheet":"Заказы","picture":{"action":"update","id":2,"at":"E3","width_px":160,"height_px":96,"offset_x":8,"offset_y":3,"alt":"Другой размер"}}
+JSON
+"$office" edit "$work/sheet-moved.xlsx" "$work/sheet-deleted.xlsx" - >/dev/null <<'JSON'
+{"op":"edit_sheet_picture","sheet":"Заказы","picture":{"action":"delete","id":2}}
+JSON
 "$office" edit "$work/columns.xlsx" "$work/line.xlsx" - >/dev/null <<'JSON'
 {"op":"edit_chart","sheet":"Заказы","chart":{"action":"replace","index":0,"kind":"line","range":"A1:C3","title":"Объёмы & цены"}}
 JSON

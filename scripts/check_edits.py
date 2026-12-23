@@ -374,6 +374,35 @@ def check_sizes(binary, root):
     print("XLSX sparse row heights, grouped widths, hidden spans and unrelated parts OK")
 
 
+def check_sheet_drawing(binary, root):
+    source, styled, output = (root / f"{n}.xlsx" for n in ("drawing", "styled", "placed"))
+    make_book(source)
+    request(binary, source, {"op": "change_layout", "sheet": "Input", "changes": [
+        {"action": "table_style", "range": "A1:D3", "header": True, "bands": True,
+         "accent": "116655", "stripe": "DCEEDD"}
+    ]}, styled)
+    check_parts(source, styled, {"xl/styles.xml", "xl/worksheets/sheet1.xml"}, ["xl/charts/"])
+    sheet = openpyxl.load_workbook(styled)["Input"]
+    assert sheet["A1"].fill.fgColor.rgb == "FF116655" and sheet["A1"].font.bold
+    assert sheet["B2"].value == DATE and sheet["B2"].number_format == DATE_CODE
+    assert sheet["C2"].value == 2.5 and sheet["C2"].number_format == NUMBER_CODE
+    assert sheet["D2"].value == FORMULA and sheet["D2"].number_format == "0.00"
+    assert sheet["D2"].fill.fgColor.rgb == "FFDCEEDD" and sheet["D2"].font.bold
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    request(binary, styled, {"op": "edit_sheet_picture", "sheet": "Unit Price", "picture": {
+        "action": "insert", "at": "C7", "width_px": 84, "height_px": 64, "png": png
+    }}, output)
+    image, = request(binary, output, {"op": "sheet_pictures", "sheet": "Unit Price"})
+    assert image["at"] == "C7" and image["width_px"] == 84 and image["height_px"] == 64
+    with ZipFile(styled) as before, ZipFile(output) as after:
+        assert after.read(image["part"]) == base64.b64decode(png)
+        for key in before.namelist():
+            if key.startswith(("xl/charts/", "xl/worksheets/")):
+                assert after.read(key) == before.read(key), key
+    assert len(openpyxl.load_workbook(output)["Unit Price"]._charts) == 1
+    print("XLSX pictures alongside charts, table headers, date, decimal and formula styles OK")
+
+
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).absolute()
     with tempfile.TemporaryDirectory() as temp:
@@ -382,3 +411,4 @@ if __name__ == "__main__":
         check_filter(executable, folder)
         check_sort(executable, folder)
         check_sizes(executable, folder)
+        check_sheet_drawing(executable, folder)

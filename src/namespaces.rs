@@ -10,6 +10,21 @@ pub(crate) const WORD: (&str, &str) = (
     "http://purl.oclc.org/ooxml/wordprocessingml/main",
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
 );
+// Strict inline pictures use three further namespace declarations. Convert
+// them only in the private Word reader projection, leaving attribute values,
+// text nodes and the original relationships intact.
+pub(crate) const WP: (&str, &str) = (
+    "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+);
+pub(crate) const DRAWING: (&str, &str) = (
+    "http://purl.oclc.org/ooxml/drawingml/main",
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+);
+pub(crate) const PICTURE: (&str, &str) = (
+    "http://purl.oclc.org/ooxml/drawingml/picture",
+    "http://schemas.openxmlformats.org/drawingml/2006/picture",
+);
 pub(crate) const SHEET: (&str, &str) = (
     "http://purl.oclc.org/ooxml/spreadsheetml/main",
     "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -55,6 +70,14 @@ pub(crate) fn map(
                     };
                     let (old, new) = if declaration && value == main {
                         (main, target)
+                    } else if declaration
+                        && !reverse
+                        && strict == WORD.0
+                        && let Some(pair) = [WP, DRAWING, PICTURE]
+                            .into_iter()
+                            .find(|(uri, _)| *uri == value)
+                    {
+                        pair
                     } else if is_rel(rels) {
                         (rels, new_rels)
                     } else {

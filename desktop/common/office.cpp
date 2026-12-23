@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.9.1-beta.1");
+    app.setApplicationVersion("1.0.0-beta.1");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -123,8 +123,7 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     nav->addWidget(file);
     tabs->setDrawBase(false);
     tabs->setExpanding(false);
-    nav->addWidget(tabs);
-    nav->addStretch();
+    nav->addWidget(tabs, 1);
     auto fold = button(
         nav, "chevron-up", "Свернуть ленту", [] {}, false, true);
     fold->setObjectName("foldRibbon");
@@ -296,7 +295,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office 0.9.1 beta 1 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 1.0.0 beta 1 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });

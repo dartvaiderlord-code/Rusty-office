@@ -14,3 +14,7 @@ HEADERS += sort_dialog.h
 HEADERS += charts.h
 SOURCES += charts.cpp chart_view.cpp
 HEADERS += sheet_actions.h quick_edit.h pivot_dialog.h chart_edit.h
+SOURCES += formula_catalog.cpp formula_assist.cpp function_dialog.cpp
+HEADERS += formula_catalog.h formula_assist.h function_dialog.h table_format.h
+SOURCES += pictures.cpp
+HEADERS += pictures.h

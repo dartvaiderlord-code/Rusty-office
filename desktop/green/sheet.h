@@ -11,7 +11,15 @@ QPoint position(QString input);
 QJsonValue parseValue(QString text);
 QString worksheetPath(const Package &zip, const QString &sheet);
 
+struct SheetImage {
+    Obj data;
+    QImage image;
+};
+
 struct Sheet {
+    QVector<SheetImage> pictures;
+    bool incompletePictures = false;
+    void readPictures(Engine &engine, const Package &zip);
     QString name;
     Obj layout;
     QVector<Obj> formats;

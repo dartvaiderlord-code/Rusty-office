@@ -52,6 +52,7 @@ struct WordSnapshot {
     };
     Obj setup;
     QVector<Block> blocks;
+    QVector<QTextTableFormat> tables;
     explicit WordSnapshot(QTextDocument *document);
     std::optional<Array> changes(const WordSnapshot &next) const;
 };
@@ -70,6 +71,7 @@ struct WordDraft {
         int paragraph, run;
         QSize extent;
         QImage image;
+        int position = -1;
     };
     Array edits, cellFormats, links, comments;
     void formatCell(const QTextBlock &block, int table, int row, int column);
@@ -78,6 +80,7 @@ struct WordDraft {
 };
 WordDraft wordEdits(QTextDocument *document, const Obj &metadata);
 QImage loadPictureFile(const QString &path);
+QImage loadPictureBytes(QByteArray bytes);
 QTextTableFormat tableStyle();
 
 Obj documentPage(QTextDocument *document);

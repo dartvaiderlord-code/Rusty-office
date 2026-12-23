@@ -1,4 +1,5 @@
 #include "grid.h"
+#include "formula_assist.h"
 #include <cmath>
 
 namespace {
@@ -158,30 +159,8 @@ void Grid::refreshReferences() {
 }
 
 void Grid::lockReference() {
-    if (!canPick())
-        return;
-    for (auto ref : references) {
-        auto pos = input->cursorPosition();
-        if (pos < ref.offset || pos > ref.offset + ref.length)
-            continue;
-        auto parts = input->text().mid(ref.offset, ref.length).split(':');
-        for (QString &part : parts) {
-            bool col = part.startsWith('$'), row = part.lastIndexOf('$') > 0;
-            part.remove('$');
-            // A1 -> $A$1 -> A$1 -> $A1 -> A1
-            if (col == row) {
-                int i = 0;
-                while (i < part.size() && !part.at(i).isDigit())
-                    ++i;
-                part.insert(i, '$');
-            }
-            if (!col)
-                part.prepend('$');
-        }
-        input->setSelection(ref.offset, ref.length);
-        input->insert(parts.join(':'));
-        return;
-    }
+    if (canPick())
+        Functions::anchor(input);
 }
 
 void Grid::keyPressEvent(QKeyEvent *event) {
@@ -396,11 +375,7 @@ void Grid::updateValidationList() {
         return;
     }
     auto box = visualRect(idx);
-    auto visible = viewport()->rect();
-    if (idx.row() >= rowsPinned)
-        visible.setTop(pinnedExtent(verticalHeader()));
-    if (idx.column() >= columnsPinned)
-        visible.setLeft(pinnedExtent(horizontalHeader()));
+    const auto visible = visiblePane(QPoint(idx.column(), idx.row()));
     box = box.intersected(visible);
     int size = qMin(19, box.height() - 3);
     if (size < 10 || box.width() < 12) {
@@ -547,6 +522,8 @@ void Grid::paintEvent(QPaintEvent *event) {
         clipToPane(ref.cells);
         painter.drawRect(box.adjusted(1, 1, -1, -1));
     }
+    if (paintPictures)
+        paintPictures(painter);
 }
 
 // Paint only the fixed strips of the existing model. Separate million-row
