@@ -7,7 +7,8 @@ pub mod pictures;
 mod preserve;
 use crate::{Result, invalid, namespaces, package};
 pub use format::{ParagraphFormat, Script};
-pub(crate) use preserve::{is_patch, patch_text, word_stories};
+pub use preserve::TableStyle;
+pub(crate) use preserve::{is_patch, patch_text, table_styles, word_stories};
 use rdocx::{Alignment, Document, Length, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -176,6 +177,20 @@ pub enum Edit {
         format: Option<ParagraphFormat>,
         style: Option<String>,
         page_break: Option<bool>,
+    },
+    /// Resize one existing inline image. Offset and dimensions refer to the original paragraph.
+    PatchPictureSize {
+        paragraph: usize,
+        offset: usize,
+        from_width_px: f64,
+        from_height_px: f64,
+        width_px: f64,
+        height_px: f64,
+    },
+    /// Apply direct table formatting to the original package, including Strict.
+    PatchTableStyle {
+        table: usize,
+        style: TableStyle,
     },
     PatchCellFormat {
         table: usize,
@@ -399,6 +414,8 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
+            | Edit::PatchTableStyle { .. }
+            | Edit::PatchPictureSize { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. } => unreachable!(),
             Edit::Paragraph {

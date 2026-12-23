@@ -1,0 +1,9 @@
+{
+  "op": "word",
+  "edits": [
+    {"op": "patch_table_style", "table": 0, "style": {
+      "header": true, "banded": true, "border": "607894",
+      "header_fill": "C6D9EE", "row_fill": "E3EEF7", "fill": "FFFFFF"
+    }}
+  ]
+}

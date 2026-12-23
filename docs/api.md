@@ -21,6 +21,9 @@
 - [Сноски и колонтитулы](word-stories.md) — запрос `word_stories` и операция `patch_story` в запросе `word`.
 - [Исправления Word](review.md) — `review_changes`, `track_change`, `review_decision`.
 - [Строки и столбцы Excel](structure.md) — `shift_cells`.
+- [Рисунки на листе](sheet-pictures.md) — `sheet_pictures` и `edit_sheet_picture`.
+- [Оформление диапазона](../examples/table-style.json) — действие `table_style` в `change_layout`. Параметры `header` и `bands` включают заголовок и полосы. Цвета задаются шестью цифрами RGB. Максимум 100 000 ячеек.
+- [Изменение таблиц и встроенных рисунков Word](word-patches.md) — `patch_table_style` и `patch_picture_size` в `word`.
 - [Диаграммы](charts.md) — `edit_chart`.
 - [Сводные таблицы](pivot.md) — `pivot_table`, `refresh_pivot`.
 

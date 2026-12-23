@@ -45,21 +45,21 @@ impl Session {
 }
 
 #[derive(Default)]
-struct Budget {
+pub(crate) struct Budget {
     bytes: usize,
     pixels: u64,
 }
 
 impl Budget {
-    fn decode(&mut self, picture: &Picture) -> Result<Vec<u8>> {
-        if !(1..=4096).contains(&picture.width_px)
-            || !(1..=4096).contains(&picture.height_px)
-            || picture.png.len() > (8usize << 20).div_ceil(3) * 4
+    pub(crate) fn decode(&mut self, png: &str, width_px: u32, height_px: u32) -> Result<Vec<u8>> {
+        if !(1..=4096).contains(&width_px)
+            || !(1..=4096).contains(&height_px)
+            || png.len() > (8usize << 20).div_ceil(3) * 4
         {
             return Err(invalid("invalid picture dimensions or PNG size"));
         }
         let bytes = STANDARD
-            .decode(&picture.png)
+            .decode(png)
             .map_err(|_| invalid("expected Base64 PNG data"))?;
         self.bytes += bytes.len();
         if bytes.len() > 8 << 20
@@ -218,7 +218,7 @@ fn insert(bytes: &[u8], pictures: &[Picture]) -> Result<Vec<u8>> {
     let mut overrides = String::new();
     let mut id = 0u32;
     for p in pictures {
-        let data = budget.decode(p)?;
+        let data = budget.decode(&p.png, p.width_px, p.height_px)?;
         loop {
             id += 1;
             if !drawings.contains(&id)

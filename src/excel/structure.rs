@@ -840,21 +840,28 @@ impl Shift {
         let mut edits = Vec::new();
         for anchor in root.children().filter(Node::is_element) {
             let mode = anchor.tag_name().name();
+            let frames = anchor
+                .children()
+                .filter(|&n| element(n, "graphicFrame"))
+                .count();
+            let pictures = anchor.children().filter(|&n| element(n, "pic")).count();
+            let charts = anchor
+                .descendants()
+                .filter(|n| n.has_tag_name("chart"))
+                .count();
             if !matches!(mode, "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor")
-                || !anchor.children().any(|n| element(n, "graphicFrame"))
-                || anchor
-                    .descendants()
-                    .filter(|n| n.has_tag_name("chart"))
-                    .count()
-                    != 1
+                || frames + pictures != 1
+                || frames != charts
                 || anchor.descendants().any(|n| {
                     matches!(
                         n.tag_name().name(),
-                        "AlternateContent" | "pic" | "grpSp" | "sp" | "cxnSp" | "contentPart"
+                        "AlternateContent" | "grpSp" | "sp" | "cxnSp" | "contentPart"
                     )
                 })
             {
-                return Err(invalid("structural edits require ordinary chart anchors"));
+                return Err(invalid(
+                    "structural edits require ordinary chart or picture anchors",
+                ));
             }
             if mode == "absoluteAnchor" || anchor.attribute("editAs") == Some("absolute") {
                 continue;
@@ -877,12 +884,12 @@ impl Shift {
                     .ok_or_else(|| invalid("invalid chart position"))?;
                 let new = self
                     .single(old + 1)?
-                    .ok_or_else(|| invalid("cannot delete chart anchor"))?
+                    .ok_or_else(|| invalid("cannot delete chart or picture anchor"))?
                     - 1;
                 let diff = i64::from(new) - i64::from(old);
                 if anchor.attribute("editAs") == Some("oneCell") && delta.is_some_and(|d| d != diff)
                 {
-                    return Err(invalid("edit crosses a fixed-size chart"));
+                    return Err(invalid("edit crosses a fixed-size drawing"));
                 }
                 delta = Some(diff);
                 if old != new {

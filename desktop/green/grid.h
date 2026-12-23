@@ -59,6 +59,15 @@ protected:
 
 public:
     Grid();
+    std::function<void(QPainter &)> paintPictures;
+    QRect visiblePane(QPoint cell) const {
+        auto box = viewport()->rect();
+        if (cell.y() >= rowsPinned)
+            box.setTop(pinnedExtent(verticalHeader()));
+        if (cell.x() >= columnsPinned)
+            box.setLeft(pinnedExtent(horizontalHeader()));
+        return box;
+    }
     bool showValidationList();
     int sectionAt(QHeaderView *header, int point) const;
     void setPanes(const Obj &pane, const QList<QRect> &spans);

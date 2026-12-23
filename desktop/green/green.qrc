@@ -1,1 +1,1 @@
-<RCC><qresource prefix="/"><file alias="app.svg">rusty-office-green.svg</file><file alias="icons/green-filter.svg">filter.svg</file><file alias="icons/green-chart.svg">chart.svg</file></qresource></RCC>
+<RCC><qresource prefix="/"><file alias="app.svg">rusty-office-green.svg</file><file alias="icons/green-filter.svg">filter.svg</file><file alias="icons/green-chart.svg">chart.svg</file><file alias="icons/green-image.svg">picture.svg</file></qresource></RCC>

@@ -1,5 +1,6 @@
 //! Transactional edits to embedded DrawingML charts. Preserve the package,
 //! the drawing's other anchors and the worksheet's original XML.
+pub mod pictures;
 use super::{
     Address, Literal, Workbook,
     arrays::{element, splice},
@@ -408,6 +409,7 @@ fn allocate(
 #[derive(Default)]
 struct Changes {
     parts: BTreeMap<String, String>,
+    binary: BTreeMap<String, Vec<u8>>,
     remove: HashSet<String>,
 }
 
@@ -417,9 +419,19 @@ impl Changes {
         for i in 0..zip.len() {
             let part = zip.by_index_raw(i)?;
             let name = part.name()?.into_owned();
-            if !self.remove.contains(&name) && !self.parts.contains_key(&name) {
+            if !self.remove.contains(&name)
+                && !self.parts.contains_key(&name)
+                && !self.binary.contains_key(&name)
+            {
                 out.raw_copy_file(part)?;
             }
+        }
+        for (path, bytes) in self.binary {
+            out.start_file(
+                path.as_str(),
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+            )?;
+            out.write_all(&bytes)?;
         }
         for (path, xml) in self.parts {
             Document::parse(&xml)?;

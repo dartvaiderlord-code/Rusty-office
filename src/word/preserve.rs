@@ -4,7 +4,9 @@ mod comments;
 mod fields;
 mod format;
 mod links;
+mod resize;
 mod stories;
+mod tables;
 use super::Edit;
 use crate::{Error, Result, invalid, namespaces, package};
 use format::Formatting;
@@ -13,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
 pub(crate) use stories::word_stories;
+pub use tables::TableStyle;
+pub(crate) use tables::table_styles;
 
 const PART: &str = "word/document.xml";
 const MAX_XML: usize = 32 << 20;
@@ -40,6 +44,8 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
+            | Edit::PatchTableStyle { .. }
+            | Edit::PatchPictureSize { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. }
     )
@@ -48,12 +54,39 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
 pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Vec<u8>> {
     let mut pending = HashMap::new();
     let mut formatting = HashMap::new();
+    let mut styles = HashMap::new();
+    let mut pictures = resize::Pictures::new();
     let mut links = false;
     let mut comments = false;
     let mut stories = false;
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchPictureSize {
+                paragraph,
+                offset,
+                from_width_px,
+                from_height_px,
+                width_px,
+                height_px,
+            } => {
+                let key = (*offset, resize::extent(*from_width_px, *from_height_px)?);
+                if pictures
+                    .entry(*paragraph)
+                    .or_default()
+                    .insert(key, resize::extent(*width_px, *height_px)?)
+                    .is_some()
+                {
+                    return Err(invalid("duplicate inline picture size patch"));
+                }
+                continue;
+            }
+            Edit::PatchTableStyle { table, style } => {
+                if styles.insert(*table, style).is_some() {
+                    return Err(invalid("duplicate table style patch"));
+                }
+                continue;
+            }
             Edit::PatchStory { .. } => {
                 stories = true;
                 continue;
@@ -149,10 +182,17 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     // Coordinates for formatting and links refer to the final text. Commit
     // only after every phase has succeeded and the resulting model reopens.
     let mut edited = None;
-    for changes in [pending, formatting] {
-        if !changes.is_empty() {
-            edited = Some(patch(edited.as_deref().unwrap_or(bytes), strict, changes)?);
-        }
+    if !pending.is_empty() || !pictures.is_empty() {
+        edited = Some(patch(bytes, strict, pending, HashMap::new(), pictures)?);
+    }
+    if !formatting.is_empty() || !styles.is_empty() {
+        edited = Some(patch(
+            edited.as_deref().unwrap_or(bytes),
+            strict,
+            formatting,
+            styles,
+            HashMap::new(),
+        )?);
     }
     if links {
         edited = Some(links::apply(
@@ -174,7 +214,13 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     Ok(edited.unwrap_or_else(|| bytes.to_vec()))
 }
 
-fn patch(bytes: &[u8], strict: bool, mut pending: HashMap<Target, Change<'_>>) -> Result<Vec<u8>> {
+fn patch(
+    bytes: &[u8],
+    strict: bool,
+    mut pending: HashMap<Target, Change<'_>>,
+    mut styles: HashMap<usize, &TableStyle>,
+    mut pictures: resize::Pictures,
+) -> Result<Vec<u8>> {
     let mut rows = HashSet::new();
     let mut tables = HashSet::new();
     for target in pending.keys() {
@@ -214,15 +260,21 @@ fn patch(bytes: &[u8], strict: bool, mut pending: HashMap<Target, Change<'_>>) -
     let mut budget = MAX_XML;
     let (mut paragraph, mut table) = (0, 0);
     for block in body.children().filter(Node::is_element) {
-        if pending.is_empty() {
+        if pending.is_empty() && styles.is_empty() && pictures.is_empty() {
             break;
         }
         if block.has_tag_name((ns, "p")) {
+            if let Some(requests) = pictures.remove(&paragraph) {
+                resize::apply(ns, block, &requests, &mut patches)?;
+            }
             if let Some(change) = pending.remove(&Target::Paragraph(paragraph)) {
                 update(&xml, ns, block, change, &mut patches, &mut budget)?;
             }
             paragraph += 1;
         } else if block.has_tag_name((ns, "tbl")) {
+            if let Some(style) = styles.remove(&table) {
+                tables::apply(&xml, ns, block, style, &mut patches, &mut budget)?;
+            }
             if !tables.contains(&table) {
                 table += 1;
                 continue;
@@ -262,12 +314,14 @@ fn patch(bytes: &[u8], strict: bool, mut pending: HashMap<Target, Change<'_>>) -
             ));
         }
     }
-    if !pending.is_empty() {
-        return Err(invalid("unknown Word text patch target"));
+    if !pending.is_empty() || !styles.is_empty() || !pictures.is_empty() {
+        return Err(invalid("unknown Word patch target"));
     }
     if patches.is_empty() {
         return Ok(bytes.to_vec());
     }
+    // A table's properties and its cell text can be patched in one request.
+    patches.sort_by_key(|(range, _)| (range.start, range.end));
     check_fields(ns, body, &patches)?;
     let mut output = String::with_capacity(xml.len());
     let mut cursor = 0;
@@ -280,6 +334,9 @@ fn patch(bytes: &[u8], strict: bool, mut pending: HashMap<Target, Change<'_>>) -
         cursor = range.end;
     }
     output.push_str(&xml[cursor..]);
+    if output == xml {
+        return Ok(bytes.to_vec());
+    }
     if output.len() > MAX_XML {
         return Err(invalid("edited Word XML exceeds 32 MiB"));
     }

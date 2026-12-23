@@ -5,9 +5,11 @@
 #include "pivot_dialog.h"
 
 #include "grid.h"
+#include "pictures.h"
 #include "navigation.h"
 #include "filter_dialog.h"
 #include "sort_dialog.h"
+#include "function_dialog.h"
 
 static QString reference(const QItemSelectionRange &range) {
     return address(range.top(), range.left()) + ":" + address(range.bottom(), range.right());
@@ -15,6 +17,9 @@ static QString reference(const QItemSelectionRange &range) {
 
 class Green : public OfficeWindow {
     Grid *grid = new Grid;
+    PictureLayer *pictures = nullptr;
+    QHBoxLayout *insertRibbon = nullptr;
+    void pictureTools(QHBoxLayout *insert);
     Cells *cells = new Cells(worker, grid);
     QLineEdit *location = new QLineEdit, *formula = new QLineEdit;
     QWidget *findBar = new QWidget, *replaceBar = new QWidget;
@@ -50,6 +55,9 @@ class Green : public OfficeWindow {
     QItemSelection formulaSelection;
     void submitSelection();
     void autoFit(int column = -1);
+    void formatTable();
+    void insertFunction();
+    Functions::Assist *assist = nullptr;
     void saveSectionSize(bool row, int section, int before, int pixels);
     void expandSelection(bool rows);
     void requireFillArea(QRect area, QRect source = {}) const;
@@ -329,7 +337,10 @@ class Green : public OfficeWindow {
         if (reset && !cells->sheet.name.isEmpty() && cells->sheet.name != sheet.name)
             views.insert(cells->sheet.name, {grid->currentIndex(), grid->horizontalScrollBar()->value(),
                                              grid->verticalScrollBar()->value()});
+        pictures->reset();
         cells->sheet = std::move(sheet);
+        if (cells->sheet.incompletePictures)
+            message("Некоторые рисунки не показаны. Они остаются в книге.");
         if (!formulaPending)
             formulaSheet = cells->sheet.name;
         grid->origin = formulaSheet;
@@ -396,7 +407,7 @@ class Green : public OfficeWindow {
             }))
             updateTabs();
     }
-    void change(Obj command, QString target = {}) {
+    Obj change(Obj command, QString target = {}) {
         grid->finish();
         Sheet sheet;
         Obj details, report;
@@ -438,6 +449,7 @@ class Green : public OfficeWindow {
             }
         }
         showSheet(std::move(sheet), details, reset);
+        return report;
     }
     void history(bool redo) override { change({{"op", redo ? "redo" : "undo"}}); }
     void addSheet() {
@@ -838,6 +850,10 @@ class Green : public OfficeWindow {
         formula->setSelection(fn.size() + 2, range.size());
     }
     void clearRange() {
+        if (pictures->selectedImage()) {
+            pictures->remove();
+            return;
+        }
         auto area = selection();
         if (!area.isValid())
             return;
@@ -995,6 +1011,10 @@ class Green : public OfficeWindow {
         message(QString("Скопировано видимых строк — %1").arg(rows.size()));
     }
     void copy(bool cut = false) {
+        if (pictures->selectedImage()) {
+            pictures->copy(cut);
+            return;
+        }
         if ((cut && cells->locked) || !commitPending())
             return;
         auto area = selection();
@@ -1053,6 +1073,12 @@ class Green : public OfficeWindow {
         auto data = QApplication::clipboard()->mimeData();
         if (!data || cells->locked || !area.isValid())
             return;
+        if (mode.isEmpty() && !data->hasFormat(clipType) &&
+            (data->hasImage() || data->hasFormat("image/png")) &&
+            !(data->hasHtml() && data->html().contains("<table", Qt::CaseInsensitive))) {
+            pictures->paste();
+            return;
+        }
         auto at = address(area.top(), area.left());
         if (data->hasFormat(clipType)) {
             auto clip = QJsonDocument::fromJson(data->data(clipType)).object();
@@ -1183,15 +1209,25 @@ public:
         recalcNotice->hide();
         body->addWidget(recalcNotice);
         gridSetup();
+        pictures = new PictureLayer(this, grid, cells);
+        pictures->canUse = [this] { return !formulaPending && !grid->editing() && !worker.busy(); };
+        pictures->apply = [this](Obj op) {
+            return commitPending() ? change(op) : Obj{};
+        };
+        pictureTools(insertRibbon);
     }
     friend class GreenTest;
     friend class GreenSortTest;
     friend class GreenStructureTest;
     friend class GreenQuickEditTest;
+    friend class GreenPictureTest;
+    friend class GreenFunctionsTest;
 };
 
 #include "sheet_actions.h"
 #include "quick_edit.h"
+#include "picture_tools.h"
+#include "table_format.h"
 
 // Do not retain consent past a single modal preview or export. Page requests
 // within the dialog share the PDF cached by the Rust rendering session.
@@ -1297,6 +1333,39 @@ void Green::searchBar() {
     findBar->hide();
 }
 
+void Green::insertFunction() {
+    if (cells->locked && !formulaPending)
+        return;
+    QScopedValueRollback<bool> guard(filling, true);
+    grid->transferDraft();
+    const bool editing = formulaPending;
+    const auto text = formula->text();
+    const int caret = formula->cursorPosition();
+    const int selected = editing ? formula->selectionStart() : -1;
+    Functions::Dialog dialog(this, text, caret, selected, formula->selectedText().size(), editing);
+    if (dialog.exec() != QDialog::Accepted) {
+        if (editing) {
+            formula->setFocus();
+            if (selected >= 0)
+                formula->setSelection(selected, formula->selectedText().size());
+            else
+                formula->setCursorPosition(caret);
+        } else
+            grid->setFocus();
+        return;
+    }
+    if (!editing)
+        grid->startFormula(dialog.draft());
+    else {
+        formula->selectAll();
+        formula->insert(dialog.draft());
+        formula->setFocus();
+    }
+    formula->setCursorPosition(dialog.cursor());
+    grid->updateFormula(true);
+    assist->refresh();
+}
+
 void Green::formulaBar() {
     auto bar = new QWidget;
     bar->setObjectName("formulaBar");
@@ -1322,9 +1391,15 @@ void Green::formulaBar() {
                 grid->setFocus();
         },
         false, false, accent);
-    auto fx = new QLabel("ƒx");
-    fx->setStyleSheet("font: italic bold 18px 'Liberation Serif'; color:#107354; padding:0 7px;");
-    line->addWidget(fx);
+    auto fx = button(line, "square-function", "Вставить функцию", [this] { insertFunction(); });
+    fx->setObjectName("insertFx");
+    fx->setText("ƒx");
+    fx->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    fx->setFixedWidth(38);
+    fx->setStyleSheet("font: italic bold 18px 'Liberation Serif'; color:#107354;padding:0;");
+    fx->setToolTip("Вставить функцию (Shift+F3)");
+    insertTools << fx;
+    shortcut(QKeySequence("Shift+F3"), [this] { insertFunction(); });
     formula->setPlaceholderText("Введите значение или формулу, например =СУММ(A1:A10)");
     formula->setToolTip("Enter — ввести в ячейку, Ctrl+Enter — заполнить выделение, F4 — закрепить ссылку");
     line->addWidget(formula, 1);
@@ -1337,6 +1412,7 @@ void Green::formulaBar() {
     }
     connect(location, &QLineEdit::returnPressed, this, [this] { goTo(); });
     grid->bind(formula);
+    assist = new Functions::Assist(this, formula);
     grid->startFormula = [this](const QString &text) {
         formulaIndex = grid->currentIndex();
         formulaSelection = grid->selectionModel()->selection();
@@ -1427,6 +1503,10 @@ void Green::gridSetup() {
     cells->write = [this](int r, int c, Array m) { return write(r, c, m); };
     cells->report = [this](QString error) { message(error); };
     connect(grid, &QTableView::customContextMenuRequested, this, [this](QPoint p) {
+        if (pictures->imageAt(p) >= 0 && !formulaPending) {
+            pictures->contextMenu(p);
+            return;
+        }
         auto index = grid->indexAt(p);
         if (!index.isValid())
             return;
@@ -1435,6 +1515,7 @@ void Green::gridSetup() {
         QMenu menu(this);
         menu.addAction(glyph("scissors"), "Вырезать", [this] { attempt([this] { copy(true); }); });
         menu.addAction(glyph("copy"), "Копировать", [this] { attempt([this] { copy(); }); });
+        menu.addAction(glyph("green-image"), "Копировать как рисунок", [this] { attempt([this] { pictures->copyCells(); }); });
         menu.addAction(glyph("clipboard-paste"), "Вставить", [this] { attempt([this] { paste(); }); });
         menu.addAction("Вставить с оформлением", [this] { attempt([this] { paste("source"); }); });
         menu.addAction("Только значения или текст     Ctrl+Shift+V",
@@ -1461,6 +1542,7 @@ void Green::gridSetup() {
         s->setContext(Qt::WidgetShortcut);
         connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
     };
+    key(QKeySequence("Ctrl+T"), [this] { formatTable(); });
     key(QKeySequence("Ctrl+Space"), [this] { expandSelection(false); });
     key(QKeySequence("Shift+Space"), [this] { expandSelection(true); });
     key(QKeySequence(Qt::CTRL | Qt::Key_Semicolon), [this] {
@@ -1566,7 +1648,13 @@ void Green::tools() {
     fileAction("printer", "Предварительный просмотр и печать…", QKeySequence::Print, [this] { printWorkbook(true); });
     fileAction("file-down", "Экспорт в PDF…", {}, [this] { printWorkbook(false); });
     auto home = tab("Главная");
-    pasteOptions(clipboardGroup(home, [this] { paste(); }, [this] { copy(true); }, [this] { copy(); }));
+    auto clipboard = clipboardGroup(home, [this] { paste(); }, [this] { copy(true); }, [this] { copy(); });
+    pasteOptions(clipboard);
+    clipboard->addSeparator();
+    clipboard->addAction(glyph("green-image"), "Вставить рисунок из буфера", this,
+                         [this] { attempt([this] { if (commitPending()) pictures->paste(); }); });
+    clipboard->addAction(glyph("copy"), "Копировать диапазон как рисунок", this,
+                         [this] { attempt([this] { if (commitPending()) pictures->copyCells(); }); });
     auto font = group(home, "Шрифт");
     auto line = row();
     font->addLayout(line);
@@ -1615,6 +1703,8 @@ void Green::tools() {
             return cells->sheet.format(idx.row(), idx.column());
         },
         [this](Obj format) { formatCells(format, false); });
+    insertTools << button(styles, "table-2", "Форматировать как таблицу", [this] { formatTable(); });
+    insertTools.last()->setToolTip("Форматировать как таблицу (Ctrl+T)");
     auto number = group(home, "Число");
     numbers->addItem("Общий", 0);
     numbers->addItem("Целое", 1);
@@ -1685,6 +1775,7 @@ void Green::tools() {
     button(group(home, "Книга"), "sheet", "Новый лист", [this] { addSheet(); }, true);
 
     auto insert = tab("Вставка");
+    insertRibbon = insert;
     auto rowTools = row();
     auto columnTools = row();
     group(insert, "Строки")->addLayout(rowTools);
@@ -1700,6 +1791,9 @@ void Green::tools() {
     insertTools.last()->setToolTip("Создать, изменить или удалить диаграмму листа");
 
     auto formulas = tab("Формулы");
+    insertTools << button(group(formulas, "Справочник"), "square-function", "Вставить функцию",
+                          [this] { insertFunction(); }, true);
+    insertTools.last()->setToolTip("Вставить функцию (Shift+F3)");
     auto functions = group(formulas, "Функции для выделенного диапазона");
     line = row();
     functions->addLayout(line);
