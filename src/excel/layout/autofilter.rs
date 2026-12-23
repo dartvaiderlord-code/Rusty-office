@@ -291,7 +291,7 @@ impl Rule {
     }
 }
 
-fn row_id(row: Node<'_, '_>) -> Result<u32> {
+pub(super) fn row_id(row: Node<'_, '_>) -> Result<u32> {
     row.attribute("r")
         .and_then(|r| r.parse().ok())
         .filter(|r| (1..=super::super::ROWS).contains(r))

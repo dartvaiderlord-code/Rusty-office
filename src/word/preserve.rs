@@ -1,6 +1,7 @@
 //! Targeted text and formatting edits against the imported package. Never serialize the projected
 //! model back to disk: producer extensions and relationship IDs can be lost.
 mod comments;
+mod fields;
 mod format;
 mod links;
 mod stories;
@@ -342,9 +343,8 @@ fn cell_paragraph<'a>(ns: &str, tc: Node<'a, 'a>) -> Result<Node<'a, 'a>> {
         .ok_or_else(|| invalid("cell must contain exactly one paragraph"))
 }
 
-// Refuse fields (including their cached results), tracked revisions, controls
-// and other non-text stories in the edited paragraph. Ordinary hyperlinks are
-// editable, with the original relationship, tooltip and run styles retained.
+// Field results count towards offsets but are never editable. Retain the
+// original relationship, tooltip and run styles of ordinary hyperlinks.
 fn update(
     xml: &str,
     ns: &str,
@@ -353,6 +353,7 @@ fn update(
     out: &mut Vec<Patch>,
     budget: &mut usize,
 ) -> Result<()> {
+    let fields = fields::ranges(ns, p)?;
     let mut nodes = Vec::new();
     let mut actual = String::new();
     for n in p.descendants().filter(Node::is_element) {
@@ -366,7 +367,10 @@ fn update(
                     .filter(|r| r.has_tag_name((ns, "r")))
                     .and_then(|r| r.parent());
                 if !container.is_some_and(|c| {
-                    c == p || (c.has_tag_name((ns, "hyperlink")) && c.parent() == Some(p))
+                    c == p
+                        || ((c.has_tag_name((ns, "hyperlink"))
+                            || c.has_tag_name((ns, "fldSimple")))
+                            && c.parent() == Some(p))
                 }) || n.children().any(|child| !child.is_text())
                 {
                     return Err(invalid("unsupported text inside a Word object"));
@@ -386,10 +390,10 @@ fn update(
                 actual.push('\t');
                 nodes.push(n);
             }
-            "fldChar" | "instrText" | "fldSimple" | "ins" | "del" | "moveFrom" | "moveTo"
-            | "sdt" | "br" | "cr" | "sym" | "noBreakHyphen" | "softHyphen" => {
+            "ins" | "del" | "moveFrom" | "moveTo" | "sdt" | "br" | "cr" | "sym"
+            | "noBreakHyphen" | "softHyphen" => {
                 return Err(invalid(
-                    "cannot patch a paragraph containing fields, revisions or non-text content",
+                    "cannot patch a paragraph containing revisions or non-text content",
                 ));
             }
             _ => (),
@@ -398,7 +402,11 @@ fn update(
     if actual != change.from {
         return Err(Error::Conflict);
     }
+    let locked = fields::locks(&nodes, &fields)?;
     if let Some(style) = change.style {
+        if !fields.is_empty() {
+            fields::check_spans(&nodes, &locked, &style)?;
+        }
         return format::apply(xml, ns, p, style, &nodes, out, budget);
     }
     if actual == change.text {
@@ -414,6 +422,7 @@ fn update(
         let mut before = change.from;
         let mut after = change.text;
         let mut remaining = nodes.as_slice();
+        let mut protected = locked.as_slice();
         for (old, new) in fragments {
             before = before.strip_prefix(old).ok_or(Error::Conflict)?;
             after = after.strip_prefix(new).ok_or(Error::Conflict)?;
@@ -431,14 +440,23 @@ fn update(
             if size != old.len() || count == 0 {
                 return Err(invalid("fragment must follow Word text boundaries"));
             }
-            segment(xml, &remaining[..count], old, new, out)?;
+            fields::patch(
+                xml,
+                &remaining[..count],
+                &protected[..count],
+                old,
+                new,
+                out,
+                budget,
+            )?;
+            protected = &protected[count..];
             remaining = &remaining[count..];
         }
         if !before.is_empty() || !after.is_empty() {
             return Err(Error::Conflict);
         }
     } else {
-        segment(xml, &nodes, change.from, change.text, out)?;
+        fields::patch(xml, &nodes, &locked, change.from, change.text, out, budget)?;
     }
     Ok(())
 }
