@@ -6,7 +6,7 @@
 class ParagraphRuler : public QWidget {
     QGraphicsView *view;
     QTextEdit *edit;
-    enum Handle { None, First, Hanging, Left, Right };
+    enum Handle { None, First, Hanging, Left, Right, PageLeft, PageRight };
     Handle drag = None;
     int pressedAt = 0;
     qreal value = 0;
@@ -24,6 +24,8 @@ class ParagraphRuler : public QWidget {
         if (which == drag)
             return value;
         const auto fmt = edit->textCursor().blockFormat();
+        if (which == PageLeft || which == PageRight)
+            return which == PageLeft ? 0. : span();
         if (which == Right)
             return span() - fmt.rightMargin();
         if (which == First)
@@ -33,6 +35,16 @@ class ParagraphRuler : public QWidget {
     int xAt(Handle which) const { return qRound(origin() + position(which) * scale()); }
     Handle hit(const QPoint &point) const {
         auto cursor = edit->textCursor();
+        if (!edit->isReadOnly() && changeMargin && point.y() >= 4 && point.y() <= 22) {
+            int left = xAt(PageLeft) - point.x();
+            int right = point.x() - xAt(PageRight);
+            // The outside portion of each handle is reserved for the page.
+            // Keep the original inner triangles available for paragraph indents.
+            if (left >= 8 && left <= 19)
+                return PageLeft;
+            if (right >= 8 && right <= 19)
+                return PageRight;
+        }
         if (edit->isReadOnly() || cursor.hasComplexSelection() || cursor.currentTable() ||
             cursor.currentList() || span() < cm)
             return None;
@@ -44,7 +56,24 @@ class ParagraphRuler : public QWidget {
             return point.y() >= 21 ? Left : Hanging;
         return None;
     }
+    bool pageDrag() const { return drag == PageLeft || drag == PageRight; }
+    qreal pageMargin() const {
+        const auto frame = edit->document()->rootFrame()->frameFormat();
+        return drag == PageLeft ? frame.leftMargin() + value : frame.rightMargin() + span() - value;
+    }
     void moveHandle(int x) {
+        if (pageDrag()) {
+            const auto frame = edit->document()->rootFrame()->frameFormat();
+            const auto current = drag == PageLeft ? frame.leftMargin() : frame.rightMargin();
+            const auto direction = drag == PageLeft ? 1 : -1;
+            const auto raw = current + direction * (x - pressedAt) / scale();
+            const auto snapped = qRound(raw * 10 / cm) * cm / 10;
+            const auto bound = qMax(0., current + span() - cm);
+            const auto next = qBound(0., snapped, bound);
+            value = drag == PageLeft ? next - current : span() - next + current;
+            update();
+            return;
+        }
         const auto fmt = edit->textCursor().blockFormat();
         qreal a = 0, b = span() - fmt.rightMargin() - cm;
         if (drag == Left) {
@@ -87,6 +116,24 @@ class ParagraphRuler : public QWidget {
                 p.drawLine(tick, 12, tick, i % 5 == 0 ? 17 : 14);
             }
         }
+        if (changeMargin && !edit->isReadOnly()) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor("#3267a9"));
+            for (Handle side : {PageLeft, PageRight}) {
+                int center = xAt(side) + (side == PageLeft ? -13 : 13);
+                p.drawRoundedRect(QRect(center - 3, 5, 6, 16), 3, 3);
+            }
+            if (pageDrag()) {
+                p.setPen(QColor("#2862ac"));
+                p.drawLine(xAt(drag), 0, xAt(drag), height());
+                auto text = QString("%1 мм").arg(qRound(pageMargin() * 10 / cm));
+                QRect box(qBound(0, xAt(drag) - 33, qMax(0, this->width() - 66)), 1, 66, 24);
+                p.fillRect(box, QColor("#2054ad"));
+                p.setPen(Qt::white);
+                p.drawText(box, Qt::AlignCenter, text);
+                return;
+            }
+        }
         if (edit->textCursor().currentTable() || edit->textCursor().currentList())
             return;
         p.setRenderHint(QPainter::Antialiasing);
@@ -112,6 +159,8 @@ class ParagraphRuler : public QWidget {
             pressedAt = e->pos().x();
             value = position(handle);
             drag = handle;
+            if (pageDrag())
+                setFocus(Qt::MouseFocusReason);
             update();
         }
     }
@@ -126,12 +175,27 @@ class ParagraphRuler : public QWidget {
             return;
         // Clicking an existing Word indent must not round its value.
         if (e->pos().x() == pressedAt) {
+            if (pageDrag()) {
+                view->setFocus();
+                edit->setFocus();
+            }
             drag = None;
             update();
             return;
         }
         auto cursor = edit->textCursor();
         moveHandle(e->pos().x());
+        if (pageDrag()) {
+            const bool left = drag == PageLeft;
+            const auto mm = pageMargin() * 10 / cm;
+            drag = None;
+            if (!edit->isReadOnly())
+                changeMargin(left, qRound(mm * 100.) / 100.);
+            view->setFocus();
+            edit->setFocus();
+            update();
+            return;
+        }
         QTextBlockFormat fmt;
         const auto before = cursor.blockFormat();
         if (drag == Right)
@@ -150,6 +214,23 @@ class ParagraphRuler : public QWidget {
         edit->setFocus();
         update();
     }
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Escape && drag != None) {
+            drag = None;
+            view->setFocus();
+            edit->setFocus();
+            update();
+            return;
+        }
+        QWidget::keyPressEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton && !edit->isReadOnly() && openPageSettings &&
+            (e->x() < origin() || e->x() > origin() + span()*scale())) {
+            drag = None;
+            openPageSettings();
+        }
+    }
     bool eventFilter(QObject *, QEvent *event) override {
         if (event->type() == QEvent::Resize)
             update();
@@ -157,11 +238,14 @@ class ParagraphRuler : public QWidget {
     }
 
 public:
+    std::function<void(bool, double)> changeMargin;
+    std::function<void()> openPageSettings;
     ParagraphRuler(QGraphicsView *paper, QTextEdit *editor) : view(paper), edit(editor) {
         setFixedHeight(28);
         setMouseTracking(true);
         setAccessibleName("Линейка абзаца");
-        setToolTip("Сверху — первая строка. Снизу — выступ и правый отступ. "
+        setToolTip("Синие метки по бокам меняют поля страницы. Двойной щелчок по полю открывает настройки.\n"
+                   "Сверху — первая строка. Снизу — выступ и правый отступ. "
                    "Переместите прямоугольник, чтобы сдвинуть весь абзац.");
         view->viewport()->installEventFilter(this);
         connect(view->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] { update(); });

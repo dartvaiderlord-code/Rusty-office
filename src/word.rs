@@ -7,8 +7,8 @@ pub mod pictures;
 mod preserve;
 use crate::{Result, invalid, namespaces, package};
 pub use format::{ParagraphFormat, Script};
-pub use preserve::TableStyle;
-pub(crate) use preserve::{is_patch, patch_text, table_styles, word_stories};
+pub use preserve::{CellProperties, TableBorder, TableProperties, TableSide, TableStyle};
+pub(crate) use preserve::{is_patch, patch_text, table_properties, table_styles, word_stories};
 use rdocx::{Alignment, Document, Length, Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -140,6 +140,10 @@ pub struct FormatSpan {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Edit {
+    /// Change margins, paper or orientation in a single-section package.
+    PatchPageSetup {
+        setup: pages::Setup,
+    },
     /// One literal text node from word_stories, inside an existing part.
     PatchStory {
         part: String,
@@ -178,6 +182,15 @@ pub enum Edit {
         style: Option<String>,
         page_break: Option<bool>,
     },
+    /// Move an embedded inline picture to a Unicode offset in the edited text.
+    PatchPictureMove {
+        paragraph: usize,
+        offset: usize,
+        from_width_px: f64,
+        from_height_px: f64,
+        to_paragraph: usize,
+        to_offset: usize,
+    },
     /// Resize one existing inline image. Offset and dimensions refer to the original paragraph.
     PatchPictureSize {
         paragraph: usize,
@@ -191,6 +204,11 @@ pub enum Edit {
     PatchTableStyle {
         table: usize,
         style: TableStyle,
+    },
+    /// Patch selected table, row and cell properties without rebuilding the table.
+    PatchTableProperties {
+        table: usize,
+        properties: Box<TableProperties>,
     },
     PatchCellFormat {
         table: usize,
@@ -409,13 +427,16 @@ pub fn apply(doc: &mut Document, edits: &[Edit]) -> Result<Vec<Value>> {
     for edit in edits {
         let mut result = Value::Null;
         match edit {
-            Edit::PatchStory { .. }
+            Edit::PatchPageSetup { .. }
+            | Edit::PatchStory { .. }
             | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
             | Edit::PatchFormat { .. }
             | Edit::PatchCellFormat { .. }
             | Edit::PatchTableStyle { .. }
+            | Edit::PatchTableProperties { .. }
             | Edit::PatchPictureSize { .. }
+            | Edit::PatchPictureMove { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. } => unreachable!(),
             Edit::Paragraph {

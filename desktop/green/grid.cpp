@@ -90,7 +90,7 @@ QRect Grid::viewportBox(const QRect &cells) const {
 }
 
 QRect Grid::handleBox() const {
-    if (!fill || !currentIndex().flags().testFlag(Qt::ItemIsEditable))
+    if (paintingFormat || !fill || !currentIndex().flags().testFlag(Qt::ItemIsEditable))
         return {};
     const auto area = selectionBlock();
     if (area.isEmpty() || qint64(area.width()) * area.height() > 100000)
@@ -163,7 +163,27 @@ void Grid::lockReference() {
         Functions::anchor(input);
 }
 
+void Grid::setFormatPainting(bool active) {
+    paintingFormat = active;
+    pickingFormat = false;
+    if (active)
+        viewport()->setCursor(Qt::CrossCursor);
+    else
+        viewport()->unsetCursor();
+    viewport()->update();
+}
+
 void Grid::keyPressEvent(QKeyEvent *event) {
+    if (paintingFormat && formatPicked) {
+        const auto key = event->key();
+        if (key == Qt::Key_Escape || key == Qt::Key_Return || key == Qt::Key_Enter) {
+            formatPicked(key != Qt::Key_Escape);
+            event->accept();
+            return;
+        }
+        if (key == Qt::Key_F2 || (!event->text().isEmpty() && event->text().front().isPrint()))
+            formatPicked(false);
+    }
     if (fillSource.isValid()) {
         if (event->key() == Qt::Key_Escape)
             stopFill();
@@ -183,6 +203,8 @@ void Grid::keyPressEvent(QKeyEvent *event) {
 }
 
 void Grid::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (paintingFormat)
+        return;
     if (handleBox().contains(event->pos()))
         return;
     auto index = indexAt(event->pos());
@@ -196,6 +218,15 @@ void Grid::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void Grid::mousePressEvent(QMouseEvent *event) {
+    if (paintingFormat && formatPicked) {
+        if (event->button() != Qt::LeftButton)
+            formatPicked(false);
+        else {
+            pickingFormat = indexAt(event->pos()).isValid();
+            QTableView::mousePressEvent(event);
+            return;
+        }
+    }
     if (event->button() == Qt::LeftButton && handleBox().contains(event->pos())) {
         fillSource = selectionBlock();
         fillPress = event->pos();
@@ -285,7 +316,7 @@ void Grid::mouseMoveEvent(QMouseEvent *event) {
         movePointer(event->pos());
         return;
     }
-    if (handleBox().contains(event->pos()))
+    if (paintingFormat || handleBox().contains(event->pos()))
         viewport()->setCursor(Qt::CrossCursor);
     else
         viewport()->unsetCursor();
@@ -308,6 +339,10 @@ void Grid::mouseReleaseEvent(QMouseEvent *event) {
         return;
     }
     QTableView::mouseReleaseEvent(event);
+    if (paintingFormat && pickingFormat && event->button() == Qt::LeftButton && formatPicked) {
+        pickingFormat = false;
+        formatPicked(true);
+    }
 }
 
 QRect Grid::filterButtonRect(int column) const {
@@ -369,7 +404,7 @@ void Grid::paintFilters(QPainter &painter) {
 void Grid::updateValidationList() {
     auto idx = currentIndex();
     auto cells = dynamic_cast<Cells *>(model());
-    if (!cells || !idx.isValid() || editing() || focusPolicy() == Qt::TabFocus ||
+    if (!cells || !idx.isValid() || paintingFormat || editing() || focusPolicy() == Qt::TabFocus ||
         !idx.flags().testFlag(Qt::ItemIsEditable) || !cells->sheet.lists.available(idx.row(), idx.column())) {
         listButton->hide();
         return;
@@ -401,7 +436,7 @@ void Grid::updateValidationList() {
 bool Grid::showValidationList() {
     auto idx = currentIndex();
     auto cells = dynamic_cast<Cells *>(model());
-    if (!cells || !idx.isValid() || editing() || focusPolicy() == Qt::TabFocus ||
+    if (!cells || !idx.isValid() || paintingFormat || editing() || focusPolicy() == Qt::TabFocus ||
         !idx.flags().testFlag(Qt::ItemIsEditable) || !cells->write ||
         !cells->sheet.lists.available(idx.row(), idx.column()))
         return false;
@@ -480,6 +515,31 @@ bool Grid::showValidationList() {
     return true;
 }
 
+void Grid::paintBorders(QPainter &p) {
+    const auto cells = dynamic_cast<const Cells *>(model());
+    if (!cells || cells->sheet.borders.isEmpty())
+        return;
+    auto visible = [this](QHeaderView *header, int limit) {
+        QVector<Borders::Section> result;
+        for (int pos = 0; pos < limit;) {
+            const int i = sectionAt(header, pos);
+            if (i < 0)
+                break;
+            const int start = sectionStart(header, i);
+            const int end = start + header->sectionSize(i);
+            if (end <= pos)
+                break;
+            // Put shared edges on Qt's gridline pixel, not inside both cells.
+            result.append(Borders::Section{i, qMax(0, start - 1), end - 1});
+            pos = end;
+        }
+        return result;
+    };
+    const auto rows = visible(verticalHeader(), viewport()->height());
+    const auto columns = visible(horizontalHeader(), viewport()->width());
+    Borders::paint(p, cells->sheet, rows, columns, cells->zoom / 100., merged);
+}
+
 void Grid::paintEvent(QPaintEvent *event) {
     QTableView::paintEvent(event);
     updateValidationList();
@@ -487,9 +547,10 @@ void Grid::paintEvent(QPaintEvent *event) {
         return;
     QPainter painter(viewport());
     paintPanes(painter);
+    paintBorders(painter);
     paintFilters(painter);
     const QColor accent("#107354");
-    painter.setPen(QPen(accent, 2));
+    painter.setPen(QPen(accent, 2, paintingFormat ? Qt::DashLine : Qt::SolidLine));
     auto clipToPane = [&](QRect region) {
         int x = region.left() >= columnsPinned ? pinnedExtent(horizontalHeader()) : 0;
         int y = region.top() >= rowsPinned ? pinnedExtent(verticalHeader()) : 0;

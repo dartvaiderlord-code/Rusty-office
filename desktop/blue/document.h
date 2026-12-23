@@ -53,6 +53,7 @@ struct WordSnapshot {
     Obj setup;
     QVector<Block> blocks;
     QVector<QTextTableFormat> tables;
+    QVector<QSize> grids;
     explicit WordSnapshot(QTextDocument *document);
     std::optional<Array> changes(const WordSnapshot &next) const;
 };

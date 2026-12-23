@@ -12,11 +12,20 @@ fn to_mm(n: Length) -> f64 {
     (n.to_pt() * 25.4 / 72. * 100.).round() / 100.
 }
 
+/// Physical paper in portrait order. Orientation is applied separately.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomSize {
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Setup {
     pub section: Option<usize>,
     pub paper: Option<Paper>,
+    pub custom_mm: Option<CustomSize>,
     pub orientation: Option<Orientation>,
     pub margins_mm: Option<Margins>,
     pub start_number: Option<u32>,
@@ -26,7 +35,27 @@ pub struct Setup {
     pub column_separator: Option<bool>,
 }
 impl Setup {
+    pub(super) fn paper_size(&self) -> Result<Option<CustomSize>> {
+        match (self.paper, self.custom_mm) {
+            (Some(_), Some(_)) => Err(invalid("choose either paper or custom_mm")),
+            (Some(paper), None) => {
+                let (width, height, _) = paper.dimensions();
+                Ok(Some(CustomSize { width, height }))
+            }
+            (None, Some(size)) => {
+                if !(10.0..=558.8).contains(&size.width)
+                    || !(size.width..=558.8).contains(&size.height)
+                {
+                    return Err(invalid("expected 10 <= width <= height <= 558.8 mm"));
+                }
+                Ok(Some(size))
+            }
+            (None, None) => Ok(None),
+        }
+    }
+
     pub(super) fn apply(&self, doc: &mut Document) -> Result<()> {
+        let paper = self.paper_size()?;
         let index = self
             .section
             .unwrap_or_else(|| doc.section_count().saturating_sub(1));
@@ -40,11 +69,10 @@ impl Setup {
                 .orientation()
                 .unwrap_or(ST_PageOrientation::Portrait),
         };
-        if let Some(paper) = self.paper {
-            let (w, h, _) = paper.dimensions();
-            section.set_page_size(mm(w), mm(h))?;
+        if let Some(size) = paper {
+            section.set_page_size(mm(size.width), mm(size.height))?;
         }
-        if self.orientation.is_some() || self.paper.is_some() {
+        if self.orientation.is_some() || paper.is_some() {
             section.set_orientation(orientation);
         }
         let (w, h) = section.page_size().unwrap_or((mm(215.9), mm(279.4)));

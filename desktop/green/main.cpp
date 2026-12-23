@@ -1,3 +1,4 @@
+#include "color_menu.h"
 #include "office.h"
 #include "sheet.h"
 #include "charts.h"
@@ -10,6 +11,7 @@
 #include "filter_dialog.h"
 #include "sort_dialog.h"
 #include "function_dialog.h"
+#include "border_dialog.h"
 
 static QString reference(const QItemSelectionRange &range) {
     return address(range.top(), range.left()) + ":" + address(range.bottom(), range.right());
@@ -55,7 +57,25 @@ class Green : public OfficeWindow {
     QItemSelection formulaSelection;
     void submitSelection();
     void autoFit(int column = -1);
+    void dataTools(QHBoxLayout *data);
+    void transformData(int op);
+    void specialCells();
     void formatTable();
+    Borders::Line borderPen{Borders::Thin};
+    QVector<QRect> borderRanges() const;
+    void applyBorders(const QVector<QRect> &ranges, const Borders::Patch &patch);
+    void quickBorders(Borders::Preset option);
+    void editBorders();
+    void borderButton(QBoxLayout *line);
+    QToolButton *brush = nullptr;
+    QString brushDigest;
+    Obj brushContent;
+    QSize brushSize;
+    bool repeatBrush = false;
+    void brushTool(QBoxLayout *line);
+    void toggleBrush(bool repeat);
+    void cancelBrush();
+    void applyBrush();
     void insertFunction();
     Functions::Assist *assist = nullptr;
     void saveSectionSize(bool row, int section, int before, int pixels);
@@ -346,6 +366,8 @@ class Green : public OfficeWindow {
         grid->origin = formulaSheet;
         grid->shown = cells->sheet.name;
         updateInfo(details);
+        if (grid->formatPainting() && (cells->locked || cells->sheet.styleDigest != brushDigest))
+            cancelBrush();
         updateTabs();
         cells->invalidate();
         refreshDimensions();
@@ -375,6 +397,7 @@ class Green : public OfficeWindow {
             sheet.read(next, list.first().toString());
             e = std::move(next);
         });
+        cancelBrush();
         partial = false;
         formulaPending = false;
         views.clear();
@@ -505,21 +528,15 @@ class Green : public OfficeWindow {
         auto ranges = grid->selectionModel()->selection();
         if (ranges.isEmpty() && grid->currentIndex().isValid())
             ranges.append(QItemSelectionRange(grid->currentIndex()));
-        if (ranges.size() > 256)
-            throw QString("Выберите до 256 диапазонов.");
+        if (ranges.size() > 128)
+            throw QString("Выберите до 128 диапазонов.");
         qint64 count = 0;
         for (const auto &range : ranges) {
             count += qint64(range.width()) * range.height();
             if (count > 100000)
                 throw QString("Выберите до 100 000 ячеек.");
-            Obj format = merge ? cells->sheet.format(range.top(), range.left()) : Obj{};
-            if (preset.contains("number_format"))
-                format.remove("number_format_code");
-            if (preset.contains("number_format_code"))
-                format.remove("number_format");
-            for (auto it = preset.begin(); it != preset.end(); ++it)
-                format.insert(it.key(), it.value());
-            changes.append(Obj{{"action", "style"}, {"range", reference(range)}, {"format", format}});
+            changes.append(Obj{{"action", merge ? "patch_style" : "style"},
+                               {"range", reference(range)}, {"format", preset}});
         }
         if (!changes.isEmpty())
             change({{"op", "change_layout"}, {"sheet", cells->sheet.name}, {"changes", changes}});
@@ -623,6 +640,11 @@ class Green : public OfficeWindow {
     void summarize() {
         selectionStats.clear();
         detail->setToolTip({});
+        if (grid->formatPainting()) {
+            detail->setText(repeatBrush ? "Формат по образцу   •   Выбирайте диапазоны   •   Esc — выход"
+                                        : "Формат по образцу   •   Выделите ячейки мышью или нажмите Enter   •   Esc — отмена");
+            return;
+        }
         if (worker.busy()) {
             stats.start(200);
             return;
@@ -1216,18 +1238,22 @@ public:
         };
         pictureTools(insertRibbon);
     }
+    friend class GreenDataTest;
     friend class GreenTest;
     friend class GreenSortTest;
     friend class GreenStructureTest;
     friend class GreenQuickEditTest;
     friend class GreenPictureTest;
     friend class GreenFunctionsTest;
+    friend class GreenBordersTest;
 };
 
 #include "sheet_actions.h"
+#include "data_tools.h"
 #include "quick_edit.h"
 #include "picture_tools.h"
 #include "table_format.h"
+#include "border_tools.h"
 
 // Do not retain consent past a single modal preview or export. Page requests
 // within the dialog share the PDF cached by the Rust rendering session.
@@ -1414,6 +1440,7 @@ void Green::formulaBar() {
     grid->bind(formula);
     assist = new Functions::Assist(this, formula);
     grid->startFormula = [this](const QString &text) {
+        cancelBrush();
         formulaIndex = grid->currentIndex();
         formulaSelection = grid->selectionModel()->selection();
         formulaPending = true;
@@ -1424,6 +1451,7 @@ void Green::formulaBar() {
         stats.start(0);
     };
     connect(formula, &QLineEdit::textEdited, this, [this] {
+        cancelBrush();
         if (!formulaPending) {
             formulaIndex = grid->currentIndex();
             formulaSelection = grid->selectionModel()->selection();
@@ -1522,6 +1550,12 @@ void Green::gridSetup() {
                        [this] { attempt([this] { paste("values"); }); });
         pasteOptions(menu.addMenu("Специальная вставка"));
         menu.addSeparator();
+        menu.addAction(glyph("grid-2x2"), "Формат ячеек — Граница…\tCtrl+1", [this] {
+            attempt([this] { editBorders(); });
+        })->setEnabled(!cells->locked);
+        menu.addAction(glyph("green-brush"), "Формат по образцу\tCtrl+Shift+C", [this] {
+            attempt([this] { toggleBrush(false); });
+        })->setEnabled(!cells->locked);
         menu.addAction("Заполнить вниз\tCtrl+D", [this] { attempt([this] { fillSelection(true); }); });
         menu.addAction("Заполнить вправо\tCtrl+R", [this] { attempt([this] { fillSelection(false); }); });
         menu.addAction(glyph("eraser"), "Очистить значения", [this] { attempt([this] { clearRange(); }); });
@@ -1542,6 +1576,12 @@ void Green::gridSetup() {
         s->setContext(Qt::WidgetShortcut);
         connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
     };
+    key(QKeySequence("Ctrl+1"), [this] { editBorders(); });
+    key(QKeySequence("Ctrl+Shift+C"), [this] { toggleBrush(false); });
+    for (int k : {Qt::Key_Ampersand, Qt::Key_7})
+        key(QKeySequence(Qt::CTRL | Qt::SHIFT | k), [this] { quickBorders(Borders::Outline); });
+    for (int k : {Qt::Key_Underscore, Qt::Key_Minus})
+        key(QKeySequence(Qt::CTRL | Qt::SHIFT | k), [this] { quickBorders(Borders::Clear); });
     key(QKeySequence("Ctrl+T"), [this] { formatTable(); });
     key(QKeySequence("Ctrl+Space"), [this] { expandSelection(false); });
     key(QKeySequence("Shift+Space"), [this] { expandSelection(true); });
@@ -1677,8 +1717,20 @@ void Green::tools() {
     underline = button(
         line, "underline", "Подчёркнутый (Ctrl+U)", [this] { style("underline", underline->isChecked()); },
         false, true);
-    button(line, "paint-bucket", "Цвет заливки", [this] { color("fill"); }, false, false, "#bd7c10");
-    button(line, "palette", "Цвет текста", [this] { color("color"); }, false, false, "#c33c48");
+    borderButton(line);
+    auto colorMenu = [this, line](QString key, QString icon, QString title, QString ink) {
+        auto custom = [this, key] { color(key); };
+        auto tool = button(line, icon, title, custom, false, false, ink);
+        auto menu = OfficeColors::install(tool, [this, key](QColor value) {
+            attempt([&] { style(key, value.name().mid(1)); });
+        }, custom);
+        menu->setObjectName("colors_" + key);
+        menu->addAction(key == "fill" ? "Нет заливки" : "Автоматический цвет", this, [this, key] {
+            attempt([&] { style(key, key == "fill" ? "none" : "auto"); });
+        });
+    };
+    colorMenu("fill", "paint-bucket", "Цвет заливки", "#bd7c10");
+    colorMenu("color", "palette", "Цвет текста", "#c33c48");
     button(line, "eraser", "Очистить оформление", [this] { formatCells({}, false); });
     auto styles = row();
     group(home, "Оформление")->addLayout(styles);
@@ -1700,10 +1752,13 @@ void Green::tools() {
          {"Примечание", {{"italic", true}, {"color", "536576"}, {"wrap", true}}}},
         [this] {
             auto idx = grid->currentIndex();
-            return cells->sheet.format(idx.row(), idx.column());
+            return cells->sheet.stylePreset(idx.row(), idx.column());
         },
         [this](Obj format) { formatCells(format, false); });
-    insertTools << button(styles, "table-2", "Форматировать как таблицу", [this] { formatTable(); });
+    auto styleTools = column();
+    styles->addLayout(styleTools);
+    brushTool(styleTools);
+    insertTools << button(styleTools, "table-2", "Форматировать как таблицу", [this] { formatTable(); });
     insertTools.last()->setToolTip("Форматировать как таблицу (Ctrl+T)");
     auto number = group(home, "Число");
     numbers->addItem("Общий", 0);
@@ -1813,12 +1868,12 @@ void Green::tools() {
         },
         true, true);
     auto data = tab("Данные");
-    auto sortLine = row();
-    group(data, "Сортировка")->addLayout(sortLine);
+    auto sortLine = group(data, "Сортировка");
     sortAscending = button(sortLine, "arrow-down-a-z", "По возрастанию", [this] { sortRange(false); }, true);
     sortDescending = button(sortLine, "arrow-up-z-a", "По убыванию", [this] { sortRange(true); }, true);
     sortAscending->setToolTip("По возрастанию. В окне сортировки можно добавить другие столбцы.");
     sortDescending->setToolTip("По убыванию. В окне сортировки можно добавить другие столбцы.");
+    dataTools(data);
     auto filterLine = row();
     group(data, "Фильтр по столбцам")->addLayout(filterLine);
     toggleFilters = button(filterLine, "green-filter", "Фильтр", [this] { toggleFilter(); }, true, true);
@@ -1826,11 +1881,15 @@ void Green::tools() {
         columnFilter(grid->currentIndex().column());
     }, true);
     chooseValues->setToolTip("Выбрать значения столбца (Alt+↓)");
-    auto filterActions = row();
-    group(data, "Условия фильтра")->addLayout(filterActions);
+    auto filterActions = group(data, "Условия фильтра");
     resetFilters = button(filterActions, "eraser", "Снять условия", [this] { reapplyFilter(true); }, true);
     repeatFilters = button(filterActions, "rotate-ccw", "Применить повторно",
                            [this] { reapplyFilter(false); }, true);
+    for (auto tool : {sortAscending, sortDescending, resetFilters, repeatFilters}) {
+        tool->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        tool->setIconSize(QSize(18, 18));
+        tool->setFixedHeight(29);
+    }
     repeatFilters->setToolTip("Применить условия к изменённым данным (Ctrl+Alt+L)");
     button(group(data, "Буфер обмена"), "copy", "Копировать видимые", [this] { copyVisible(); }, true)
         ->setToolTip("Копировать значения из видимых строк и столбцов");

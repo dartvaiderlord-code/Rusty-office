@@ -18,3 +18,7 @@ SOURCES += formula_catalog.cpp formula_assist.cpp function_dialog.cpp
 HEADERS += formula_catalog.h formula_assist.h function_dialog.h table_format.h
 SOURCES += pictures.cpp
 HEADERS += pictures.h
+SOURCES += borders.cpp border_dialog.cpp
+HEADERS += borders.h border_dialog.h border_tools.h
+
+HEADERS += data_tools.h

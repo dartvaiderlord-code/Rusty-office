@@ -1,10 +1,15 @@
 //! Guarded inline DrawingML resizing. Pixel values are converted once to
 //! integer EMUs. No compression, image decoding or relationship rewrites.
-use super::{Error, Node, Patch, Result, invalid, namespaces};
+use super::{Error, Node, Patch, Result, invalid, namespaces, relocate};
 use std::collections::{HashMap, HashSet};
 
 type Size = [u32; 2];
-type Requests = HashMap<(usize, Size), Size>;
+#[derive(Default)]
+pub(super) struct Request {
+    pub size: Option<Size>,
+    pub destination: Option<relocate::Destination>,
+}
+type Requests = HashMap<(usize, Size), Request>;
 pub(super) type Pictures = HashMap<usize, Requests>;
 
 pub(super) fn extent(width: f64, height: f64) -> Result<Size> {
@@ -49,9 +54,11 @@ fn replace(node: Node<'_, '_>, size: Size, out: &mut Vec<Patch>) -> Result<()> {
 
 pub(super) fn apply(
     ns: &str,
+    index: usize,
     paragraph: Node<'_, '_>,
     requests: &Requests,
     out: &mut Vec<Patch>,
+    moved: &mut relocate::Drawings,
 ) -> Result<()> {
     let (wp, a, pic, r) = if ns == namespaces::WORD.0 {
         (
@@ -90,7 +97,7 @@ pub(super) fn apply(
                 let outer = one(inline, wp, "extent")?;
                 let old = dimensions(outer)?;
                 let key = (offset, old);
-                let Some(&size) = requests.get(&key) else {
+                let Some(request) = requests.get(&key) else {
                     continue;
                 };
                 if !matched.insert(key) {
@@ -113,18 +120,31 @@ pub(super) fn apply(
                 {
                     return Err(invalid("expected embedded picture"));
                 }
-                let shape = one(image, pic, "spPr")?;
-                if shape.children().any(|n| n.has_tag_name((a, "xfrm"))) {
-                    let transform = one(shape, a, "xfrm")?;
-                    let inner = one(transform, a, "ext")?;
-                    if transform.attribute("rot").is_some_and(|v| v != "0")
-                        || dimensions(inner)? != old
-                    {
-                        return Err(invalid("unsupported inline picture transformation"));
+                let mut dimensions_to_change = Vec::new();
+                // Moving alone does not reinterpret or modify the producer's
+                // rotation, crop, transform or aspect ratio.
+                if let Some(size) = request.size {
+                    let shape = one(image, pic, "spPr")?;
+                    if shape.children().any(|n| n.has_tag_name((a, "xfrm"))) {
+                        let transform = one(shape, a, "xfrm")?;
+                        let inner = one(transform, a, "ext")?;
+                        if transform.attribute("rot").is_some_and(|v| v != "0")
+                            || dimensions(inner)? != old
+                        {
+                            return Err(invalid("unsupported inline picture transformation"));
+                        }
+                        replace(inner, size, &mut dimensions_to_change)?;
                     }
-                    replace(inner, size, out)?;
+                    replace(outer, size, &mut dimensions_to_change)?;
                 }
-                replace(outer, size, out)?;
+                if let Some(destination) = request.destination {
+                    if container != Some(paragraph) {
+                        return Err(invalid("cannot detach a picture from a hyperlink"));
+                    }
+                    out.push(moved.take(ns, index, node, destination, dimensions_to_change)?);
+                } else {
+                    out.extend(dimensions_to_change);
+                }
             }
             _ => (),
         }

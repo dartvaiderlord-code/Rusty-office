@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
+pub use table_style::borders::Line;
 use zip::ZipArchive;
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +46,21 @@ pub enum Change {
         range: String,
         format: CellFormat,
     },
+    Borders {
+        range: String,
+        left: Option<Box<Line>>,
+        right: Option<Box<Line>>,
+        top: Option<Box<Line>>,
+        bottom: Option<Box<Line>>,
+        inside_h: Option<Box<Line>>,
+        inside_v: Option<Box<Line>>,
+        diagonal_up: Option<Box<Line>>,
+        diagonal_down: Option<Box<Line>>,
+    },
+    PatchStyle {
+        range: String,
+        format: Value,
+    },
     TableStyle {
         range: String,
         header: bool,
@@ -71,6 +87,8 @@ pub struct CellFormat {
     pub vertical: Option<String>,
     pub rotation: Option<i16>,
     pub border: Option<String>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub edges: std::collections::BTreeMap<String, Line>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -510,13 +528,21 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
                 column_widths(&xml, root, &batch[..count])?
             }
             Change::RowHeight { row, points } => row_height(&xml, root, *row, *points)?,
-            Change::TableStyle { .. } => {
+            Change::TableStyle { .. } | Change::Borders { .. } | Change::PatchStyle { .. } => {
                 let name = "xl/styles.xml";
                 let styles = match updates.remove(name) {
                     None => package::xml(&mut zip, name, 16 << 20)?,
                     Some(s) => s,
                 };
-                let (worksheet, styles) = table_style::apply(&xml, root, &styles, change)?;
+                let (worksheet, styles) = match change {
+                    Change::Borders { .. } => {
+                        table_style::borders::apply(&xml, root, &styles, change)?
+                    }
+                    Change::PatchStyle { range, format } => {
+                        table_style::patch::apply(&xml, root, &styles, Rect::parse(range)?, format)?
+                    }
+                    _ => table_style::apply(&xml, root, &styles, change)?,
+                };
                 updates.insert(name.to_owned(), styles);
                 worksheet
             }

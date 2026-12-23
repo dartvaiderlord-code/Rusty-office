@@ -10,6 +10,11 @@ trap 'rm -rf "$work"' EXIT
 for example in word pages equations; do
     "$office" new-word "$work/$example.docx" "examples/$example.json"
 done
+"$office" edit "$work/word.docx" "$work/table-properties.docx" examples/word-table-properties.json >/dev/null
+"$office" edit "$work/table-properties.docx" "$work/custom-page.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[{"op":"patch_page_setup","setup":{"custom_mm":{"width":185,"height":255},
+ "orientation":"landscape","margins_mm":{"left":25,"right":12,"top":16,"bottom":18}}}]}
+JSON
 "$office" edit "$work/word.docx" "$work/patched.docx" - >/dev/null <<'JSON'
 {"op":"word","edits":[
     {"op":"patch_text","paragraph":1,"from":"Сроки поставок на июнь","text":"Сроки поставок на июль"},
@@ -25,7 +30,8 @@ JSON
 "$office" edit "$work/picture.docx" "$work/table-picture.docx" - >/dev/null <<'JSON'
 {"op":"word","edits":[
     {"op":"patch_table_style","table":0,"style":{"header":true,"banded":true,"border":"607894","header_fill":"C6D9EE","row_fill":"E3EEF7","fill":"FFFFFF"}},
-    {"op":"patch_picture_size","paragraph":1,"offset":22,"from_width_px":32,"from_height_px":24,"width_px":48,"height_px":36}
+    {"op":"patch_picture_size","paragraph":1,"offset":22,"from_width_px":32,"from_height_px":24,"width_px":48,"height_px":36},
+    {"op":"patch_picture_move","paragraph":1,"offset":22,"from_width_px":32,"from_height_px":24,"to_paragraph":0,"to_offset":9}
 ]}
 JSON
 
@@ -86,7 +92,14 @@ JSON
 JSON
 "$office" edit "$work/orders.xlsx" "$work/columns.xlsx" examples/new-chart.json >/dev/null
 "$office" edit "$work/columns.xlsx" "$work/stripe.xlsx" examples/table-style.json >/dev/null
-"$office" edit "$work/stripe.xlsx" "$work/sheet-picture.xlsx" - >/dev/null <<'JSON'
+"$office" edit "$work/stripe.xlsx" "$work/bordered.xlsx" examples/borders.json >/dev/null
+"$office" edit "$work/bordered.xlsx" "$work/diagonal.xlsx" - >/dev/null <<'JSON'
+{"op":"change_layout","sheet":"Заказы","changes":[
+  {"action":"borders","range":"B2","diagonal_up":{"style":"dashDot","color":"C0504D"},"left":{"style":"none"}},
+  {"action":"patch_style","range":"A1:C3","format":{"italic":true,"wrap":true,"horizontal":"left"}}
+]}
+JSON
+"$office" edit "$work/bordered.xlsx" "$work/sheet-picture.xlsx" - >/dev/null <<'JSON'
 {"op":"edit_sheet_picture","sheet":"Заказы","picture":{"action":"insert","at":"F6","width_px":144,"height_px":88,"alt":"Пример рисунка","png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}
 JSON
 "$office" edit "$work/sheet-picture.xlsx" "$work/sheet-moved.xlsx" - >/dev/null <<'JSON'
