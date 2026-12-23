@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 env:
-  SOURCE: d74245a4d8d2730b910a11c4862148e69f20e91f
+  SOURCE: 697d60966c5fdfb4d987af8812d3447151b14237
   CARGO_TERM_COLOR: never
   ALT: alt@sha256:5edc92edf6bc866824427f05834ffff3f815974fc1cd9840e0dda2492d11ce30
 jobs:
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: d74245a4d8d2730b910a11c4862148e69f20e91f
+          ref: 697d60966c5fdfb4d987af8812d3447151b14237
       - run: |
           rustup update stable --no-self-update
           rustup default stable
@@ -85,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: d74245a4d8d2730b910a11c4862148e69f20e91f
+          ref: 697d60966c5fdfb4d987af8812d3447151b14237
       - run: |
           rustup update stable --no-self-update
           rustup default stable

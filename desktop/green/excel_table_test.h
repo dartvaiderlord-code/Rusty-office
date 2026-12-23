@@ -49,8 +49,12 @@ public:
             }
             qInfo("Five external Apache POI table workbooks OK");
         }
-        const auto fixtures = QDir(examples).absoluteFilePath("../tests/fixtures/");
-        REQUIRE(win.openFile(fixtures + "native-table.xlsx"));
+        // The source checkout can be read-only. Work on private copies
+        // so the normal sibling recovery store never writes into fixtures.
+        const auto source = QDir(examples).absoluteFilePath("../tests/fixtures/");
+        for (const auto &name : {"native-table.xlsx", "table-styles.xlsx"})
+            REQUIRE(QFile::copy(source + name, tmp.filePath(name)));
+        REQUIRE(win.openFile(tmp.filePath("native-table.xlsx")));
         auto model = win.cells;
         const auto &sheet = model->sheet;
         const auto &tables = sheet.tables.objects;
@@ -107,7 +111,7 @@ public:
         REQUIRE(!grid->isRowHidden(3) && !grid->isRowHidden(5) && grid->isRowHidden(7));
         REQUIRE(win.saveFile(path));
 
-        REQUIRE(win.openFile(fixtures + "table-styles.xlsx"));
+        REQUIRE(win.openFile(tmp.filePath("table-styles.xlsx")));
         REQUIRE(tables.size() == 2 && tables.first().title() == "Изумруд" && tables.first().totals());
         REQUIRE(!tables.last().header() && !grid->filterArea.isValid());
         REQUIRE(!win.chooseValues->isEnabled() && !win.toggleFilters->isEnabled());
