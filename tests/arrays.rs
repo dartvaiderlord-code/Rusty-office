@@ -15,6 +15,10 @@ fn change(at: &str, value: Value) -> Value {
 const PART: &str = "xl/worksheets/sheet1.xml";
 
 fn sample(locked: bool) -> Result<Session> {
+    with_expression(locked, "TRANSPOSE(A1:B2)")
+}
+
+fn with_expression(locked: bool, expression: &str) -> Result<Session> {
     let base = Session::new_excel(&[])?;
     let mut input = ZipArchive::new(Cursor::new(base.bytes()))?;
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
@@ -34,7 +38,7 @@ fn sample(locked: bool) -> Result<Session> {
 <dimension ref="A1:G2"/><sheetData>
 <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c>
 <c r="D1"><f t="array" ref="D1">MDETERM(A1:B2)</f><v>-2</v></c>
-<c r="F1"><f t="array" ref="F1:G2">TRANSPOSE(A1:B2)</f><v>1</v></c><c r="G1"><v>3</v></c></row>
+<c r="F1"><f t="array" ref="F1:G2">{expression}</f><v>1</v></c><c r="G1"><v>3</v></c></row>
 <row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>4</v></c>
 <c r="F2"><v>2</v></c><c r="G2"><v>4</v></c></row></sheetData>{protection}</worksheet>"#
         );
@@ -111,6 +115,15 @@ fn array_caches_survive_independent_changes_and_recalculate_direct_inputs() -> R
     }
     assert!(xml.contains("MDETERM(A1:B2)"));
     assert!(xml.contains("TRANSPOSE(A1:B2)"));
+    let mut repaired = Session::from_bytes(reopened.snapshot())?;
+    let result = call(&mut repaired, change("A1", json!(7)))?;
+    assert_eq!(result["caches_updated"], 5);
+    let restored = call(
+        &mut repaired,
+        json!({"op":"range","sheet":"Sheet1","at":"F1","rows":2,"columns":2}),
+    )?;
+    assert_eq!(restored[0][0]["value"].as_f64(), Some(7.));
+    assert_eq!(restored[1][1]["value"].as_f64(), Some(4.));
     Ok(())
 }
 
@@ -132,6 +145,46 @@ fn array_protection_and_intersection_fail_atomically() -> Result<()> {
         assert!(call(&mut doc, batch).is_err());
         assert_eq!(doc.bytes(), &*before);
         assert_eq!(doc.revision(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn array_broadcasts_scalars_vectors_and_signed_constants() -> Result<()> {
+    for (formula, expected) in [
+        ("$A$1:$B$2 * -2.5", [-12.5, -5., -7.5, -10.]),
+        ("1E-2+A1:B2", [5.01, 2.01, 3.01, 4.01]),
+        ("A1:B2/$A$1", [1., 0.4, 0.6, 0.8]),
+        ("A1:A2*B1:B2", [10., 10., 12., 12.]),
+        ("A1:A2-A1:B1", [0., 3., -2., 1.]),
+        ("12 / A1:B2", [2.4, 6., 4., 3.]),
+    ] {
+        let mut book = with_expression(false, formula)?;
+        let result = call(&mut book, change("A1", json!(5)))?;
+        assert_eq!(result["caches_updated"], 5, "{formula}: {result}");
+        assert_eq!(result["caches_invalidated"], 0);
+        let mut reopened = Session::from_bytes(book.snapshot())?;
+        let data = call(
+            &mut reopened,
+            json!({"op":"range","sheet":"Sheet1","at":"F1","rows":2,"columns":2}),
+        )?;
+        for (i, n) in expected.into_iter().enumerate() {
+            let value = data[i / 2][i % 2]["value"].as_f64().unwrap();
+            assert!((value - n).abs() < 1e-10, "{formula}: {data}");
+        }
+        assert!(sheet(&reopened)?.contains(formula));
+    }
+    Ok(())
+}
+
+#[test]
+fn array_unsupported_arithmetic_never_reuses_old_results() -> Result<()> {
+    for formula in ["A1:B2/0", "A1:B2*2+3", "A1:B2+F1:G2", "A1:B2*1E309"] {
+        let mut book = with_expression(false, formula)?;
+        let result = call(&mut book, change("A1", json!(5)))?;
+        assert_eq!(result["caches_invalidated"], 5, "{formula}: {result}");
+        assert_eq!(result["requires_excel_recalc"], true);
+        assert!(sheet(&book)?.contains(formula));
     }
     Ok(())
 }

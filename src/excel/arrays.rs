@@ -154,8 +154,7 @@ fn independent(expr: &str, edits: &[Rect]) -> bool {
             _ => false,
         };
     }
-    expr.split_once(['+', '-', '*', '/'])
-        .map_or_else(|| input(expr), |(a, b)| input(a) && input(b))
+    input(expr) || matrix::independent_binary(expr, edits)
 }
 
 pub(super) fn cells<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = Node<'a, 'a>> {
@@ -352,44 +351,50 @@ fn calculated(xml: &str, cell: Node<'_, '_>, value: Cached, plan: &mut Plan) -> 
         let pos = r.range().end - area.start;
         changes.push((pos..pos, " t=\"e\"".into()));
     }
-    let value_node = cell
-        .children()
-        .find(|&n| element(n, "v"))
-        .ok_or_else(|| invalid("missing output slot"))?;
-    let span = value_node.range();
+    if cell.children().any(|n| element(n, "is")) {
+        return Err(invalid("unexpected inline string in array result"));
+    }
+    let raw = &xml[area.clone()];
     let ns = cell
         .tag_name()
         .namespace()
         .ok_or_else(|| invalid("array result namespace missing"))?;
-    changes.push((
-        span.start - area.start..span.end - area.start,
-        format!(r#"<v xmlns="{ns}">{number}</v>"#),
-    ));
+    let value_xml = format!(r#"<v xmlns="{ns}">{number}</v>"#);
+    if let Some(v) = cell.children().find(|&n| element(n, "v")) {
+        let span = v.range();
+        changes.push((span.start - area.start..span.end - area.start, value_xml));
+    } else if let Some(start) = raw.strip_suffix("/>") {
+        // An invalidated array may still have empty, styled result cells.
+        // Preserve the actual prefix, including a locally declared one.
+        let name = start[1..]
+            .split_ascii_whitespace()
+            .next()
+            .ok_or_else(|| invalid("invalid array cell"))?;
+        changes.push((start.len()..raw.len(), format!(">{value_xml}</{name}>")));
+    } else {
+        // CT_Cell allows f, v, is, extLst in this order.
+        let insert = cell
+            .children()
+            .find(|&n| element(n, "extLst"))
+            .map(|n| n.range().start - area.start)
+            .or_else(|| raw.rfind("</"))
+            .ok_or_else(|| invalid("invalid array cell end"))?;
+        changes.push((insert..insert, value_xml));
+    }
     plan.recalculated += 1;
     splice(&xml[area], changes)
 }
 
 impl Slots {
-    fn calculate(&mut self, xml: &str, original: &str) -> bool {
+    fn calculate(&mut self, xml: &str) -> bool {
         let Some(cache) = matrix::calculate(xml, &self.jobs, &self.occupied) else {
             return false;
         };
         if cache.is_empty() {
             return true;
         }
-        let Ok(doc) = Document::parse(original) else {
-            return false;
-        };
-        let mut seen = 0;
-        for cell in cells(&doc) {
-            if cache.contains_key(cell.attribute("r").unwrap_or_default()) {
-                if !cell.children().any(|n| element(n, "v")) {
-                    return false;
-                }
-                seen += 1;
-            }
-        }
-        if seen != cache.len() {
+        // A missing value is recoverable. A missing physical cell is not.
+        if !cache.keys().all(|addr| self.originals.contains_key(addr)) {
             return false;
         }
         self.cache = cache;
@@ -473,9 +478,8 @@ pub(super) fn preserve(
             break;
         }
         if !saved.jobs.is_empty() {
-            let original = package::xml(&mut source, path, 128 << 20)?;
             let xml = package::xml(&mut writer, path, 128 << 20)?;
-            plan.invalidate = !saved.calculate(&xml, &original);
+            plan.invalidate = !saved.calculate(&xml);
         }
     }
     for (path, saved) in slots {

@@ -10,6 +10,39 @@ use std::path::PathBuf;
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Info,
+    Compatibility,
+    ReviewChanges,
+    WordStories,
+    ReviewDecision {
+        revision: Option<u64>,
+        id: Option<i64>,
+        accept: bool,
+    },
+    TrackChange {
+        revision: Option<u64>,
+        change: crate::review::TrackedEdit,
+    },
+    ShiftCells {
+        revision: Option<u64>,
+        sheet: String,
+        axis: excel::structure::Axis,
+        index: u32,
+        count: u32,
+        delete: bool,
+    },
+    EditChart {
+        revision: Option<u64>,
+        sheet: String,
+        chart: excel::charts::ChartEdit,
+    },
+    PivotTable {
+        revision: Option<u64>,
+        pivot: excel::pivot::Pivot,
+    },
+    RefreshPivot {
+        revision: Option<u64>,
+        sheet: String,
+    },
     SortRange {
         revision: Option<u64>,
         sheet: String,
@@ -17,6 +50,10 @@ pub enum Request {
         column: u32,
         header: bool,
         descending: bool,
+        #[serde(default)]
+        then_by: Vec<excel::sort::SortLevel>,
+        #[serde(default)]
+        case_sensitive: bool,
     },
     RenameSheet {
         revision: Option<u64>,
@@ -121,6 +158,51 @@ impl Session {
 
     pub fn execute(&mut self, req: Request) -> Result<Value> {
         let result = match req {
+            Request::Compatibility => self.compatibility_report()?,
+            Request::ReviewChanges => self.review_changes()?,
+            Request::WordStories => {
+                self.word()?;
+                word::word_stories(self.bytes(), self.is_strict())?
+            }
+            Request::ReviewDecision {
+                revision,
+                id,
+                accept,
+            } => {
+                self.check(revision)?;
+                self.review_decision(id, accept)?
+            }
+            Request::TrackChange { revision, change } => {
+                self.check(revision)?;
+                self.track_change(&change)?
+            }
+            Request::ShiftCells {
+                revision,
+                sheet,
+                axis,
+                index,
+                count,
+                delete,
+            } => {
+                self.check(revision)?;
+                json!(self.shift_cells(&sheet, axis, index, count, delete)?)
+            }
+            Request::EditChart {
+                revision,
+                sheet,
+                chart,
+            } => {
+                self.check(revision)?;
+                self.edit_chart(&sheet, &chart)?
+            }
+            Request::PivotTable { revision, pivot } => {
+                self.check(revision)?;
+                self.pivot_table(&pivot)?
+            }
+            Request::RefreshPivot { revision, sheet } => {
+                self.check(revision)?;
+                self.refresh_pivot(&sheet)?
+            }
             Request::Layout { sheet } => excel::layout::inspect(self.bytes(), &sheet)?,
             Request::ChangeLayout {
                 revision,
@@ -138,9 +220,12 @@ impl Session {
                 column,
                 header,
                 descending,
+                mut then_by,
+                case_sensitive,
             } => {
                 self.check(revision)?;
-                json!(self.sort_range(&sheet, &range, column, header, descending)?)
+                then_by.insert(0, excel::sort::SortLevel { column, descending });
+                json!(self.sort_range_by(&sheet, &range, &then_by, header, case_sensitive)?)
             }
             Request::RenameSheet {
                 revision,

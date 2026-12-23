@@ -1,6 +1,8 @@
 #include "office.h"
 #include "sheet.h"
 #include "charts.h"
+#include "chart_edit.h"
+#include "pivot_dialog.h"
 
 #include "grid.h"
 #include "navigation.h"
@@ -27,6 +29,15 @@ class Green : public OfficeWindow {
     QComboBox *points = new QComboBox, *numbers = new QComboBox;
     QToolButton *bold, *italic, *underline, *showFormulas;
     QToolButton *sortAscending, *sortDescending;
+    QList<QToolButton *> insertTools;
+    void shiftCells(bool rows, bool remove);
+    void shiftMenu(QMenu *menu, bool rows);
+    void headerMenu(QHeaderView *header, bool rows);
+    void shiftShortcut(bool remove);
+    QRect dataArea();
+    void editChart();
+    void createPivot();
+    void refreshPivot();
     QToolButton *toggleFilters, *chooseValues, *resetFilters, *repeatFilters;
     QLabel *recalcNotice = new QLabel("Пересчитайте книгу в Excel. Результаты формул, включая массивы и промежуточные итоги, могут отсутствовать или устареть.");
     QTimer stats;
@@ -167,7 +178,8 @@ class Green : public OfficeWindow {
             others.append(replacement);
         setFilter(area, others);
     }
-    void applySort(QRect area, int column, bool header, bool descending) {
+    void applySort(QRect area, int column, bool header, bool descending,
+                   const Array &thenBy = {}, bool caseSensitive = false) {
         if (cells->locked)
             throw QString("Сортировка на этом листе запрещена.");
         const int rows = area.height() - int(header);
@@ -190,35 +202,31 @@ class Green : public OfficeWindow {
         }
         const auto ref = SortDialog::reference(area);
         change({{"op", "sort_range"}, {"sheet", cells->sheet.name}, {"range", ref},
-                {"column", column + 1}, {"header", header}, {"descending", descending}});
+                {"column", column + 1}, {"header", header}, {"descending", descending},
+                {"then_by", thenBy}, {"case_sensitive", caseSensitive}});
         auto cursor = cells->index(area.top() + int(header), column);
         grid->selectionModel()->setCurrentIndex(cursor, QItemSelectionModel::NoUpdate);
         grid->selectionModel()->select(QItemSelection(cells->index(area.top(), area.left()),
                                                      cells->index(area.bottom(), area.right())),
                                        QItemSelectionModel::ClearAndSelect);
         grid->scrollTo(cursor);
-        message(QString("Диапазон %1 отсортирован по столбцу %2").arg(ref, columnName(column)));
+        QStringList names{columnName(column) + (descending ? " ↓" : " ↑")};
+        for (auto item : thenBy) {
+            const auto level = item.toObject();
+            names << columnName(level["column"].toInt() - 1) + (level["descending"].toBool() ? " ↓" : " ↑");
+        }
+        message(QString("Сортировка %1 по столбцам %2").arg(ref, names.join(", ")));
     }
     void sortRange(bool descending) {
         if (!commitPending() || cells->locked)
             return;
         if (filterMasksRows)
             throw QString("Сначала снимите условия фильтра на вкладке «Данные».");
-        const auto selected = selection();
-        if (!selected.isValid())
-            throw QString("Выберите данные для сортировки.");
-        QRect area(QPoint(selected.left(), selected.top()), QPoint(selected.right(), selected.bottom()));
-        const auto &index = indexForSheet();
-        if (area.width() == 1 && area.height() == 1) {
-            const auto origin = area.topLeft();
-            if (grid->filterArea.contains(origin))
-                area = grid->filterArea;
-            else
-                worker.run([&](Engine &) { area = index.region(origin); });
-        }
-        SortDialog dialog(this, index, area, grid->currentIndex().column(), descending);
+        const auto area = dataArea();
+        SortDialog dialog(this, indexForSheet(), area, grid->currentIndex().column(), descending);
         if (dialog.exec() == QDialog::Accepted)
-            applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending());
+            applySort(dialog.area(), dialog.column(), dialog.hasHeader(), dialog.descending(),
+                      dialog.thenBy(), dialog.caseSensitive());
     }
     void updateInfo(const Obj &value) {
         info = value;
@@ -226,6 +234,8 @@ class Green : public OfficeWindow {
         redoButton->setEnabled(info["can_redo"].toBool());
         cells->locked = info["read_only"].toBool() || cells->sheet.layout["protected"].toBool();
         updateFilters();
+        for (auto tool : insertTools)
+            tool->setEnabled(!cells->locked);
         sortAscending->setEnabled(!cells->locked);
         sortDescending->setEnabled(!cells->locked);
         recalcNotice->setVisible(info["requires_excel_recalc"].toBool());
@@ -1156,7 +1166,11 @@ public:
     }
     friend class GreenTest;
     friend class GreenSortTest;
+    friend class GreenStructureTest;
 };
+
+#include "sheet_actions.h"
+
 // Do not retain consent past a single modal preview or export. Page requests
 // within the dialog share the PDF cached by the Rust rendering session.
 void Green::renderWorkbook(const Action &operation) {
@@ -1411,6 +1425,8 @@ void Green::gridSetup() {
     grid->setModel(cells);
     grid->horizontalHeader()->setResizeContentsPrecision(60);
     grid->verticalHeader()->setResizeContentsPrecision(16);
+    headerMenu(grid->verticalHeader(), true);
+    headerMenu(grid->horizontalHeader(), false);
     grid->setContextMenuPolicy(Qt::CustomContextMenu);
     grid->filterRequested = [this](int column) {
         attempt([&] { columnFilter(column); });
@@ -1438,6 +1454,9 @@ void Green::gridSetup() {
         menu.addAction("Заполнить вниз\tCtrl+D", [this] { attempt([this] { fillSelection(true); }); });
         menu.addAction("Заполнить вправо\tCtrl+R", [this] { attempt([this] { fillSelection(false); }); });
         menu.addAction(glyph("eraser"), "Очистить значения", [this] { attempt([this] { clearRange(); }); });
+        menu.addSeparator();
+        shiftMenu(menu.addMenu(glyph("rows-3"), "Строки"), true);
+        shiftMenu(menu.addMenu(glyph("columns-3"), "Столбцы"), false);
         const int col = index.column();
         if (grid->filterArea.isValid() && col >= grid->filterArea.left() && col <= grid->filterArea.right()) {
             menu.addSeparator();
@@ -1452,6 +1471,9 @@ void Green::gridSetup() {
         s->setContext(Qt::WidgetShortcut);
         connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
     };
+    key(QKeySequence("Ctrl++"), [this] { shiftShortcut(false); });
+    key(QKeySequence("Ctrl+="), [this] { shiftShortcut(false); });
+    key(QKeySequence("Ctrl+-"), [this] { shiftShortcut(true); });
     key(QKeySequence("Ctrl+Shift+L"), [this] { toggleFilter(); });
     key(QKeySequence("Alt+Down"), [this] {
         if (!grid->showValidationList())
@@ -1655,6 +1677,21 @@ void Green::tools() {
     button(edits, "search", "Найти", [this] { openSearch(); }, true);
     button(group(home, "Книга"), "sheet", "Новый лист", [this] { addSheet(); }, true);
 
+    auto insert = tab("Вставка");
+    auto rowTools = row();
+    auto columnTools = row();
+    group(insert, "Строки")->addLayout(rowTools);
+    group(insert, "Столбцы")->addLayout(columnTools);
+    insertTools << button(rowTools, "plus", "Вставить выше", [this] { shiftCells(true, false); }, true)
+                << button(rowTools, "minus", "Удалить строки", [this] { shiftCells(true, true); }, true)
+                << button(columnTools, "plus", "Вставить слева", [this] { shiftCells(false, false); }, true)
+                << button(columnTools, "minus", "Удалить столбцы", [this] { shiftCells(false, true); }, true);
+    auto objects = row();
+    group(insert, "Анализ данных")->addLayout(objects);
+    insertTools << button(objects, "table-2", "Сводная таблица", [this] { createPivot(); }, true)
+                << button(objects, "green-chart", "Диаграмма", [this] { editChart(); }, true);
+    insertTools.last()->setToolTip("Создать, изменить или удалить диаграмму листа");
+
     auto formulas = tab("Формулы");
     auto functions = group(formulas, "Функции для выделенного диапазона");
     line = row();
@@ -1679,8 +1716,8 @@ void Green::tools() {
     group(data, "Сортировка")->addLayout(sortLine);
     sortAscending = button(sortLine, "arrow-down-a-z", "По возрастанию", [this] { sortRange(false); }, true);
     sortDescending = button(sortLine, "arrow-up-z-a", "По убыванию", [this] { sortRange(true); }, true);
-    sortAscending->setToolTip("Сортировать диапазон от А до Я или от меньшего к большему");
-    sortDescending->setToolTip("Сортировать диапазон от Я до А или от большего к меньшему");
+    sortAscending->setToolTip("По возрастанию. В окне сортировки можно добавить другие столбцы.");
+    sortDescending->setToolTip("По убыванию. В окне сортировки можно добавить другие столбцы.");
     auto filterLine = row();
     group(data, "Фильтр по столбцам")->addLayout(filterLine);
     toggleFilters = button(filterLine, "green-filter", "Фильтр", [this] { toggleFilter(); }, true, true);
@@ -1696,6 +1733,9 @@ void Green::tools() {
     repeatFilters->setToolTip("Применить условия к изменённым данным (Ctrl+Alt+L)");
     button(group(data, "Буфер обмена"), "copy", "Копировать видимые", [this] { copyVisible(); }, true)
         ->setToolTip("Копировать значения из видимых строк и столбцов");
+    insertTools << button(group(data, "Сводная таблица"), "rotate-ccw", "Обновить отчёт",
+                          [this] { refreshPivot(); }, true);
+    insertTools.last()->setToolTip("Пересчитать сводную таблицу на текущем листе по исходным данным");
     auto sheet = tab("Разметка");
     auto dimensions = group(sheet, "Размеры в файле");
     line = row();

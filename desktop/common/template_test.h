@@ -15,4 +15,26 @@ inline void checkTemplate(OfficeWindow &win) {
     if (!win.openFile({}))
         qFatal("Cannot start an empty document");
     qInfo() << "Template export and instantiation OK";
+    bool inspected = false;
+    for (auto action : win.actions()) {
+        if (action->text() != "Проверить совместимость…")
+            continue;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &win, [&] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog || dialog->windowTitle() != "Проверка совместимости")
+                return;
+            timer.stop();
+            auto list = dialog->findChild<QTreeWidget *>();
+            inspected = list && list->columnCount() == 3;
+            dialog->reject();
+        });
+        timer.start(20);
+        action->trigger();
+        break;
+    }
+    if (!inspected)
+        qFatal("Compatibility dialog missing");
+    QApplication::setActiveWindow(&win);
+    qInfo() << "Compatibility inspection OK";
 }

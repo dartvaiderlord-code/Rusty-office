@@ -64,4 +64,39 @@ JSON
 {"op":"sort_range","sheet":"Заказы","range":"A1:D3","column":2,"header":true,"descending":false}
 JSON
 
+"$office" edit "$work/word.docx" "$work/tracked.docx" examples/tracked.json >/dev/null
+"$office" edit "$work/tracked.docx" "$work/accepted.docx" - >/dev/null <<'JSON'
+{"op":"review_decision","accept":true}
+JSON
+"$office" edit "$work/tracked.docx" "$work/rejected.docx" - >/dev/null <<'JSON'
+{"op":"review_decision","accept":false}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/expanded.xlsx" - >/dev/null <<'JSON'
+{"op":"shift_cells","sheet":"Заказы","axis":"row","index":3,"count":2,"delete":false}
+JSON
+"$office" edit "$work/expanded.xlsx" "$work/shorter.xlsx" - >/dev/null <<'JSON'
+{"op":"shift_cells","sheet":"Заказы","axis":"column","index":1,"count":1,"delete":true}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/columns.xlsx" examples/new-chart.json >/dev/null
+"$office" edit "$work/columns.xlsx" "$work/line.xlsx" - >/dev/null <<'JSON'
+{"op":"edit_chart","sheet":"Заказы","chart":{"action":"replace","index":0,"kind":"line","range":"A1:C3","title":"Объёмы & цены"}}
+JSON
+"$office" edit "$work/line.xlsx" "$work/no-charts.xlsx" - >/dev/null <<'JSON'
+{"op":"edit_chart","sheet":"Заказы","chart":{"action":"delete","index":0}}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/pivot.xlsx" examples/pivot.json >/dev/null
+"$office" edit "$work/pivot.xlsx" "$work/refreshed.xlsx" - >/dev/null <<'JSON'
+{"op":"refresh_pivot","sheet":"Отчёт"}
+JSON
+
+"$office" edit "$work/word.docx" "$work/footer.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[{"op":"patch_story","part":"word/footer1.xml","index":0,"from":"Отдел снабжения","text":"Снабжение & логистика"}]}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/multi.xlsx" - >/dev/null <<'JSON'
+{"op":"sort_range","sheet":"Заказы","range":"A1:D3","column":1,"header":true,"descending":true,"then_by":[{"column":2,"descending":false}]}
+JSON
+"$office" edit "$work/columns.xlsx" "$work/extended-chart.xlsx" - >/dev/null <<'JSON'
+{"op":"shift_cells","sheet":"Заказы","axis":"row","index":3,"count":2,"delete":false}
+JSON
+
 dotnet run --project scripts/validate-ooxml -c Release -- "$work"/*.docx "$work"/*.xlsx "$work"/*.dotx "$work"/*.xltx "$@"

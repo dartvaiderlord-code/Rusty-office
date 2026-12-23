@@ -470,7 +470,7 @@ pub fn inspect(bytes: &[u8], sheet: &str) -> Result<Value> {
 /// openpyxl emits an empty workbookProtection element even on a new,
 /// unlocked workbook. Treat only empty or explicitly disabled settings as inert.
 /// Keep refusing credentials, unknown settings and active locks.
-fn workbook_protected(workbook: Node<'_, '_>) -> bool {
+pub(super) fn workbook_protected(workbook: Node<'_, '_>) -> bool {
     workbook
         .children()
         .filter(|n| n.has_tag_name("workbookProtection"))

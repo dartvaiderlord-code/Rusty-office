@@ -1,7 +1,10 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
 mod arrays;
+pub mod charts;
 mod compat;
-mod sort;
+pub mod pivot;
+pub mod sort;
+pub mod structure;
 mod visibility;
 pub(crate) use arrays::requires_excel_recalc;
 pub mod layout;
@@ -507,6 +510,11 @@ pub(crate) fn apply(
     if model.visibility.is_some() {
         report.requires_excel_recalc = requires_excel_recalc(&output)?;
     }
+    let output = if report.requires_excel_recalc {
+        output
+    } else {
+        charts::refresh_generated(output, &model.workbook)?
+    };
     model.array_views.clear();
     Ok((model, output, report))
 }

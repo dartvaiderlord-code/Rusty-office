@@ -15,6 +15,8 @@ int main(void) {
     assert(send_json(doc, RO_FILE, "{\"op\":\"new_word\"}") == 0);
     assert(send_json(doc, RO_REQUEST,
         "{\"op\":\"word\",\"edits\":[{\"op\":\"paragraph\",\"text\":\"Test\"}]}") == 0);
+    assert(send_json(doc, RO_REQUEST, "{\"op\":\"compatibility\"}") == 0);
+    assert(send_json(doc, RO_REQUEST, "{\"op\":\"review_changes\"}") == 0);
     assert(send_json(doc, RO_REQUEST, "{\"op\":\"undo\",\"revision\":0}") == 2);
     assert(send_json(doc, RO_EXPORT, "{\"format\":\"original\"}") == 0);
     const uint8_t *result = ro_output_v1(doc, &n);
