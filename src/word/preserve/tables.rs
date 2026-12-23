@@ -422,7 +422,12 @@ pub(super) fn apply(
         }
         if index == 0 || group.find("tblHeader").is_some() {
             let (w, extra) = format::prefix(ns, group.scope())?;
-            let value = u8::from(style.header && index == 0);
+            // tblHeader uses ST_OnOffOnly. Numeric booleans are invalid here.
+            let value = if style.header && index == 0 {
+                "on"
+            } else {
+                "off"
+            };
             let header = if let Some(old) = group.find("tblHeader") {
                 format::alter(xml, ns, old, &[("val", Some(value.to_string()))].into())?
             } else {

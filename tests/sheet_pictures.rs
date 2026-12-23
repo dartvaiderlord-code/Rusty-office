@@ -115,6 +115,7 @@ fn table_style_is_atomic_and_reuses_cell_definitions() -> Result<()> {
     run(&mut s, req.clone())?;
     let styles = part(&s, "xl/styles.xml")?;
     assert!(styles.contains("FF116655") && styles.contains("FFDCEEDD"));
+    assert!(styles.contains(r#"<b/><sz val="11"/><color rgb="FFFFFFFF"/>"#));
     s.undo()?;
     assert_eq!(s.bytes(), &*old);
     s.redo()?;
