@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("1.0.0-beta.1");
+    app.setApplicationVersion("1.0.0-beta.2");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -100,6 +100,7 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     search->addAction(glyph("search", "#4a607d"), QLineEdit::LeadingPosition);
     search->setClearButtonEnabled(true);
     top->addWidget(search);
+    quick("keyboard", "Горячие клавиши (F1)", [this] { showShortcuts(); })->setObjectName("showKeys");
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget *old, QWidget *now) {
         if (now == search && old && old->window() == this)
             previousFocus = old;
@@ -291,11 +292,12 @@ void OfficeWindow::start(QString file) {
         dialog.resize(qMin(760, qMax(400, width() - 48)), list->topLevelItemCount() ? 400 : 175);
         dialog.exec();
     });
+    fileAction("keyboard", "Горячие клавиши…", QKeySequence("F1"), [this] { showShortcuts(); });
     fileAction("info", "О программе", {}, [this] {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office 1.0.0 beta 1 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 1.0.0 beta 2 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
@@ -691,59 +693,10 @@ QSizeF paperSize(const Obj &setup) {
                                              {"letter", {215.9, 279.4}},
                                              {"legal", {215.9, 355.6}}};
     auto size = sizes.value(setup["paper"].toString(), sizes.value("a4"));
+    const auto custom = setup["custom_mm"].toObject();
+    if (!custom.isEmpty())
+        size = QSizeF(custom["width"].toDouble(210), custom["height"].toDouble(297));
     return setup["orientation"] == "landscape" ? size.transposed() : size;
-}
-
-Obj pageDialog(QWidget *parent, Obj current, bool spreadsheet) {
-    QDialog dialog(parent);
-    dialog.setWindowTitle("Параметры страницы");
-    auto form = new QFormLayout(&dialog);
-    auto paper = new QComboBox;
-    for (QString name : {"A4", "A3", "A5", "Letter", "Legal"})
-        paper->addItem(name, name.toLower());
-    paper->setCurrentIndex(qMax(0, paper->findData(current["paper"].toString())));
-    form->addRow("Бумага", paper);
-    auto orientation = new QComboBox;
-    orientation->addItem("Книжная", "portrait");
-    orientation->addItem("Альбомная", "landscape");
-    orientation->setCurrentIndex(current["orientation"] == "landscape");
-    form->addRow("Ориентация", orientation);
-    QMap<QString, QDoubleSpinBox *> boxes;
-    auto margin = [&](QString key, QString title) {
-        auto box = new QDoubleSpinBox;
-        box->setRange(0, 400);
-        box->setSuffix(" мм");
-        box->setValue(current["margins_mm"].toObject()[key].toDouble(20));
-        form->addRow(title, box);
-        boxes.insert(key, box);
-    };
-    margin("left", "Левое поле");
-    margin("right", "Правое поле");
-    margin("top", "Верхнее поле");
-    margin("bottom", "Нижнее поле");
-    QString key = spreadsheet ? "grid_lines" : "page_numbers";
-    auto option = new QCheckBox(spreadsheet ? "Печатать сетку" : "Нумерация страниц (стр. 1 / 2)");
-    option->setChecked(current[key].toBool());
-    form->addRow(option);
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-    form->addRow(buttons);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    while (dialog.exec() == QDialog::Accepted) {
-        Obj margins;
-        for (auto i = boxes.begin(); i != boxes.end(); ++i)
-            margins[i.key()] = i.value()->value();
-        Obj result{{"paper", paper->currentData().toString()},
-                   {"orientation", orientation->currentData().toString()},
-                   {"margins_mm", margins},
-                   {key, option->isChecked()}};
-        auto size = paperSize(result);
-        if (size.width() >= 1 + margins["left"].toDouble() + margins["right"].toDouble() &&
-            size.height() >= 1 + margins["top"].toDouble() + margins["bottom"].toDouble())
-            return result;
-        QMessageBox::warning(parent, "Поля", "Уменьшите поля, чтобы на странице осталось место для текста.");
-    }
-    return {};
 }
 
 QComboBox *OfficeWindow::fontPicker(QBoxLayout *line, std::function<void(QString)> apply) {

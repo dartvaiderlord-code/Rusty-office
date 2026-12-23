@@ -1,13 +1,24 @@
 # Rusty-office
 
-**1.0.0-beta.1 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
+**1.0.0-beta.2 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
 
-[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/rusty-office-1.0.0-alt0.1.beta.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v1.0.0-beta.1)
+[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/rusty-office-1.0.0-alt0.2.beta.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v1.0.0-beta.2)
 
 - **[Rusty Office Blue](docs/blue.md)** — текстовый редактор DOCX с оформлением текста, списками, таблицами, поиском, предпросмотром и экспортом PDF.
 - **[Rusty Office Green](docs/green.md)** — редактор XLSX с формулами, несколькими листами, стилями и оформлением диапазонов.
 
 Это предварительная версия. Сохраните оригиналы важных файлов. Сложные объекты и оформление могут отображаться иначе. Изменённый импортированный DOCX записывается в отдельный файл. Подробнее о ядре в [матрице совместимости](docs/compatibility.md).
+
+## Что нового в 1.0.0 beta 2
+
+- **[Таблицы Blue](docs/blue.md#таблицы)** можно менять мышью за границу строки или столбца. В «Главная → Свойства» задаются точные размеры, автоподбор, выравнивание, поля ячеек, границы и заливка.
+- **Рисунки Blue** можно переносить в тексте, копировать перетаскиванием с Ctrl и менять размер восемью маркерами. Двойной щелчок открывает размеры в сантиметрах, пикселях и процентах.
+- **[Границы Green](docs/green.md#границы-ячеек)** открываются по Ctrl+1. Доступны 13 типов линий, цвет, контур, сетка и диагонали. Двойной щелчок по кисти включает многократное копирование оформления. Изменение одного параметра выделения сохраняет остальные свойства каждой ячейки.
+- **[Поля и команды](docs/editor-tools.md)** настраиваются в обоих редакторах. Появились образец страницы с подвижными границами и справочник клавиш с поиском и избранным по F1. В Blue есть метки полей на линейке и собственный размер бумаги.
+- **«Текст» в Blue** поддерживает перемещение и сортировку абзацев, удаление повторов, преобразование текста в таблицу и обратно. **«Данные» в Green** позволяют разделять текст по столбцам, убирать дубликаты, менять строки и столбцы местами и выделять ячейки по типу.
+- **[Ядро](docs/api.md)** поддерживает точечные изменения полей страницы, таблиц и положения встроенных рисунков в DOCX, границ и отдельных свойств оформления в XLSX.
+
+[Таблица Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-properties.png) · [Рисунок Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-picture-size.png) · [Поля](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-margins.png) · [Границы Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-borders.png) · [Разделение текста](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-split.png) · [Справочник](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-keys.png)
 
 ## Что нового в 1.0.0 beta 1
 
@@ -17,7 +28,7 @@
 - **Обмен рисунками** работает через буфер. В Green выделите ячейки и выберите «Копировать как рисунок» в контекстном меню. Нажмите Ctrl+V в абзаце Blue или [вставьте рисунок на лист Green](docs/sheet-pictures.md).
 - **Ядро** меняет [стиль простой таблицы и размер встроенного рисунка Word](docs/word-patches.md) без пересборки документа. В XLSX поддерживаются вставка, замена и удаление рисунков на листе с диаграммами.
 
-[Пример DOCX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-table.docx) · [Пример XLSX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-pictures.xlsx) · [Палитра Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-colors.png) · [Таблица Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-table.png) · [Рисунок Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-picture.png) · [Мастер функций](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-functions.png) · [Автодополнение](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-complete.png) · [Таблица Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-table.png) · [Рисунок Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-picture.png)
+[Пример DOCX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-table.docx) · [Пример XLSX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-pictures.xlsx) · [Палитра Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-colors.png) · [Таблица Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-table.png) · [Рисунок Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/blue-picture.png) · [Мастер функций](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-functions.png) · [Автодополнение](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-complete.png) · [Таблица Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-table.png) · [Рисунок Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/green-picture.png)
 
 ## Что нового в 0.9.1 beta 1
 
@@ -41,14 +52,14 @@
 - **Green** умеет [вставлять и удалять строки и столбцы](docs/structure.md). Ядро перемещает ячейки вместе с оформлением и обновляет поддерживаемые ссылки, в том числе с других листов.
 - **Диаграммы и сводные таблицы** создаются на вкладке «Вставка». Выделите данные с заголовками, выберите [тип диаграммы](docs/charts.md) или [поля сводной таблицы](docs/pivot.md). В XLSX сохраняются редактируемые объекты. Сводные отчёты Green можно обновить после изменения исходных ячеек.
 - **Проверка совместимости** доступна в меню «Файл» обоих редакторов. В отчёте перечислены обнаруженные элементы, которые стоит проверить перед передачей документа. [Границы поддержки и результаты испытаний](docs/compatibility.md).
-- **Примеры** — [исправления Word](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-tracked.docx), [диаграмма по заказам](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-column.xlsx) и [сводная таблица](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-pivot.xlsx).
+- **Примеры** — [исправления Word](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-tracked.docx), [диаграмма по заказам](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-column.xlsx) и [сводная таблица](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-pivot.xlsx).
 
 ## Что изменилось в альфе 11
 
 - **Blue** позволяет добавлять, редактировать и удалять [примечания](docs/word-comments.md). Выделите текст одного абзаца и нажмите Ctrl+Alt+M. На вкладке «Рецензирование» можно перейти к следующему примечанию. Сложные обсуждения с ответами защищены от удаления.
 - **Green** позволяет [сортировать диапазон по столбцу](docs/sort.md) с заголовками или без них. Строки переносятся со стилями и относительными ссылками. На листе с включённым фильтром редактор защищает скрытые данные при заполнении, вставке и замене.
 - **Диаграммы Excel** доступны через «Вид → Диаграммы». Для столбчатой, линейчатой, круговой диаграммы или графика можно посмотреть значения рядов. Изменять сам объект пока нельзя.
-- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
+- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.2/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
 
 ## Что изменилось в альфе 10
 
@@ -92,12 +103,12 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ```sh
 apt-get update
-apt-get install ./rusty-office-1.0.0-alt0.1.beta.x86_64.rpm
+apt-get install ./rusty-office-1.0.0-alt0.2.beta.x86_64.rpm
 ```
 
 Оба редактора появятся в меню «Офис». Команды запуска — `rusty-office-blue` и `rusty-office-green`. Пакет обновляет прежнюю версию `rusty-office`, сохраняя консольную программу, библиотеку и заголовок C. Для удаления используйте `apt-get remove rusty-office`.
 
-## Ядро Rusty-office 1.0.0-beta.1
+## Ядро Rusty-office 1.0.0-beta.2
 
 Оба редактора используют одну локальную библиотеку Rust. Для редакторов выбран C++17 с Qt 5 Widgets. Интерфейс работает через C ABI, у каждого окна свой рабочий поток. Подключение к сети для редактирования не требуется. [Инструкции по сборке графических приложений и RPM](packaging/README.md).
 

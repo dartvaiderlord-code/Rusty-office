@@ -1,6 +1,8 @@
 //! Format a rectangular range by deriving styles from existing cell XFs.
 //! No values, formula caches or named ListObjects need to be rewritten.
 use super::*;
+pub mod borders;
+pub(super) mod patch;
 
 struct Definitions<'a> {
     group: Node<'a, 'a>,
@@ -138,49 +140,9 @@ pub(super) fn apply(
         return Err(invalid("expected a table style"));
     };
     let area = Rect::parse(range)?;
-    let rows = area.1.row - area.0.row + 1;
     let cols = area.1.column - area.0.column + 1;
-    if u64::from(rows) * u64::from(cols) > 100_000 {
-        return Err(invalid("table formatting exceeds 100000 cells"));
-    }
     let offset = |a: Address| ((a.row - area.0.row) * cols + a.column - area.0.column) as usize;
-    let mut base = vec![0; cols as usize];
-    if let Some(group) = child(sheet, "cols") {
-        for col in group
-            .children()
-            .filter(|n| n.has_tag_name("col") && n.has_attribute("style"))
-        {
-            let first = property(col, "min", 0)?.max(area.0.column as usize);
-            let last = property(col, "max", 0)?.min(area.1.column as usize);
-            if first <= last {
-                base[first - area.0.column as usize..=last - area.0.column as usize]
-                    .fill(property(col, "style", 0)?);
-            }
-        }
-    }
-    let mut ids = base.repeat(rows as usize);
-    for row in require(sheet, "sheetData")?
-        .children()
-        .filter(|n| n.has_tag_name("row"))
-    {
-        let r = autofilter::row_id(row)?;
-        if !(area.0.row..=area.1.row).contains(&r) {
-            continue;
-        }
-        if row.has_attribute("s") && !matches!(row.attribute("customFormat"), Some("false" | "0")) {
-            let start = ((r - area.0.row) * cols) as usize;
-            ids[start..start + cols as usize].fill(property(row, "s", 0)?);
-        }
-        for cell in row
-            .children()
-            .filter(|n| n.has_tag_name("c") && n.has_attribute("s"))
-        {
-            let a = address(cell)?;
-            if area.contains(a) {
-                ids[offset(a)] = property(cell, "s", 0)?;
-            }
-        }
-    }
+    let mut ids = inherited(sheet, area)?;
     let doc = Document::parse(style_xml)?;
     let root = root(&doc)?;
     let mut fonts = Definitions::new(root, "fonts", 512)?;
@@ -242,4 +204,51 @@ pub(super) fn apply(
     Document::parse(&updated)?;
     let sheet = styles::set(xml, sheet, area, |a| ids[offset(a)])?;
     Ok((sheet, updated))
+}
+
+fn inherited(sheet: Node<'_, '_>, area: Rect) -> Result<Vec<usize>> {
+    let rows = area.1.row - area.0.row + 1;
+    let cols = area.1.column - area.0.column + 1;
+    if u64::from(rows) * u64::from(cols) > 100_000 {
+        return Err(invalid("table formatting exceeds 100000 cells"));
+    }
+    let offset = |a: Address| ((a.row - area.0.row) * cols + a.column - area.0.column) as usize;
+    let mut base = vec![0; cols as usize];
+    if let Some(group) = child(sheet, "cols") {
+        for col in group
+            .children()
+            .filter(|n| n.has_tag_name("col") && n.has_attribute("style"))
+        {
+            let first = property(col, "min", 0)?.max(area.0.column as usize);
+            let last = property(col, "max", 0)?.min(area.1.column as usize);
+            if first <= last {
+                base[first - area.0.column as usize..=last - area.0.column as usize]
+                    .fill(property(col, "style", 0)?);
+            }
+        }
+    }
+    let mut ids = base.repeat(rows as usize);
+    for row in require(sheet, "sheetData")?
+        .children()
+        .filter(|n| n.has_tag_name("row"))
+    {
+        let r = autofilter::row_id(row)?;
+        if !(area.0.row..=area.1.row).contains(&r) {
+            continue;
+        }
+        if row.has_attribute("s") && !matches!(row.attribute("customFormat"), Some("false" | "0")) {
+            let start = ((r - area.0.row) * cols) as usize;
+            ids[start..start + cols as usize].fill(property(row, "s", 0)?);
+        }
+        for cell in row
+            .children()
+            .filter(|n| n.has_tag_name("c") && n.has_attribute("s"))
+        {
+            let a = address(cell)?;
+            if area.contains(a) {
+                ids[offset(a)] = property(cell, "s", 0)?;
+            }
+        }
+    }
+    Ok(ids)
 }

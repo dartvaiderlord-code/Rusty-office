@@ -89,6 +89,7 @@ pub enum Request {
         index: usize,
     },
     TableStyles,
+    TableProperties,
     Comments,
     Pages,
     InsertPictures {
@@ -286,6 +287,12 @@ impl Session {
             Request::EquationPreview { latex } => word::equations::preview(&latex)?,
             Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
             Request::Table { index } => word::table(self.word()?, index)?,
+            Request::TableProperties => {
+                if !self.format().is_word() {
+                    return Err(invalid("expected a Word document"));
+                }
+                word::table_properties(self.bytes(), self.is_strict())?
+            }
             Request::TableStyles => {
                 if !self.format().is_word() {
                     return Err(invalid("expected a Word document"));

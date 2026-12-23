@@ -282,6 +282,16 @@ fn palette(styles: &str, ids: &[Vec<usize>]) -> Result<BTreeMap<String, CellForm
                 points: child(font, "sz").and_then(|n| n.attribute("val")?.parse().ok()),
                 color: child(font, "color").and_then(rgb_attr),
                 fill,
+                edges: if border.is_some()
+                    && borders.get(indexed(xf, "borderId")?).is_some_and(|b| {
+                        !b.has_attribute("diagonalUp") && !b.has_attribute("diagonalDown")
+                    }) {
+                    BTreeMap::new()
+                } else {
+                    borders
+                        .get(indexed(xf, "borderId")?)
+                        .map_or_else(BTreeMap::new, |b| table_style::borders::extract(*b))
+                },
                 border,
                 horizontal: attr("horizontal").map(str::to_owned),
                 vertical: attr("vertical").map(str::to_owned),

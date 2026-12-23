@@ -1,5 +1,6 @@
 //! Direct table formatting. Keep the table, its style ID, grid, cell contents,
 //! relationships and producer-specific markup in the original document.
+pub(crate) mod properties;
 use super::{MAX_XML, PART, Patch, Result, format, invalid, namespaces, package};
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,15 @@ impl<'a> Group<'a> {
             "tc" => ("tcPr", CELL),
             _ => return Err(invalid("unknown Word table element")),
         };
+        Self::named(ns, owner, name, order)
+    }
+
+    fn named(
+        ns: &'a str,
+        owner: Node<'a, 'a>,
+        name: &'static str,
+        order: &'static [&'static str],
+    ) -> Result<Self> {
         let mut matches = owner.children().filter(|n| n.has_tag_name((ns, name)));
         let old = matches.next();
         if matches.next().is_some()
@@ -191,10 +201,12 @@ impl<'a> Group<'a> {
         Ok(())
     }
 
-    fn write(self, xml: &str, patches: &mut Vec<Patch>) -> Result<()> {
+    fn write(mut self, xml: &str, patches: &mut Vec<Patch>) -> Result<()> {
         if self.values.is_empty() {
             return Ok(());
         }
+        self.values
+            .sort_by_key(|(name, _)| self.order.iter().position(|v| v == name));
         if let Some(group) = self.old
             && !xml[group.range()].ends_with("/>")
         {
@@ -462,25 +474,8 @@ pub(super) fn apply(
     Ok(())
 }
 
-fn edge_color<'a>(ns: &str, n: Node<'a, 'a>) -> Option<&'a str> {
-    match n.attribute((ns, "val"))? {
-        "nil" | "none" => Some("none"),
-        "single"
-            if !n.has_attribute((ns, "themeColor")) && n.attribute((ns, "sz")) == Some("6") =>
-        {
-            n.attribute((ns, "color"))
-        }
-        _ => None,
-    }
-}
-
-fn read_fill<'a>(ns: &str, node: Node<'a, 'a>) -> Option<&'a str> {
-    if node.has_attribute((ns, "themeFill")) || node.attribute((ns, "val")) != Some("clear") {
-        return None;
-    }
-    node.attribute((ns, "fill"))
-}
-
+// A palette still describes row fills when users override individual
+// borders or cells. The detailed table_properties query reports exceptions.
 fn read(ns: &str, table: Node<'_, '_>) -> Option<TableStyle> {
     let props = Group::new(ns, table).ok()?;
     let look = props.find("tblLook")?;
@@ -488,68 +483,68 @@ fn read(ns: &str, table: Node<'_, '_>) -> Option<TableStyle> {
     let header = flags & 0x20 != 0;
     let banded = flags & 0x200 == 0;
     let borders = props.find("tblBorders")?;
-    let mut border = None;
-    for edge in edges(ns, Some(borders)) {
-        let node = child(borders, ns, edge)?;
-        let value = edge_color(ns, node)?;
-        if border
-            .replace(value)
-            .is_some_and(|previous| previous != value)
-        {
-            return None;
-        }
+    let border = edges(ns, Some(borders))
+        .into_iter()
+        .filter_map(|edge| child(borders, ns, edge))
+        .find(|edge| !matches!(edge.attribute((ns, "val")), Some("nil" | "none")))
+        .map_or("none", |edge| {
+            edge.attribute((ns, "color"))
+                .filter(|v| rgb(v))
+                .unwrap_or("000000")
+        });
+    let fill = props.find("shd")?.attribute((ns, "fill"))?;
+    if !rgb(fill) {
+        return None;
     }
-    let fill = read_fill(ns, props.find("shd")?)?.to_owned();
-    let mut style = TableStyle {
+    let mut palette = TableStyle {
         header,
         banded,
-        border: border?.to_owned(),
-        header_fill: fill.clone(),
-        row_fill: fill.clone(),
-        fill,
+        border: border.into(),
+        fill: fill.into(),
+        header_fill: fill.into(),
+        row_fill: fill.into(),
     };
-    for (index, row) in rows(ns, table).ok()?.into_iter().enumerate() {
-        let row_props = Group::new(ns, row).ok()?;
-        if let Some(ex) = child(row, ns, "tblPrEx")
-            && ["tblPrExChange", "tblBorders", "shd"]
-                .iter()
-                .any(|name| child(ex, ns, name).is_some())
-        {
-            return None;
-        }
-        let is_header = row_props
-            .find("tblHeader")
-            .is_some_and(|n| !matches!(n.attribute((ns, "val")), Some("0" | "false" | "off")));
-        if is_header != (header && index == 0) {
-            return None;
-        }
-        for (col, cell) in row_cells(ns, row).ok()?.into_iter().enumerate() {
-            let group = Group::new(ns, cell).ok()?;
-            if let Some(borders) = group.find("tcBorders")
-                && borders.children().any(|n| {
-                    n.tag_name().namespace() == Some(ns)
-                        && BORDERS.contains(&n.tag_name().name())
-                        && edge_color(ns, n) != Some(style.border.as_str())
-                })
+    let mut counts = [
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+    ];
+    let mut highs = [0, 0];
+    for (i, row) in rows(ns, table).ok()?.into_iter().enumerate() {
+        let slot = if header && i == 0 {
+            0
+        } else if banded && (i - usize::from(header)).is_multiple_of(2) {
+            1
+        } else {
+            continue;
+        };
+        for cell in row_cells(ns, row).ok()? {
+            let properties = Group::new(ns, cell).ok()?;
+            if let Some(value) = properties
+                .find("shd")
+                .and_then(|n| n.attribute((ns, "fill")))
+                .filter(|v| rgb(v))
             {
-                return None;
-            }
-            let fill = read_fill(ns, group.find("shd")?)?;
-            if col == 0 && index == 0 && header {
-                style.header_fill = fill.to_owned();
-            } else if col == 0 && index == usize::from(header) && banded {
-                style.row_fill = fill.to_owned();
-            }
-            if style.color(index) != fill {
-                return None;
+                let hits = counts[slot].entry(value).or_insert(0);
+                *hits += 1;
+                if *hits > highs[slot] {
+                    highs[slot] = *hits;
+                    if slot == 0 {
+                        palette.header_fill = value.into();
+                    } else {
+                        palette.row_fill = value.into();
+                    }
+                }
             }
         }
     }
-    style.validate().ok()?;
-    Some(style)
+    Some(palette)
 }
 
 pub(crate) fn table_styles(bytes: &[u8], strict: bool) -> Result<Value> {
+    views(bytes, strict, |ns, table| json!(read(ns, table)))
+}
+
+fn views(bytes: &[u8], strict: bool, view: impl Fn(&str, Node<'_, '_>) -> Value) -> Result<Value> {
     let ns = if strict {
         namespaces::WORD.0
     } else {
@@ -562,7 +557,7 @@ pub(crate) fn table_styles(bytes: &[u8], strict: bool) -> Result<Value> {
     let result: Vec<_> = body
         .children()
         .filter(|n| n.has_tag_name((ns, "tbl")))
-        .map(|table| read(ns, table))
+        .map(|table| view(ns, table))
         .collect();
-    Ok(json!(result))
+    Ok(Value::Array(result))
 }

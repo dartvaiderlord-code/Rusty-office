@@ -1,5 +1,5 @@
 #include "document.h"
-#include "tables.h"
+#include "tableproperties.h"
 
 // A table has one source index, while each of its simple cells can be edited
 // independently. Keep the original table/row/column address and Qt formats.
@@ -28,6 +28,7 @@ WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
     for (auto it = doc->rootFrame()->begin(); !it.atEnd(); ++it) {
         if (auto table = qobject_cast<QTextTable *>(it.currentFrame())) {
             tables.append(table->format());
+            grids.append({table->columns(), table->rows()});
             for (int i = 0; i < table->rows(); ++i)
                 for (int j = 0; j < table->columns(); ++j) {
                     auto cell = table->cellAt(i, j);
@@ -183,13 +184,99 @@ bool pictureSizes(const Block &before, Block &now, Array &edits) {
     return true;
 }
 
-bool compare(const Block &a, const Block &b, Array &edits, const Obj &style) {
+// A drag may split a text run or join two equal runs at the old location.
+// Normalise these runs for comparison, while retaining the image's resource
+// identity, old dimensions and Unicode offset for the package writer.
+struct MovedPictures {
+    struct Placement {
+        QTextImageFormat format;
+        int paragraph;
+        int offset;
+    };
+    QMap<QString, Placement> before, after;
+
+    static bool collect(Block &block, QMap<QString, Placement> &placements) {
+        if (block.index < 0 || block.row >= 0 || block.list >= 0)
+            return false;
+        int offset = 0;
+        QVector<QTextCharFormat> formats;
+        QStringList pieces;
+        for (int i = 0; i < block.formats.size(); ++i) {
+            const auto &format = block.formats.at(i);
+            const auto &piece = block.pieces.at(i);
+            if (format.isImageFormat()) {
+                auto image = format.toImageFormat();
+                if (piece.size() != 1 || placements.contains(image.name()))
+                    return false;
+                placements.insert(image.name(), {image, block.index, offset});
+                continue;
+            }
+            if (piece.contains(QChar::ObjectReplacementCharacter))
+                return false;
+            offset += piece.toUcs4().size();
+            if (!formats.isEmpty() && formats.last() == format) {
+                pieces.last() += piece;
+            } else {
+                formats.append(format);
+                pieces.append(piece);
+            }
+        }
+        block.formats.swap(formats);
+        block.pieces.swap(pieces);
+        return true;
+    }
+
+    bool append(Array &edits) const {
+        if (before.size() != after.size())
+            return false;
+        QSet<QPair<int, int>> destinations;
+        for (auto it = before.cbegin(); it != before.cend(); ++it) {
+            auto next = after.constFind(it.key());
+            if (next == after.cend())
+                return false;
+            auto place = qMakePair(next->paragraph, next->offset);
+            if (destinations.contains(place))
+                return false; // relative order at a shared anchor is ambiguous
+            destinations.insert(place);
+            Obj target{{"paragraph", it->paragraph}, {"offset", it->offset},
+                       {"from_width_px", it->format.width()}, {"from_height_px", it->format.height()}};
+            if (it->format != next->format) {
+                auto adjusted = it->format;
+                adjusted.setWidth(next->format.width());
+                adjusted.setHeight(next->format.height());
+                if (adjusted != next->format)
+                    return false;
+                auto resize = target;
+                resize["op"] = "patch_picture_size";
+                resize["width_px"] = adjusted.width();
+                resize["height_px"] = adjusted.height();
+                edits.append(resize);
+            }
+            if (it->paragraph != next->paragraph || it->offset != next->offset) {
+                target["op"] = "patch_picture_move";
+                target["to_paragraph"] = next->paragraph;
+                target["to_offset"] = next->offset;
+                edits.append(target);
+            }
+        }
+        return true;
+    }
+};
+
+bool movedInUnchangedText(const Block &a, const Block &b) {
+    if (a.pieces == b.pieces)
+        return false;
+    auto object = QChar::ObjectReplacementCharacter;
+    if (!a.pieces.contains(QString(object)) && !b.pieces.contains(QString(object)))
+        return false;
+    auto old = a.pieces.join(QString()), now = b.pieces.join(QString());
+    return old != now && old.remove(object) == now.remove(object);
+}
+
+bool compare(const Block &a, const Block &b, Array &edits, const QTextCharFormat &expected) {
     if (a.index != b.index || a.row != b.row || a.column != b.column || a.table != b.table ||
         a.list != b.list || a.multiple != b.multiple)
         return false;
-    auto expected = a.cell;
-    if (!style.isEmpty())
-        expected.setBackground(blueTable::rowColor(style, a.row));
     if (expected != b.cell)
         return false;
     if (a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces &&
@@ -277,34 +364,98 @@ bool compare(const Block &a, const Block &b, Array &edits, const Obj &style) {
 } // namespace
 
 std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
-    if (setup != next.setup || blocks.size() != next.blocks.size() || tables.size() != next.tables.size())
+    if (blocks.size() != next.blocks.size() || tables.size() != next.tables.size() || grids != next.grids)
         return {};
-    Array edits;
+    Array edits, properties;
+    if (setup != next.setup) {
+        // The page dialog represents an absent counter as an unchecked box.
+        // Never send the paper picker's fallback A4 for a custom page size.
+        auto before = setup, after = next.setup;
+        for (auto page : {&before, &after})
+            if (!page->contains("page_numbers"))
+                page->insert("page_numbers", false);
+        Obj delta;
+        for (QString key : {"margins_mm", "orientation", "paper", "custom_mm"}) {
+            auto from = before.take(key), to = after.take(key);
+            if (from != to) {
+                if (to.isUndefined() && ((key == "paper" && next.setup.contains("custom_mm")) ||
+                                          (key == "custom_mm" && next.setup.contains("paper"))))
+                    continue;
+                if (to.isUndefined() || to.isNull())
+                    return {};
+                delta.insert(key, to);
+            }
+        }
+        // Headers, footers, counters and unrecognized options still need
+        // their own edit paths, even when the margins changed as well.
+        if (before != after)
+            return {};
+        if (!delta.isEmpty())
+            edits.append(Obj{{"op", "patch_page_setup"}, {"setup", delta}});
+    }
     QMap<int, Obj> styles;
+    QMap<int, blueTable::Properties> changed;
     for (int i = 0; i < tables.size(); ++i) {
         const auto &before = tables.at(i), &after = next.tables.at(i);
         if (before == after)
             continue;
-        auto style = blueTable::style(after);
         int index = before.intProperty(paragraph::Source) - 1;
-        // Only permit changes fully explained by a supported table style.
-        // Changes to the grid, row count or other properties still fall back.
-        if (index < 0 || style.isEmpty() || blueTable::formatted(before, style) != after)
+        if (index < 0)
             return {};
-        styles.insert(i, style);
-        edits.append(blueTable::patch(index, style));
+        auto expected = before;
+        auto style = blueTable::style(after);
+        bool restyle = blueTable::style(before) != style;
+        blueTable::Properties old(before), current(after);
+        if (restyle) {
+            if (style.isEmpty())
+                return {};
+            styles.insert(i, style);
+            edits.append(blueTable::patch(index, style));
+            expected = blueTable::formatted(expected, style);
+            old.followStyle(style);
+        }
+        // Never silently ignore a deleted property when undoing across
+        // a save. Only patch edits represented by the writer's protocol.
+        if (current.removesProperties(old))
+            return {};
+        auto delta = current.difference(old, restyle);
+        if (!delta.isEmpty())
+            properties.append(blueTable::propertiesPatch(index, delta));
+        else if (!restyle && current.value() != old.value())
+            return {};
+        if (current.frame(expected) != after)
+            return {};
+        changed.insert(i, current);
     }
+    MovedPictures moved;
     for (int i = 0; i < blocks.size(); ++i) {
         const auto &a = blocks.at(i), &b = next.blocks.at(i);
-        const auto style = styles.value(a.table);
-        if (a.formats != b.formats && a.pieces.contains(QString(QChar::ObjectReplacementCharacter))) {
-            auto adjusted = b;
-            if (!pictureSizes(a, adjusted, edits) || !compare(a, adjusted, edits, style))
+        auto expected = a.cell;
+        if (styles.contains(a.table))
+            expected.setBackground(blueTable::rowColor(styles.value(a.table), a.row));
+        auto props = changed.constFind(a.table);
+        if (props != changed.cend()) {
+            auto style = blueTable::style(next.tables.at(a.table));
+            auto fallback = blueTable::borderLine(style.value("border").toString("9AACC4"));
+            expected = props->cell(expected, a.row, a.column, grids.at(a.table), fallback);
+        }
+        if (movedInUnchangedText(a, b)) {
+            auto from = a, to = b;
+            if (!MovedPictures::collect(from, moved.before) || !MovedPictures::collect(to, moved.after) ||
+                !compare(from, to, edits, expected))
                 return {};
-        } else if (!compare(a, b, edits, style)) {
+        } else if (a.formats != b.formats && a.pieces.contains(QString(QChar::ObjectReplacementCharacter))) {
+            auto adjusted = b;
+            if (!pictureSizes(a, adjusted, edits) || !compare(a, adjusted, edits, expected))
+                return {};
+        } else if (!compare(a, b, edits, expected)) {
             return {};
         }
     }
+    if (!moved.append(edits))
+        return {};
+    for (auto item : properties)
+        edits.append(item);
     return edits;
 }
 
