@@ -148,6 +148,7 @@ fn independent(expr: &str, edits: &[Rect]) -> bool {
                     input(args)
                 }
             }
+            name if matrix::unary(name).is_some() => input(args),
             "MMULT" => args
                 .split_once(',')
                 .is_some_and(|(a, b)| input(a) && input(b)),

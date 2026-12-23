@@ -256,15 +256,8 @@ QVariant Cells::data(const QModelIndex &idx, int role) const {
             for (auto it = overrides->constBegin(); it != overrides->constEnd(); ++it)
                 fmt.insert(it.key(), it.value());
     }
-    if (role == Qt::FontRole) {
-        QFont font(fmt["family"].toString("Liberation Sans"));
-        font.setStrikeOut(fmt["strike"].toBool());
-        font.setPointSizeF(qBound(4., fmt["points"].toDouble(11) * zoom / 100., 200.));
-        font.setBold(fmt["bold"].toBool());
-        font.setItalic(fmt["italic"].toBool());
-        font.setUnderline(fmt["underline"].toBool());
-        return font;
-    }
+    if (role == Qt::FontRole)
+        return displayFont(fmt, zoom);
     if (role == Qt::BackgroundRole && fmt.contains("_bar"))
         return ConditionalFormats::bar(fmt);
     if (role == Qt::BackgroundRole && fmt.contains("fill"))
@@ -306,12 +299,16 @@ Qt::ItemFlags Cells::flags(const QModelIndex &idx) const {
         result |= Qt::ItemIsEditable;
     return result;
 }
-bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
-    if (role != Qt::EditRole || !(flags(idx) & Qt::ItemIsEditable))
-        return false;
-    if (v.toString() == data(idx, role).toString())
-        return true;
-    const auto text = v.toString();
+QFont Cells::displayFont(const Obj &fmt, int zoom) {
+    QFont font(fmt["family"].toString("Liberation Sans"));
+    font.setStrikeOut(fmt["strike"].toBool());
+    font.setPointSizeF(qBound(4., fmt["points"].toDouble(11) * zoom / 100., 200.));
+    font.setBold(fmt["bold"].toBool());
+    font.setItalic(fmt["italic"].toBool());
+    font.setUnderline(fmt["underline"].toBool());
+    return font;
+}
+QJsonValue Cells::inputValue(const QModelIndex &idx, const QString &text) const {
     const auto style = sheet.format(idx.row(), idx.column());
     auto parsed = NumberFormat::parseInput(text, style, sheet.layout["date1904"].toBool());
     if (parsed.isUndefined()) {
@@ -320,6 +317,14 @@ bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
         else
             parsed = parseValue(text);
     }
+    return parsed;
+}
+bool Cells::setData(const QModelIndex &idx, const QVariant &v, int role) {
+    if (role != Qt::EditRole || !(flags(idx) & Qt::ItemIsEditable))
+        return false;
+    if (v.toString() == data(idx, role).toString())
+        return true;
+    const auto parsed = inputValue(idx, v.toString());
     return write(idx.row(), idx.column(), Array{Array{parsed}});
 }
 void Cells::invalidate() {

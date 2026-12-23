@@ -33,6 +33,10 @@ class SheetIndex {
     }
 
 public:
+    template <class Visit> void eachOccupied(Visit visit) const {
+        for (const auto &entry : occupied)
+            visit(entry.at, entry.value, entry.formula, entry.number);
+    }
     void read(Engine &engine, const QString &name) {
         Package zip(engine.output("original"));
         const auto part = zip.part(worksheetPath(zip, name));

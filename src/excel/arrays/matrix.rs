@@ -74,7 +74,19 @@ fn entry(values: &Matrix, row: usize, column: usize) -> f64 {
     values[if values.len() == 1 { 0 } else { row }][if values[0].len() == 1 { 0 } else { column }]
 }
 
+// Shared by dependency analysis and evaluation. INT rounds toward
+// negative infinity. Invalid square roots fail the whole deferred job.
+pub(super) fn unary(name: &str) -> Option<fn(f64) -> f64> {
+    match name {
+        "ABS" => Some(f64::abs),
+        "INT" => Some(f64::floor),
+        "SQRT" => Some(f64::sqrt),
+        _ => None,
+    }
+}
+
 enum Operator {
+    Unary(fn(f64) -> f64),
     Transpose,
     Inverse,
     Determinant,
@@ -167,6 +179,7 @@ impl Job {
                     let (a, b) = args.split_once(',')?;
                     (parse(a)?, Operator::Multiply(Rect::parse(b.trim()).ok()?))
                 }
+                name if array => (parse(args)?, Operator::Unary(unary(name)?)),
                 _ => return None,
             }
         } else if array {
@@ -185,6 +198,25 @@ impl Job {
     fn evaluate(&self, numbers: &Numbers, budget: &mut usize) -> Option<Matrix> {
         let a = self.input.read(numbers, budget)?;
         match self.operation {
+            Operator::Unary(function) => {
+                // A fixed extent can truncate or pad a result. Only certify
+                // one-to-one correspondence for these element-wise functions.
+                if shape(self.area)? != (a.len(), a[0].len()) {
+                    return None;
+                }
+                let mut values = a;
+                for value in values.iter_mut().flatten() {
+                    if *value != 0.0 && !value.is_normal() {
+                        return None;
+                    }
+                    let result = function(*value);
+                    if result != 0.0 && !result.is_normal() {
+                        return None;
+                    }
+                    *value = if result == 0.0 { 0.0 } else { result };
+                }
+                Some(values)
+            }
             Operator::Determinant => eliminate(a, true),
             Operator::Inverse => eliminate(a, false),
             Operator::Transpose => Some(

@@ -15,6 +15,8 @@ class Engine {
 public:
     QJsonValue request(const Obj &command);
     Obj file(const Obj &command);
+    Array versions(const QString &path);
+    static void restoreCopy(const QString &source, const QString &id, const QString &target);
     QByteArray output(const QString &format, int page = 0);
     static QStringList extensions(bool word);
     static bool requiresImport(const QString &path);

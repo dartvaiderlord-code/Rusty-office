@@ -16,10 +16,20 @@ class OfficeWindow : public QMainWindow {
     QTabBar *tabs = new QTabBar;
     QStackedWidget *ribbon = new QStackedWidget;
     QLineEdit *search = new QLineEdit;
-    QMap<QString, QToolButton *> commands;
+    QMap<QString, QPointer<QToolButton>> commands;
+    QMap<QString, QPointer<QAction>> menuCommands;
+    QPointer<QWidget> previousFocus;
+    bool focusing = false;
+    int wheelSteps = 0;
+    void finishSearch(QString command = {});
+#ifdef OFFICE_TEST
+    friend void checkTemplate(OfficeWindow &);
+#endif
     QSlider *zoom = new QSlider(Qt::Horizontal);
     QLabel *zoomValue = new QLabel;
     QMenu *recent = new QMenu(this);
+    void populateRecent();
+    void showVersions(const QString &source);
     void updateTitle();
     void remember();
     void chooseFile();
@@ -29,6 +39,7 @@ class OfficeWindow : public QMainWindow {
     void dropEvent(QDropEvent *) override;
 
 protected:
+    bool eventFilter(QObject *, QEvent *) override;
     Worker worker;
     QString accent, tint, path;
     bool modified = false;
@@ -56,6 +67,7 @@ protected:
     QToolButton *styleMenu(QBoxLayout *line, const Presets &items, std::function<Obj()> read,
                            std::function<void(Obj)> apply);
     QMenu *clipboardGroup(QHBoxLayout *page, Action paste, Action cut, Action copy);
+    void previewPages(int total, const std::function<QByteArray(int)> &render, const std::function<QByteArray()> &pdf);
     void viewGroup(QHBoxLayout *page);
     void setZoom(int v) { zoom->setValue(v); }
     int percent() const { return zoom->value(); }

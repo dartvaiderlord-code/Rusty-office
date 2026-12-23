@@ -188,3 +188,71 @@ fn array_unsupported_arithmetic_never_reuses_old_results() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn elementwise_fixed_arrays_recalculate_each_numeric_cell() -> Result<()> {
+    for (formula, value, expected) in [
+        ("ABS($A$1:$B$2)", -2.75, [2.75, 2., 3., 4.]),
+        ("INT(A1:B2)", -2.75, [-3., 2., 3., 4.]),
+        ("int(A1:B2)", 2.75, [2., 2., 3., 4.]),
+        ("SQRT(A1:B2)", 0., [0., 2_f64.sqrt(), 3_f64.sqrt(), 2.]),
+    ] {
+        let mut book = with_expression(false, formula)?;
+        let untouched = call(&mut book, change("J5", json!(1)))?;
+        assert_eq!(untouched["caches_invalidated"], 0);
+        assert_eq!(untouched["caches_updated"], 0);
+        let before = book.snapshot();
+        let report = call(&mut book, change("A1", json!(value)))?;
+        assert_eq!(report["coverage"], "partial");
+        assert_eq!(report["requires_excel_recalc"], true);
+        assert_eq!(report["caches_invalidated"], 0, "{formula}: {report}");
+        assert_eq!(report["caches_updated"], 5);
+        let mut reopened = Session::from_bytes(book.snapshot())?;
+        let grid = call(
+            &mut reopened,
+            json!({"op":"range","sheet":"Sheet1","at":"F1","rows":2,"columns":2}),
+        )?;
+        for (i, n) in expected.into_iter().enumerate() {
+            let actual = grid[i / 2][i % 2]["value"].as_f64().unwrap();
+            assert!((actual - n).abs() < 1e-12, "{formula}: {grid}");
+        }
+        assert!(sheet(&reopened)?.contains(formula));
+        book.undo()?;
+        assert_eq!(book.bytes(), &*before);
+    }
+    Ok(())
+}
+
+#[test]
+fn uncertain_elementwise_arrays_drop_stale_values_and_recover() -> Result<()> {
+    for (formula, value) in [
+        ("SQRT(A1:B2)", json!(-4)),
+        ("ABS(A1:B2)", json!("7")),
+        ("INT(A1:B2)", json!(true)),
+        ("ABS(A1:A2)", json!(8)),
+        ("SQRT(ABS(A1:B2))", json!(9)),
+        ("INT(A1:G2)", json!(1.75)),
+        // D1 is itself an affected array, computed from the edited A1.
+        ("ABS(D1:E2)", json!(2.5)),
+    ] {
+        let mut book = with_expression(false, formula)?;
+        let report = call(&mut book, change("A1", value))?;
+        assert_eq!(report["caches_invalidated"], 5, "{formula}: {report}");
+        assert_eq!(report["caches_updated"], 0);
+        assert_eq!(report["requires_excel_recalc"], true);
+        let mut reopened = Session::from_bytes(book.snapshot())?;
+        assert!(sheet(&reopened)?.contains(formula));
+        let viewport = json!({"op":"range","sheet":"Sheet1","at":"F1","rows":2,"columns":2});
+        let grid = call(&mut reopened, viewport.clone())?;
+        for i in 0..4 {
+            assert!(grid[i / 2][i % 2]["value"].is_null(), "{formula}: {grid}");
+        }
+        if formula == "SQRT(A1:B2)" {
+            let report = call(&mut reopened, change("A1", json!(9)))?;
+            assert_eq!(report["caches_updated"], 5);
+            let restored = call(&mut reopened, viewport)?;
+            assert_eq!(restored[0][0]["value"].as_f64(), Some(3.));
+        }
+    }
+    Ok(())
+}

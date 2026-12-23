@@ -343,6 +343,37 @@ def check_filter(binary, root):
     print("XLSX filter values, manual visibility, structure protection and conditional style OK")
 
 
+def check_sizes(binary, root):
+    book = openpyxl.Workbook()
+    tab = book.active
+    tab["C6"] = "Заказы"
+    tab["C8"] = "=1+2"
+    tab.column_dimensions.group("B", "G", outline_level=2, hidden=True)
+    tab.row_dimensions[6].hidden = True
+    source, output = root / "sizes.xlsx", root / "resized.xlsx"
+    book.save(source)
+    request(binary, source, {"op": "change_layout", "sheet": tab.title, "changes": [
+        {"action": "column_width", "column": 3, "width": 17.25},
+        {"action": "column_width", "column": 8, "width": 42},
+        {"action": "column_width", "column": 5, "width": 22.5},
+        {"action": "row_height", "row": 7, "points": 17.25},
+        {"action": "row_height", "row": 6, "points": 23},
+    ]}, output)
+    check_parts(source, output, {"xl/worksheets/sheet1.xml"}, [])
+    saved = openpyxl.load_workbook(output).active
+    assert saved.calculate_dimension() == "C6:C8"
+    assert saved["C6"].value == "Заказы" and saved["C8"].value == "=1+2"
+    assert saved.row_dimensions[6].hidden and saved.row_dimensions[6].height == 23
+    assert saved.row_dimensions[7].height == 17.25
+    assert [saved.column_dimensions[c].width for c in "CEH"] == [17.25, 22.5, 42]
+    for column in "BCDEF":
+        span = saved.column_dimensions[column]
+        assert span.hidden and span.outlineLevel == 2
+    assert saved.column_dimensions["F"].max == 7
+    assert not saved.column_dimensions["H"].hidden
+    print("XLSX sparse row heights, grouped widths, hidden spans and unrelated parts OK")
+
+
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).absolute()
     with tempfile.TemporaryDirectory() as temp:
@@ -350,3 +381,4 @@ if __name__ == "__main__":
         check_word(executable, folder, check_excel(executable, folder))
         check_filter(executable, folder)
         check_sort(executable, folder)
+        check_sizes(executable, folder)

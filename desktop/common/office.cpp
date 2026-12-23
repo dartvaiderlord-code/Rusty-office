@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.9.0-beta.2");
+    app.setApplicationVersion("0.9.1-beta.1");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -100,7 +100,13 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     search->addAction(glyph("search", "#4a607d"), QLineEdit::LeadingPosition);
     search->setClearButtonEnabled(true);
     top->addWidget(search);
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget *old, QWidget *now) {
+        if (now == search && old && old->window() == this)
+            previousFocus = old;
+    });
     shortcut(QKeySequence("Alt+Q"), [this] {
+        if (focusing)
+            findChild<QToolButton *>("focusMode")->click();
         search->setFocus();
         search->selectAll();
     });
@@ -120,9 +126,16 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     nav->addWidget(tabs);
     nav->addStretch();
     auto fold = button(
-        nav, "chevron-up", "Свернуть ленту", [this] { ribbon->setVisible(ribbon->isHidden()); }, false, true);
+        nav, "chevron-up", "Свернуть ленту", [] {}, false, true);
+    fold->setObjectName("foldRibbon");
     connect(fold, &QToolButton::toggled, this,
-            [fold](bool on) { fold->setIcon(glyph(on ? "chevron-down" : "chevron-up")); });
+            [this, fold](bool on) {
+        fold->setIcon(glyph(on ? "chevron-down" : "chevron-up"));
+        fold->setToolTip(on ? "Развернуть ленту (Ctrl+F1)" : "Свернуть ленту (Ctrl+F1)");
+        QSettings().setValue("ribbonFolded", on);
+        ribbon->setVisible(!on && !focusing);
+    });
+    fold->setChecked(QSettings().value("ribbonFolded", false).toBool());
     shortcut(QKeySequence("Ctrl+F1"), [fold] { fold->click(); });
     connect(tabs, &QTabBar::tabBarClicked, this, [fold](int) {
         if (fold->isChecked())
@@ -146,13 +159,10 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     recent->setTitle("Недавние");
     recent->setIcon(glyph("file-clock"));
     files->addMenu(recent);
-    connect(recent, &QMenu::aboutToShow, this, [this] {
-        recent->clear();
-        for (auto item : QSettings().value("recent").toStringList())
-            recent->addAction(item, [this, item] { openFile(item); });
-        if (recent->isEmpty())
-            recent->addAction("Список пуст")->setEnabled(false);
-    });
+    recent->setObjectName("recentDocuments");
+    recent->setToolTipsVisible(true);
+    connect(recent, &QMenu::aboutToShow, this, &OfficeWindow::populateRecent);
+    fileAction("history", "История версий…", {}, [this] { showVersions(path); })->setObjectName("versions");
     files->addSeparator();
     fileAction("save", "Сохранить", QKeySequence::Save, [this] { save(); });
     fileAction("save-all", "Сохранить как…", QKeySequence("Ctrl+Shift+S"), [this] { save(true); });
@@ -175,6 +185,18 @@ OfficeWindow::OfficeWindow(QString name) : edition(name) {
     statusBar()->addPermanentWidget(state);
     auto zoomBox = new QWidget;
     auto controls = row(zoomBox);
+    auto focus = button(controls, "maximize-2", "Режим фокуса (F11)", [] {}, false, true);
+    focus->setObjectName("focusMode");
+    connect(focus, &QToolButton::toggled, this, [this, band, strip, fold, focus](bool enabled) {
+        focusing = enabled;
+        band->setVisible(!enabled);
+        strip->setVisible(!enabled);
+        ribbon->setVisible(!enabled && !fold->isChecked());
+        focus->setToolTip(enabled ? "Вернуть ленту и меню (F11)" : "Режим фокуса (F11)");
+        if (enabled)
+            message("Чтобы вернуть ленту и меню, нажмите F11");
+    });
+    shortcut(QKeySequence("F11"), [focus] { focus->click(); });
     zoom->setRange(60, 200);
     zoom->setSingleStep(10);
     zoom->setValue(100);
@@ -274,21 +296,43 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office 0.9.0 beta 2 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 0.9.1 beta 1 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });
-    auto complete = new QCompleter(commands.keys(), this);
+    for (auto action : files->actions()) {
+        if (action->isSeparator() || action->menu())
+            continue;
+        auto label = action->text();
+        if (!action->shortcut().isEmpty())
+            label += " (" + action->shortcut().toString() + ")";
+        if (!commands.contains(label))
+            menuCommands.insert(label, action);
+    }
+    auto labels = commands.keys() + menuCommands.keys();
+    labels.sort(Qt::CaseInsensitive);
+    auto complete = new QCompleter(labels, this);
     complete->setFilterMode(Qt::MatchContains);
     complete->setCaseSensitivity(Qt::CaseInsensitive);
     search->setCompleter(complete);
-    connect(complete, QOverload<const QString &>::of(&QCompleter::activated), this, [this](QString text) {
-        QTimer::singleShot(0, this, [this, text] {
-            search->clear();
-            if (auto b = commands.value(text))
-                b->click();
-        });
+    search->installEventFilter(this);
+    connect(complete, QOverload<const QString &>::of(&QCompleter::activated), this,
+            [this](const QString &text) { finishSearch(text); });
+    connect(search, &QLineEdit::returnPressed, this, [this, complete] {
+        auto typed = search->text().trimmed();
+        if (typed.isEmpty())
+            return;
+        if (commands.contains(typed) || menuCommands.contains(typed))
+            finishSearch(typed);
+        else if (complete->completionCount() == 1)
+            finishSearch(complete->currentCompletion());
+        else
+            complete->complete();
     });
+    for (auto view : findChildren<QAbstractScrollArea *>()) {
+        if (qobject_cast<QGraphicsView *>(view) || qobject_cast<QTableView *>(view))
+            view->viewport()->installEventFilter(this);
+    }
     auto size = screen()->availableGeometry().size();
     resize(qMin(width(), size.width() - 20), qMin(height(), size.height() - 55));
     show();
@@ -298,6 +342,53 @@ void OfficeWindow::start(QString file) {
     }
     if (!file.isEmpty())
         openFile(file);
+}
+
+void OfficeWindow::finishSearch(QString command) {
+    if (!command.isEmpty() && search->text().isEmpty())
+        return;
+    search->clear();
+    search->completer()->popup()->hide();
+    if (previousFocus && previousFocus->isVisible())
+        previousFocus->setFocus();
+    else
+        search->clearFocus();
+    if (command.isEmpty())
+        return;
+    QTimer::singleShot(0, this, [this, command] {
+        if (auto button = commands.value(command); button && button->isEnabled()) {
+            if (button->menu() && button->popupMode() == QToolButton::InstantPopup)
+                button->menu()->popup(search->mapToGlobal(QPoint(0, search->height())));
+            else
+                button->click();
+        } else if (auto action = menuCommands.value(command); action && action->isEnabled())
+            action->trigger();
+        else
+            message("Команда сейчас недоступна");
+    });
+}
+
+bool OfficeWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == search && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
+        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+        event->accept();
+        if (event->type() == QEvent::KeyPress)
+            finishSearch();
+        return true;
+    }
+    if (event->type() == QEvent::Wheel && watched != search) {
+        auto wheel = static_cast<QWheelEvent *>(event);
+        if (wheel->modifiers() == Qt::ControlModifier && wheel->angleDelta().y()) {
+            wheelSteps += wheel->angleDelta().y();
+            int ticks = wheelSteps / 120;
+            wheelSteps %= 120;
+            if (ticks && !worker.busy())
+                setZoom(percent() + 10 * ticks);
+            event->accept();
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 void OfficeWindow::shortcut(const QKeySequence &key, Action fn) {
@@ -430,7 +521,10 @@ void OfficeWindow::updateTitle() {
                                  : QFileInfo(path).fileName());
     if (modified)
         title += "  •";
+    caption->setToolTip(path);
     caption->setText(title);
+    if (auto versions = files->findChild<QAction *>("versions"))
+        versions->setEnabled(!path.isEmpty() && !converted);
     setWindowTitle(title + " — " + qApp->applicationName());
 }
 void OfficeWindow::remember() {
@@ -534,6 +628,8 @@ bool OfficeWindow::openFile(QString name, bool asTemplate) {
 
 QString OfficeWindow::destination(const QString &suffix, QString suggested) {
     QFileDialog dlg(this, "Сохранить как", {}, suffix.toUpper() + " (*." + suffix + ")");
+    if (!path.isEmpty())
+        dlg.setDirectory(QFileInfo(path).absolutePath());
     dlg.setDefaultSuffix(suffix);
     dlg.setAcceptMode(QFileDialog::AcceptSave);
     if (suggested.isEmpty())
