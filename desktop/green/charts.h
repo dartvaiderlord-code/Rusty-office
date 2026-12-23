@@ -8,12 +8,22 @@ struct Series {
     QStringList labels;
     QVector<double> values; // NaN represents a gap, never a zero.
     QColor color;
+    QVector<double> xValues;
+    QColor markerColor;
+    QString marker;
+    double markerSize = 6, lineWidth = 2;
+    bool connected = false;
+};
+struct Axis {
+    double minimum = qQNaN(), maximum = qQNaN(), major = qQNaN();
+    bool reverse = false;
 };
 struct Chart {
-    enum Type { Unsupported, Column, Bar, Line, Pie } type = Unsupported;
+    enum Type { Unsupported, Column, Bar, Line, Pie, Scatter } type = Unsupported;
     QString title, categoriesTitle, valuesTitle, problem;
     QVector<Series> series;
-    bool cached = false;
+    Axis xAxis, yAxis;
+    bool cached = false, straightApproximation = false;
     int count() const;
     QString label(int index) const;
 };

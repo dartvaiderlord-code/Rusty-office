@@ -1,10 +1,12 @@
 #include "color_menu.h"
 #include "office.h"
 #include "document.h"
+#include "paragraphlayout.h"
 #include "equation.h"
 #include "review.h"
 #include "stories.h"
 #include "ruler.h"
+#include "verticalruler.h"
 #include "editing.h"
 #include "picturehandles.h"
 #include "tableresize.h"
@@ -321,6 +323,10 @@ class TextEditor : public QTextEdit {
     void paintEvent(QPaintEvent *event) override {
         QTextEdit::paintEvent(event);
         QPainter p(viewport());
+        if (guideY >= 0) {
+            p.setPen(QPen(QColor("#2054ad"), 1, Qt::DashLine));
+            p.drawLine(0, qRound(guideY), viewport()->width(), qRound(guideY));
+        }
         drawPictureFrame(p);
         if (tableDrag)
             tableDrag->draw(p);
@@ -436,6 +442,7 @@ public:
     std::function<void()> applyPaint;
     bool paginated = QSettings().value("view/pages", true).toBool();
     int pageHeight = 1123;
+    double guideY = -1;
     void layoutPages() {
         QSizeF size(qMax(1, viewport()->width()), paginated ? pageHeight : -1);
         if (document()->pageSize() != size)
@@ -664,6 +671,15 @@ class Blue : public OfficeWindow {
     Paper *paper = new Paper;
     TextEditor *edit = paper->edit;
     ParagraphRuler *ruler = new ParagraphRuler(paper, edit);
+    VerticalRuler *vertical = new VerticalRuler(paper, edit);
+    QToolButton *verticalButton = nullptr;
+    QWidget *rulerCorner = new QWidget;
+    void updateRulers() {
+        bool enabled = edit->paginated && !ruler->isHidden() && verticalButton->isChecked();
+        vertical->setVisible(enabled);
+        rulerCorner->setVisible(enabled);
+        verticalButton->setEnabled(edit->paginated && !ruler->isHidden());
+    }
     QLineEdit *outlineSearch = new QLineEdit;
     Obj activePage;
     QComboBox *family = nullptr;
@@ -709,8 +725,22 @@ class Blue : public OfficeWindow {
             edit->undo();
         showComments();
     }
+    void fitPage(bool whole) {
+        if (whole && !edit->paginated)
+            togglePages(true);
+        const int page = edit->currentPage();
+        const auto room = paper->viewport()->size() - QSize(36, 36);
+        int zoom = 100 * room.width() / edit->width();
+        if (whole)
+            zoom = qMin(zoom, 100 * room.height() / edit->pageHeight);
+        const auto center = paper->mapToScene(paper->viewport()->rect().center());
+        setZoom(zoom);
+        paper->centerOn(edit->width() * .5, whole ? (page - .5) * edit->pageHeight : center.y());
+        paper->focusEditor();
+    }
     void scale(int v) override {
         paper->setTransform(QTransform::fromScale(v / 100., v / 100.));
+        vertical->update();
         ruler->update();
         paper->reveal();
     }
@@ -757,11 +787,11 @@ class Blue : public OfficeWindow {
         outlineSearch->clear();
         rebuildOutline();
         showComments();
+        countWords.start(0);
         warning->setVisible(!name.isEmpty());
         warning->setText(edit->isReadOnly() ? "Документ защищён от изменений."
                          : asTemplate ? "Документ создан по шаблону. В редакторе видны не все объекты."
-                                            : "Видны не все объекты. Правки сохраняются в копию. "
-                                              "При точечных правках текста и оформления сохраняется исходная разметка.");
+                                            : "Часть объектов может отображаться иначе. Изменения сохраняются в копию.");
         updatePage();
         paper->verticalScrollBar()->setValue(paper->verticalScrollBar()->minimum());
         paper->focusEditor();
@@ -1201,8 +1231,16 @@ class Blue : public OfficeWindow {
         body->addLayout(workspace, 1);
         workspace->addWidget(outlinePanel);
         auto page = column(nullptr, 0);
-        page->addWidget(ruler);
-        page->addWidget(paper, 1);
+        auto horizontal = row(nullptr, 0);
+        rulerCorner->setFixedSize(vertical->width(), ruler->height());
+        rulerCorner->setStyleSheet("background:#e9edf3");
+        horizontal->addWidget(rulerCorner);
+        horizontal->addWidget(ruler, 1);
+        page->addLayout(horizontal);
+        auto surface = row(nullptr, 0);
+        surface->addWidget(vertical);
+        surface->addWidget(paper, 1);
+        page->addLayout(surface, 1);
         workspace->addLayout(page, 1);
         ruler->setVisible(QSettings().value("view/ruler", true).toBool());
         setupComments(workspace);
@@ -1285,6 +1323,7 @@ class Blue : public OfficeWindow {
     void togglePages(bool on) {
         edit->paginated = on;
         pageMode->setChecked(on);
+        updateRulers();
         QSettings().setValue("view/pages", on);
         paper->resizePage();
         updateCounter();
@@ -1422,6 +1461,7 @@ class Blue : public OfficeWindow {
         auto first = field("Первая строка", current.textIndent(), true);
         auto before = field("Перед абзацем", current.topMargin());
         auto after = field("После абзаца", current.bottomMargin());
+        paragraph::LineEditor lines(form, current);
         auto option = [&](QString title, int property, bool fallback = false) {
             auto box = new QCheckBox(title);
             box->setChecked(current.hasProperty(property) ? current.boolProperty(property) : fallback);
@@ -1445,6 +1485,7 @@ class Blue : public OfficeWindow {
             format.setTextIndent(first->value() / .75);
             format.setTopMargin(before->value() / .75);
             format.setBottomMargin(after->value() / .75);
+            lines.apply(format);
             format.setProperty(paragraph::KeepNext, keepNext->isChecked());
             format.setProperty(paragraph::KeepTogether, together->isChecked());
             format.setProperty(paragraph::WidowControl, widows->isChecked());
@@ -1857,7 +1898,8 @@ class Blue : public OfficeWindow {
         if (source == QString(QChar::ObjectReplacementCharacter) &&
             equations::isEquation(cursor.charFormat()))
             source = cursor.charFormat().stringProperty(equations::Source);
-        auto expr = equations::edit(this, worker, source);
+        auto expr = equations::edit(this, worker, source, equations::isEquation(cursor.charFormat()) &&
+                                     cursor.charFormat().boolProperty(equations::Limited));
         if (!expr.isEmpty()) {
             cursor.beginEditBlock();
             equations::insert(cursor, expr);
@@ -2635,8 +2677,13 @@ class Blue : public OfficeWindow {
         button(
             group(layout, "Текущий абзац"), "eraser", "Снять разрыв", [this] { edit->pageBreak(false); },
             true);
-        button(
-            group(layout, "Абзац"), "pilcrow", "Отступы и интервалы", [this] { paragraphSettings(); }, true);
+        auto spacingGroup = group(layout, "Абзац");
+        button(spacingGroup, "pilcrow", "Отступы и интервалы", [this] { paragraphSettings(); }, true);
+        button(spacingGroup, "ruler", "Табуляция", [this] {
+            if (!edit->isReadOnly())
+                paragraph::editTabs(this,edit->textCursor());
+            paper->focusEditor();
+        }, true);
         auto scripts = row();
         group(layout, "Текст")->addLayout(scripts);
         auto script = [&](QString label, QTextCharFormat::VerticalAlignment value, QString key) {
@@ -2716,9 +2763,17 @@ class Blue : public OfficeWindow {
             const bool show = ruler->isHidden();
             QSettings().setValue("view/ruler", show);
             ruler->setVisible(show);
+            updateRulers();
             paper->focusEditor();
         }, true, true);
         showRuler->setChecked(QSettings().value("view/ruler", true).toBool());
+        verticalButton = button(pages, "ruler", "Вертикальная", [this] {
+            QSettings().setValue("view/verticalRuler", verticalButton->isChecked());
+            updateRulers();
+            paper->focusEditor();
+        }, true, true);
+        verticalButton->setChecked(QSettings().value("view/verticalRuler", true).toBool());
+        verticalButton->setToolTip("Вертикальная линейка для верхнего и нижнего полей в режиме страниц");
         pageMode = button(
             pages, "file-text", "По страницам", [this] { togglePages(pageMode->isChecked()); }, true, true);
         pageMode->setChecked(edit->paginated);
@@ -2728,6 +2783,9 @@ class Blue : public OfficeWindow {
         shortcut(QKeySequence("Ctrl+PgUp"), [this] { jumpPage(edit->currentPage() - 1); });
         shortcut(QKeySequence("Ctrl+PgDown"), [this] { jumpPage(edit->currentPage() + 1); });
         button(group(view, "Документ"), "book-open", "Предпросмотр", [this] { preview(); }, true);
+        auto fit = group(view, "Вписать");
+        button(fit, "maximize-2", "По ширине", [this] { fitPage(false); }, true);
+        button(fit, "file-text", "Одна страница", [this] { fitPage(true); }, true);
         viewGroup(view);
         fileAction("printer", "Предварительный просмотр и печать…", QKeySequence("Ctrl+P"), [this] { preview(); });
         fileAction("file-down", "Экспорт в PDF…", {}, [this] { exportPdf(); });
@@ -2736,7 +2794,12 @@ class Blue : public OfficeWindow {
 public:
     Blue() : OfficeWindow("Blue") {
         ruler->openPageSettings = [this] { pageSettings(); };
-        ruler->changeMargin = [this](bool left, double mm) {
+        vertical->settings = ruler->openPageSettings;
+        vertical->guide = [this](double y) {
+            edit->guideY = y;
+            edit->viewport()->update();
+        };
+        auto margin = [this](QString side, double mm) {
             if (edit->isReadOnly())
                 return;
             auto doc = edit->document();
@@ -2744,12 +2807,16 @@ public:
             auto margins = settings["margins_mm"].toObject();
             for (QString key : {"left", "right", "top", "bottom"})
                 margins[key] = margins.value(key).toDouble(20);
-            margins[left ? "left" : "right"] = mm;
+            margins[side] = mm;
             if (paperSize(settings).width() - margins["left"].toDouble() - margins["right"].toDouble() < 1)
+                return;
+            if (paperSize(settings).height() - margins["top"].toDouble() - margins["bottom"].toDouble() < 1)
                 return;
             settings["margins_mm"] = margins;
             setDocumentPage(doc, settings);
         };
+        vertical->apply = margin;
+        ruler->changeMargin = [margin](bool left, double mm) { margin(left ? "left" : "right", mm); };
         tools();
         findTools();
         warning->setStyleSheet("background:#fff4d8; color:#59451c; padding:6px 16px; font-size:13px;");
@@ -2780,6 +2847,7 @@ public:
             totalStats = statistics(edit->toPlainText());
             updateStatistics();
         });
+        updateRulers();
         countWords.start(0);
         detail->setToolTip("Статистика (Ctrl+Shift+G)");
         detail->setCursor(Qt::PointingHandCursor);
@@ -2790,6 +2858,7 @@ public:
     }
     friend class BlueTextToolsTest;
     friend class BlueTest;
+    friend class LayoutTest;
 };
 
 #include "text_tools.h"

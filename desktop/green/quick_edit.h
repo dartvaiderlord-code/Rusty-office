@@ -92,7 +92,7 @@ void Green::autoFit(int column) {
         if (c < first || c > last || grid->isColumnHidden(c) || grid->isRowHidden(r) ||
             grid->columnSpan(r, c) > 1 || grid->rowSpan(r, c) > 1 || widths.value(c) >= 255)
             return;
-        const auto style = cells->sheet.format(r, c);
+        const auto style = cells->sheet.displayedFormat(r, c);
         QString text = value;
         if (!formula.isEmpty() && (cells->showFormulas || value.isEmpty()))
             text = formula;

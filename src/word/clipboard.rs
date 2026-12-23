@@ -60,7 +60,7 @@ struct Selected {
     lines: Vec<Line>,
 }
 
-fn text_run(text: &str) -> CT_R {
+pub(super) fn text_run(text: &str) -> CT_R {
     let mut r = CT_R::new("");
     r.content.clear();
     let mut start = 0;

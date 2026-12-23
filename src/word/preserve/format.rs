@@ -98,7 +98,10 @@ const R_ORDER: &[&str] = &[
 
 pub(super) type Attrs = BTreeMap<&'static str, Option<String>>;
 #[derive(Default)]
-struct Props(BTreeMap<&'static str, Attrs>);
+struct Props(
+    BTreeMap<&'static str, Attrs>,
+    BTreeMap<&'static str, String>,
+);
 impl Props {
     fn set(&mut self, tag: &'static str, name: &'static str, value: impl ToString) {
         self.0
@@ -375,6 +378,97 @@ fn tag_name_end(xml: &str, node: Node<'_, '_>) -> Result<usize> {
 
 // Return the property element only. The caller either inserts it in place
 // or puts it into a new text-only run cut at a selection boundary.
+// Keep property ordering and arbitrary namespace prefixes even when the
+// paragraph is empty or contains drawings instead of ordinary text.
+pub(super) fn layout(
+    xml: &str,
+    ns: &str,
+    owner: Node<'_, '_>,
+    layout: &crate::word::ParagraphLayout,
+) -> Result<Patch> {
+    use crate::word::LineHeight;
+    let mut props = Props::default();
+    if let Some(line) = &layout.line {
+        let (rule, units) = match line {
+            LineHeight::ExactPt(n) if (0.05..=1584.).contains(n) => ("exact", n * 20.),
+            LineHeight::MinimumPt(n) if (0.05..=1584.).contains(n) => ("atLeast", n * 20.),
+            LineHeight::Multiple(n) if (0.1..=100.).contains(n) => ("auto", n * 240.),
+            _ => return Err(invalid("invalid line height")),
+        };
+        props.set("spacing", "line", units.round() as u32);
+        props.set("spacing", "lineRule", rule);
+    }
+    let old = group(ns, owner)?;
+    let base = old.unwrap_or(owner);
+    if let Some(tabs) = &layout.tabs {
+        if tabs.len() > 128 {
+            return Err(invalid("too many tab stops"));
+        }
+        let (w, extra) = prefix(ns, base)?;
+        let mut content = format!("<{w}:tabs{extra}>");
+        let mut last = None;
+        for tab in tabs {
+            let at = (tab.position_pt * 20.).round() as u32;
+            let align = tab.align.as_str();
+            if !(0.0..=1584.0).contains(&tab.position_pt)
+                || last.is_some_and(|p| at <= p)
+                || !matches!(
+                    align,
+                    "left" | "right" | "center" | "decimal" | "clear" | "bar"
+                )
+            {
+                return Err(invalid("invalid or unordered tab stop"));
+            }
+            last = Some(at);
+            content.push_str(&format!(r#"<{w}:tab {w}:val="{align}" {w}:pos="{at}"/>"#));
+        }
+        content.push_str(&format!("</{w}:tabs>"));
+        props.0.entry("tabs").or_default();
+        props.1.insert(
+            "tabs",
+            if tabs.is_empty() {
+                String::new()
+            } else {
+                content
+            },
+        );
+    }
+    if let Some(mark) = &layout.mark {
+        let existing = old
+            .map(|p| {
+                p.children()
+                    .filter(|n| n.has_tag_name((ns, "rPr")))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if existing.len() > 1 {
+            return Err(invalid("ambiguous paragraph mark"));
+        }
+        let changes = font_props(mark)?;
+        // A new pPr must generate a nested rPr. With an existing pPr the
+        // normal run property writer can also preserve unknown mark attributes.
+        let nested = if let Some(group) = old {
+            properties(xml, ns, group, existing.first().copied(), &changes)?
+        } else {
+            let (w, extra) = prefix(ns, owner)?;
+            let mut out = format!("<{w}:rPr{extra}>");
+            for name in R_ORDER {
+                if let Some(attrs) = changes.0.get(name) {
+                    out.push_str(&fresh(ns, owner, name, attrs)?);
+                }
+            }
+            out.push_str(&format!("</{w}:rPr>"));
+            out
+        };
+        props.0.entry("rPr").or_default();
+        props.1.insert("rPr", nested);
+    }
+    if props.0.is_empty() {
+        return Err(invalid("empty paragraph layout"));
+    }
+    direct(xml, ns, owner, &props)
+}
+
 fn properties(
     xml: &str,
     ns: &str,
@@ -396,6 +490,15 @@ fn properties(
             .ok_or_else(|| invalid("unknown Word property"))?;
         pending.insert(rank, (tag, attrs));
     }
+    let render = |name: &str, attrs: &Attrs, child: Option<Node<'_, '_>>| -> Result<String> {
+        if let Some(nested) = requested.1.get(name) {
+            return Ok(nested.clone());
+        }
+        match child {
+            Some(c) => alter(xml, ns, c, attrs),
+            None => fresh(ns, base, name, attrs),
+        }
+    };
     let mut inner = String::new();
     if let Some(group) = old {
         let raw = &xml[group.range()];
@@ -419,10 +522,10 @@ fn properties(
                     .is_some_and(|(key, _)| *key < rank)
                 {
                     let (_, (name, attrs)) = pending.pop_first().unwrap();
-                    inner.push_str(&fresh(ns, base, name, attrs)?);
+                    inner.push_str(&render(name, attrs, None)?);
                 }
                 if let Some((_, attrs)) = pending.remove(&rank) {
-                    inner.push_str(&alter(xml, ns, child, attrs)?);
+                    inner.push_str(&render(tag, attrs, Some(child))?);
                 } else if requested.0.contains_key(tag) {
                     return Err(invalid("duplicate or misordered Word property"));
                 } else if (tag == "dstrike" && requested.0.contains_key("strike"))
@@ -438,14 +541,14 @@ fn properties(
             }
             inner.push_str(&xml[cursor..close]);
             for (_, (tag, attrs)) in pending {
-                inner.push_str(&fresh(ns, base, tag, attrs)?);
+                inner.push_str(&render(tag, attrs, None)?);
             }
             inner.push_str(&xml[close..group.range().end]);
             return Ok(inner);
         }
     }
     for (_, (tag, attrs)) in pending {
-        inner.push_str(&fresh(ns, base, tag, attrs)?);
+        inner.push_str(&render(tag, attrs, None)?);
     }
     if let Some(group) = old {
         return expand(xml, group, &inner);

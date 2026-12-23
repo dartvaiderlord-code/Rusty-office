@@ -89,6 +89,10 @@ Cell read(QXmlStreamReader &reader, const WorkbookColors &colors) {
             cell[Left] = line;
         else if (side == "end" || side == "right")
             cell[Right] = line;
+        else if (side == "horizontal")
+            cell[InsideH] = line;
+        else if (side == "vertical")
+            cell[InsideV] = line;
         else if (side == "top")
             cell[Top] = line;
         else if (side == "bottom")
@@ -162,14 +166,14 @@ void draw(QPainter &p, QLineF segment, Line line, double zoom) {
 // can make adjacent screen sections nonconsecutive in the worksheet.
 void paint(QPainter &p, const Sheet &sheet, const QVector<Section> &rows, const QVector<Section> &columns,
            double zoom, const QList<QRect> &merged) {
-    if (sheet.borders.isEmpty() || rows.isEmpty() || columns.isEmpty())
+    if ((sheet.borders.isEmpty() && sheet.tables.empty()) || rows.isEmpty() || columns.isEmpty())
         return;
     const int n = columns.size();
     QVector<Cell> visible;
     visible.reserve(n * rows.size());
     for (const auto &row : rows)
         for (const auto &column : columns)
-            visible.append(sheet.border(row.index, column.index));
+            visible.append(sheet.displayedBorder(row.index, column.index));
 
     // Some writers store all four edges on the anchor, others distribute
     // them across the perimeter of the merged rectangle.

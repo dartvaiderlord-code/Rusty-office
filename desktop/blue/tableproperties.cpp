@@ -1,5 +1,7 @@
 #include "tableproperties.h"
+#include "office.h"
 
+#include <limits>
 #include <numeric>
 
 namespace blueTable {
@@ -55,7 +57,9 @@ void side(QTextTableCellFormat &format, const QString &edge, const Obj &line) {
         return;
     auto style = kind(line["style"].toString());
     auto brush = QBrush(QColor("#" + line["color"].toString("9AACC4")));
-    auto width = style == QTextFrameFormat::BorderStyle_None ? 0. : qMax(.5, line["width_pt"].toDouble(.75) / .75);
+    // A double border needs room for two strokes and the gap in Qt 5.
+    double minimum = style == QTextFrameFormat::BorderStyle_Double ? 3. : 1.;
+    auto width = style == QTextFrameFormat::BorderStyle_None ? 0. : qMax(minimum, line["width_pt"].toDouble(.75) / .75);
     if (edge == "top") {
         format.setTopBorder(width);
         format.setTopBorderStyle(style);
@@ -88,7 +92,9 @@ Properties::Properties(Obj value) {
     }
 }
 
-Properties::Properties(const QTextTableFormat &format) : Properties(format.property(Property).toJsonObject()) {}
+Properties::Properties(const QTextTableFormat &format) : Properties(format.property(Property).toJsonObject()) {
+    inheritedFills = format.property(Layout).toJsonObject().value("inherited_fills").toArray();
+}
 
 Obj Properties::value() const {
     Obj result = root;
@@ -185,6 +191,18 @@ Obj borderLine(QString color) {
 }
 
 void Properties::followStyle(const Obj &style) {
+    // A replacement style supersedes inherited shading. Respect any fill
+    // the user explicitly changed since opening this document.
+    for (auto entry : inheritedFills) {
+        const auto values = entry.toArray();
+        auto it = cells.find({values.at(0).toInt(), values.at(1).toInt()});
+        if (it != cells.end() && it.value().value("fill") == values.at(2)) {
+            it.value().remove("fill");
+            if (it.value().isEmpty())
+                cells.erase(it);
+        }
+    }
+    inheritedFills = {};
     if (root.contains("header"))
         root["header"] = style["header"];
     if (root.contains("borders")) {
@@ -195,36 +213,105 @@ void Properties::followStyle(const Obj &style) {
     }
 }
 
-QTextTableFormat Properties::frame(QTextTableFormat format) const {
+QTextTableFormat Properties::frame(QTextTableFormat format, const Obj &page) const {
     auto data = value();
     if (data.isEmpty())
         return format;
+    auto layout = format.property(Layout).toJsonObject();
+    const auto previous = format.property(Property).toJsonObject();
+    const bool imported = !layout.isEmpty();
+    if (imported && !previous.isEmpty()) {
+        // Keep preferred Word widths through unrelated edits, but let a
+        // new width or an explicit AutoFit command replace that preference.
+        if (previous.value("widths_cm") != root.value("widths_cm") ||
+            previous.value("autofit") != root.value("autofit")) {
+            layout.remove("width_cm");
+            layout.remove("percent");
+            layout["use_grid"] = false;
+        }
+        if (previous.value("header") != root.value("header"))
+            layout.remove("headers");
+        format.setProperty(Layout, layout);
+    }
     format.setProperty(Property, data);
     if (root.contains("align")) {
         auto align = root["align"].toString();
         format.setAlignment(align == "center" ? Qt::AlignHCenter : align == "right" ? Qt::AlignRight : Qt::AlignLeft);
+        if (imported) {
+            double indent = align == "left" ? layout.value("tblInd").toDouble() : 0.;
+            format.setLeftMargin(indent * pixelsPerCm);
+            const auto spacing = layout.value("tblCellSpacing").toDouble() * pixelsPerCm;
+            format.setCellSpacing(spacing);
+            format.setBorderCollapse(spacing == 0.);
+        }
     }
     if (root.contains("header"))
-        format.setHeaderRowCount(root["header"].toBool() ? 1 : 0);
-    if (root["autofit"].toBool()) {
+        format.setHeaderRowCount(root["header"].toBool() ? qMax(1, layout.value("headers").toInt()) : 0);
+    // tblLayout=autofit still has a preferred grid in Word. VariableLength
+    // alone collapses a wide table containing short labels to just the text.
+    const bool useGrid = imported && layout.value("use_grid").toBool(true);
+    const auto margins = page.value("margins_mm").toObject();
+    double right = margins.value("right").toDouble(20.) * pixelsPerCm / 10.;
+    double available = qMax(1., qRound(paperSize(page).width() * pixelsPerCm / 10.) -
+                                   margins.value("left").toDouble(20.) * pixelsPerCm / 10. - right - 2.);
+    const bool centered = format.alignment() & Qt::AlignHCenter;
+    const bool trailing = format.alignment() & Qt::AlignRight;
+    if (!imported || centered || trailing)
+        format.setLeftMargin(0.);
+    format.setRightMargin(0.);
+    const auto preferred = layout.value("width_cm").toDouble();
+    const auto percent = layout.value("percent").toDouble();
+    const auto widths = root["widths_cm"].toArray();
+    double total = 0;
+    int missing = 0;
+    for (const auto &width : widths)
+        if (width.toDouble() > 0)
+            total += width.toDouble();
+        else
+            ++missing;
+    if (missing && total > 0.) {
+        double each = preferred > total ? (preferred - total) / missing : total / (widths.size() - missing);
+        total += missing * each;
+    }
+    if (root["autofit"].toBool() && !useGrid) {
         format.clearColumnWidthConstraints();
         format.setWidth(QTextLength(QTextLength::VariableLength, 0));
     } else {
-        auto widths = root["widths_cm"].toArray();
-        QVector<QTextLength> constraints;
-        double total = 0;
-        for (const auto &width : widths) {
-            if (!width.isDouble() || width.toDouble() <= 0.) {
-                constraints.clear();
-                break;
-            }
-            auto pixels = qBound(.1, width.toDouble(), 55.) * pixelsPerCm;
-            constraints.append(QTextLength(QTextLength::FixedLength, pixels));
-            total += pixels;
+        double cm = preferred > 0 ? preferred : total;
+        if (percent > 0.)
+            cm = available * percent / 100. / pixelsPerCm;
+        if (root["autofit"].toBool() && useGrid && preferred <= 0.)
+            cm = qMin(cm, available / pixelsPerCm);
+        if (cm > 0. && (centered || trailing)) {
+            // Qt 5 normally aligns a narrow table to the page edge and
+            // ignores the right text margin. Use a frame spanning the text
+            // area and divide the spare space around its actual columns.
+            auto spare = qMax(0., available - cm * pixelsPerCm);
+            format.setLeftMargin(centered ? spare * .5 : spare);
+            format.setRightMargin(centered ? spare * .5 : 0.);
+            format.setWidth(QTextLength(QTextLength::PercentageLength, 100.));
+        } else if (cm > 0.) {
+            format.setWidth(QTextLength(QTextLength::FixedLength, qMax(1., cm * pixelsPerCm + format.leftMargin())));
+        } else if (root["autofit"].toBool()) {
+            format.setWidth(QTextLength(QTextLength::VariableLength, 0));
+        } else if (!imported && widths.isEmpty()) {
+            format.setWidth(QTextLength(QTextLength::PercentageLength, 100.));
         }
-        if (!constraints.isEmpty()) {
+        if (total > 0.) {
+            QVector<QTextLength> constraints;
+            double remaining = total;
+            for (const auto &width : widths)
+                remaining -= width.toDouble();
+            for (const auto &width : widths) {
+                double n = width.toDouble();
+                if (n <= 0.)
+                    n = remaining / qMax(1, missing);
+                if (percent > 0. || (root["autofit"].toBool() && useGrid))
+                    constraints.append(QTextLength(QTextLength::PercentageLength, n * 100. / total));
+                else
+                    constraints.append(QTextLength(QTextLength::FixedLength, cm * pixelsPerCm * n / total));
+            }
             format.setColumnWidthConstraints(constraints);
-            format.setWidth(QTextLength(QTextLength::FixedLength, total));
         }
     }
     // With collapsed borders Qt would otherwise draw a second, uniform
@@ -236,19 +323,49 @@ QTextTableFormat Properties::frame(QTextTableFormat format) const {
     return format;
 }
 
-Obj Properties::border(QString edge, int row, int column, QSize grid, const Obj &fallback) const {
-    const auto local = cells.value({row, column})["borders"].toObject();
-    if (local.contains(edge))
-        return local[edge].toObject();
-    if ((edge == "top" && row > 0) || (edge == "bottom" && row < grid.height() - 1))
-        edge = "inside_h";
-    if ((edge == "left" && column > 0) || (edge == "right" && column < grid.width() - 1))
-        edge = "inside_v";
+Obj Properties::border(QString edge, int row, int column, QSize grid, const Obj &fallback,
+                       QSize span, bool collapsed) const {
+    auto local = cells.value({row, column}).value("borders").toObject().value(edge).toObject();
+    int r = row, c = column;
+    QString other;
+    if (edge == "top") {
+        --r;
+        other = "bottom";
+    } else if (edge == "bottom") {
+        r += span.height();
+        other = "top";
+    } else if (edge == "left") {
+        --c;
+        other = "right";
+    } else {
+        c += span.width();
+        other = "left";
+    }
+    const bool inside = r >= 0 && c >= 0 && r < grid.height() && c < grid.width();
+    if (collapsed && inside) {
+        // A cell edge overrides the table grid on both sides. Resolve ties
+        // in a stable direction so adjacent cells cannot paint two colours.
+        auto adjacent = cells.value({r, c}).value("borders").toObject().value(other).toObject();
+        auto weight = [](const Obj &border) {
+            QString type = border.value("style").toString();
+            if (type == "none")
+                return 0.;
+            return (type == "double" ? 3. : 1.) * border.value("width_pt").toDouble(.75);
+        };
+        if (!adjacent.isEmpty() && (local.isEmpty() || weight(adjacent) > weight(local) ||
+            (weight(adjacent) == weight(local) && (r < row || c < column))))
+            local = adjacent;
+    }
+    if (!local.isEmpty())
+        return local;
+    if (inside)
+        edge = r == row ? "inside_v" : "inside_h";
     auto borders = root["borders"].toObject();
     return borders.contains(edge) ? borders[edge].toObject() : fallback;
 }
 
-QTextCharFormat Properties::cell(QTextCharFormat base, int row, int column, QSize grid, const Obj &fallback) const {
+QTextCharFormat Properties::cell(QTextCharFormat base, int row, int column, QSize grid, const Obj &fallback,
+                                 bool collapsed) const {
     const auto data = cells.value({row, column});
     auto format = base.toTableCellFormat();
     if (data.contains("fill")) {
@@ -262,13 +379,18 @@ QTextCharFormat Properties::cell(QTextCharFormat base, int row, int column, QSiz
                                     : valign == "bottom" ? QTextCharFormat::AlignBottom
                                                          : QTextCharFormat::AlignNormal);
     auto padding = merge(root["padding_cm"].toObject(), data["padding_cm"].toObject());
-    const double height = qBound(0., root["heights_cm"].toArray().at(row).toDouble(), 55.) * pixelsPerCm;
+    const QSize span(base.tableCellColumnSpan(), base.tableCellRowSpan());
+    const auto heights = root["heights_cm"].toArray();
+    double height = 0.;
+    for (int r = row; r < row + span.height(); ++r)
+        height += qBound(0., heights.at(r).toDouble(), 55.) * pixelsPerCm;
     if (height > 0 || !padding.isEmpty() || base.hasProperty(QTextFormat::TableCellTopPadding)) {
         auto space = [&](QString key) { return qBound(0., padding[key].toDouble(7. / pixelsPerCm), 5.) * pixelsPerCm; };
         double top = space("top"), bottom = space("bottom");
-        // Qt 5 has no row-height constraint. Use space around a normal line
-        // for its minimum and let additional content expand the row.
-        double extra = qMax(0., height - top - bottom - 19.);
+        // Qt 5 cannot constrain the row directly. Pad only the difference
+        // between its requested minimum and the natural paragraph heights.
+        const double natural = base.hasProperty(CellHeight) ? base.doubleProperty(CellHeight) : 19.;
+        double extra = qMax(0., height - top - bottom - natural);
         double above = valign == "bottom" ? extra : valign == "center" ? extra * .5 : 0.;
         format.setTopPadding(top + above);
         format.setBottomPadding(bottom + extra - above);
@@ -277,7 +399,7 @@ QTextCharFormat Properties::cell(QTextCharFormat base, int row, int column, QSiz
     }
     if (root.contains("borders") || data.contains("borders"))
         for (const auto &edge : sides)
-            side(format, edge, border(edge, row, column, grid, fallback));
+            side(format, edge, border(edge, row, column, grid, fallback, span, collapsed));
     return format;
 }
 
@@ -324,7 +446,7 @@ void Properties::update(QTextTable *table) const {
         return;
     auto action = table->firstCursorPosition();
     action.beginEditBlock();
-    auto next = frame(table->format());
+    auto next = frame(table->format(), documentPage(table->document()));
     if (next != table->format())
         table->setFormat(next);
     QSize grid(table->columns(), table->rows());
@@ -332,13 +454,29 @@ void Properties::update(QTextTable *table) const {
     for (int r = 0; r < grid.height(); ++r) {
         for (int c = 0; c < grid.width(); ++c) {
             auto target = table->cellAt(r, c);
+            if (target.row() != r || target.column() != c)
+                continue;
             auto before = target.format();
-            auto after = cell(before, r, c, grid, fallback);
+            auto after = cell(before, r, c, grid, fallback, next.borderCollapse());
             if (before != after)
                 target.setFormat(after);
         }
     }
     action.endEditBlock();
+}
+
+void reflow(QTextDocument *document) {
+    auto root = document->rootFrame();
+    const auto page = documentPage(document);
+    for (auto it = root->begin(); !it.atEnd(); ++it) {
+        auto table = qobject_cast<QTextTable *>(it.currentFrame());
+        if (!table)
+            continue;
+        auto before = table->format();
+        auto after = Properties(before).frame(before, page);
+        if (before != after)
+            table->setFormat(after);
+    }
 }
 
 Obj propertiesPatch(int index, const Obj &value) {
@@ -423,6 +561,9 @@ QPointF cellOrigin(QTextTable *table, int row, int column) {
 QRectF tableRect(QTextTable *table) {
     // Qt 5 reports a table frame origin inside the first cell's padding.
     auto size = table->document()->documentLayout()->frameBoundingRect(table).size();
+    const auto format = table->format();
+    size.setWidth(qMax(1., size.width() - format.leftMargin() - format.rightMargin()));
+    size.setHeight(qMax(1., size.height() - format.topMargin() - format.bottomMargin()));
     return QRectF(cellOrigin(table, 0, 0), size);
 }
 
@@ -431,18 +572,41 @@ QVector<double> columnWidths(QTextTable *table) {
     auto list = model.root.value("widths_cm").toArray();
     const auto bounds = tableRect(table);
     const int count = table->columns();
+    const auto constraints = table->format().columnWidthConstraints();
     QVector<double> result;
     for (int i = 0; i < count; ++i) {
         double value = list.at(i).toDouble();
-        if (value <= 0 || model.root.value("autofit").toBool()) {
-            double next = i + 1 < count ? cellOrigin(table, 0, i + 1).x() : bounds.right();
-            value = (next - cellOrigin(table, 0, i).x()) / pixelsPerCm;
+        // The first row may be a single merged title. Use the actual
+        // grid ratios instead of measuring that same title repeatedly.
+        if (constraints.size() == count && constraints.at(i).type() == QTextLength::PercentageLength) {
+            value = constraints.at(i).value(bounds.width()) / pixelsPerCm;
+        } else if (value <= 0 || model.root.value("autofit").toBool()) {
+            for (int row = 0; row < table->rows(); ++row) {
+                auto cell = table->cellAt(row, i);
+                if (cell.columnSpan() > 1)
+                    continue;
+                double next = i + 1 < count ? cellOrigin(table, row, i + 1).x() : bounds.right();
+                value = (next - cellOrigin(table, row, i).x()) / pixelsPerCm;
+                break;
+            }
         }
         if (value <= 0)
             value = pageWidth(table) / count;
         result.append(qBound(.1, value, 55.));
     }
     return result;
+}
+
+double rowTop(QTextTable *table, int row) {
+    // Merged, vertically centred cells can begin halfway down the row.
+    // Prefer the uppermost block that actually starts in this row.
+    double y = std::numeric_limits<double>::max();
+    for (int i = 0; i < table->columns(); ++i) {
+        auto cell = table->cellAt(row, i);
+        if (cell.row() == row && cell.column() == i)
+            y = qMin(y, cellOrigin(table, row, i).y());
+    }
+    return y == std::numeric_limits<double>::max() ? cellOrigin(table, row, 0).y() : y;
 }
 
 QVector<double> rowHeights(QTextTable *table) {
@@ -453,8 +617,8 @@ QVector<double> rowHeights(QTextTable *table) {
     for (int row = 0; row < table->rows(); ++row) {
         double height = list.at(row).toDouble();
         if (height <= 0) {
-            double next = row + 1 < table->rows() ? cellOrigin(table, row + 1, 0).y() : bounds.bottom();
-            height = (next - cellOrigin(table, row, 0).y()) / pixelsPerCm;
+            double next = row + 1 < table->rows() ? rowTop(table, row + 1) : bounds.bottom();
+            height = (next - rowTop(table, row)) / pixelsPerCm;
         }
         result.append(qBound(.1, height, 55.));
     }

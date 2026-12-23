@@ -1,6 +1,7 @@
 //! Targeted text and formatting edits against the imported package. Never serialize the projected
 //! model back to disk: producer extensions and relationship IDs can be lost.
 mod comments;
+mod equation;
 mod fields;
 mod format;
 mod links;
@@ -48,6 +49,7 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
     matches!(
         edit,
         Edit::PatchPageSetup { .. }
+            | Edit::PatchParagraphLayout { .. }
             | Edit::PatchStory { .. }
             | Edit::PatchText { .. }
             | Edit::PatchCell { .. }
@@ -57,9 +59,21 @@ pub(crate) fn is_patch(edit: &Edit) -> bool {
             | Edit::PatchTableProperties { .. }
             | Edit::PatchPictureSize { .. }
             | Edit::PatchPictureMove { .. }
+            | Edit::PatchEquation { .. }
             | Edit::PatchLink { .. }
             | Edit::PatchComment { .. }
     )
+}
+
+#[derive(Default)]
+struct BlockLayouts<'a> {
+    tables: HashMap<usize, &'a TableProperties>,
+    paragraphs: HashMap<usize, &'a super::ParagraphLayout>,
+}
+impl BlockLayouts<'_> {
+    fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.paragraphs.is_empty()
+    }
 }
 
 pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<Vec<u8>> {
@@ -67,8 +81,9 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     let mut page_setup = None;
     let mut formatting = HashMap::new();
     let mut styles = HashMap::new();
-    let mut layouts = HashMap::new();
+    let mut layouts = BlockLayouts::default();
     let mut pictures = resize::Pictures::new();
+    let mut equations = equation::Changes::new();
     let mut moves = 0;
     let mut links = false;
     let mut comments = false;
@@ -76,6 +91,30 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
     let mut size = 0;
     for edit in edits {
         let (target, from, text, fragments) = match edit {
+            Edit::PatchParagraphLayout { paragraph, layout } => {
+                if layouts.paragraphs.insert(*paragraph, layout).is_some() {
+                    return Err(invalid("duplicate paragraph layout target"));
+                }
+                continue;
+            }
+            Edit::PatchEquation {
+                paragraph,
+                index,
+                from_mathml,
+                latex,
+            } => {
+                if from_mathml.is_empty()
+                    || from_mathml.len() > 128 << 10
+                    || equations
+                        .entry(*paragraph)
+                        .or_default()
+                        .insert(*index, (from_mathml, latex))
+                        .is_some()
+                {
+                    return Err(invalid("duplicate or invalid equation patch"));
+                }
+                continue;
+            }
             Edit::PatchPictureMove {
                 paragraph,
                 offset,
@@ -128,7 +167,7 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
                 continue;
             }
             Edit::PatchTableProperties { table, properties } => {
-                if layouts.insert(*table, properties.as_ref()).is_some() {
+                if layouts.tables.insert(*table, properties.as_ref()).is_some() {
                     return Err(invalid("duplicate table property patch"));
                 }
                 continue;
@@ -247,8 +286,15 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
             pending,
             HashMap::new(),
             pictures,
-            HashMap::new(),
+            BlockLayouts::default(),
             page_setup,
+        )?);
+    }
+    if !equations.is_empty() {
+        edited = Some(equation::apply(
+            edited.as_deref().unwrap_or(bytes),
+            strict,
+            equations,
         )?);
     }
     if !formatting.is_empty() || !styles.is_empty() {
@@ -258,7 +304,7 @@ pub(crate) fn patch_text(bytes: &[u8], strict: bool, edits: &[Edit]) -> Result<V
             formatting,
             styles,
             HashMap::new(),
-            HashMap::new(),
+            BlockLayouts::default(),
             None,
         )?);
     }
@@ -300,7 +346,7 @@ fn patch(
     mut pending: HashMap<Target, Change<'_>>,
     mut styles: HashMap<usize, &TableStyle>,
     mut pictures: resize::Pictures,
-    mut layouts: HashMap<usize, &TableProperties>,
+    mut layouts: BlockLayouts<'_>,
     page_setup: Option<&super::pages::Setup>,
 ) -> Result<Vec<u8>> {
     let mut rows = HashSet::new();
@@ -350,6 +396,13 @@ fn patch(
             break;
         }
         if block.has_tag_name((ns, "p")) {
+            if let Some(layout) = layouts.paragraphs.remove(&paragraph) {
+                let item = format::layout(&xml, ns, block, layout)?;
+                budget = budget
+                    .checked_sub(item.1.len())
+                    .ok_or_else(|| invalid("Word layout exceeds XML limit"))?;
+                patches.push(item);
+            }
             if let Some(requests) = pictures.remove(&paragraph) {
                 resize::apply(ns, paragraph, block, &requests, &mut patches, &mut moved)?;
             }
@@ -358,7 +411,7 @@ fn patch(
             }
             paragraph += 1;
         } else if block.has_tag_name((ns, "tbl")) {
-            if let Some(layout) = layouts.remove(&table) {
+            if let Some(layout) = layouts.tables.remove(&table) {
                 tables::properties::apply(&xml, ns, block, layout, &mut patches, &mut budget)?;
             }
             if let Some(style) = styles.remove(&table) {
@@ -510,7 +563,19 @@ fn update(
     let fields = fields::ranges(ns, p)?;
     let mut nodes = Vec::new();
     let mut actual = String::new();
+    let mut math_end = 0;
     for n in p.descendants().filter(Node::is_element) {
+        // Embedded w:r, w:t and legacy symbols are equation content, not
+        // text runs addressed by the surrounding paragraph's offsets.
+        if n.range().start < math_end {
+            continue;
+        }
+        if n.has_tag_name((namespaces::MATH.1, "oMath"))
+            || n.has_tag_name((namespaces::MATH.0, "oMath"))
+        {
+            math_end = n.range().end;
+            continue;
+        }
         if n.tag_name().namespace() != Some(ns) {
             continue;
         }

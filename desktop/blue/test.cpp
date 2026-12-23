@@ -10,6 +10,9 @@
     } while (false)
 
 #include "text_tools_test.h"
+#include "tableimport_test.h"
+#include "equation_test.h"
+#include "layout_test.h"
 class BlueTest {
     static QByteArray pictureSample(const QString &path) {
         QImage tile(4, 3, QImage::Format_RGB32);
@@ -1035,6 +1038,7 @@ public:
     static void run(Blue &win, const QString &examples) {
         QTemporaryDir tmp;
         REQUIRE(tmp.isValid());
+        checkOfficeMath(tmp);
         // An unexpected modal should fail immediately, including its message
         // in the CI log, instead of timing out during a save.
         bool allowSimplified = false;
@@ -1055,6 +1059,8 @@ public:
         win.resize(1240, 820);
         checkRibbonGeometry(win);
         checkTemplate(win);
+        LayoutTest::run(win,tmp);
+        blueTableTests::run(win, win.edit->document(), tmp);
         checkTableProperties(win, tmp);
         BlueTextToolsTest::run(win,tmp);
         win.activateWindow();
@@ -1748,6 +1754,9 @@ int main(int argc, char **argv) {
     QTemporaryDir settings;
     REQUIRE(settings.isValid());
     qputenv("XDG_CONFIG_HOME", settings.path().toUtf8());
+    // Match the document's 96 dpi coordinates in the offscreen plugin,
+    // whose default logical font resolution can otherwise be 100 dpi.
+    qputenv("QT_FONT_DPI", "96");
     QApplication app(argc, argv);
     configureApp(app, "Blue");
     Blue window;

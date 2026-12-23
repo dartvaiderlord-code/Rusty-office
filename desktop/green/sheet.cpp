@@ -67,12 +67,14 @@ QString worksheetPath(const Package &zip, const QString &sheet) {
 
 // Keep a direct style separate from conditional paint overrides.
 static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colors,
-                               QVector<Borders::Cell> &borders) {
+                               QVector<Borders::Cell> &borders, QSet<int> &explicitInk) {
     QVector<Obj> fonts, styles;
     QVector<Borders::Cell> definitions;
     QVector<int> baseBorders;
     bool hasLines = false;
     borders.clear();
+    explicitInk.clear();
+    QSet<int> coloredFonts;
     QVector<QString> fills;
     QHash<int, QString> numberFormats;
     QXmlStreamReader reader(xml);
@@ -112,8 +114,11 @@ static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colo
                 font["family"] = attrs.value("val").toString();
             if (name == "sz")
                 font["points"] = attrs.value("val").toDouble();
-            if (name == "color" && color.size() == 6)
+            if (name == "color" && color.size() == 6) {
                 font["color"] = color;
+                if (attrs.hasAttribute("rgb") || attrs.hasAttribute("indexed"))
+                    coloredFonts.insert(fonts.size() - 1);
+            }
         } else if (section == "fills") {
             if (name == "fill")
                 fills.push_back(QString());
@@ -133,7 +138,10 @@ static QVector<Obj> cellStyles(const QByteArray &xml, const WorkbookColors &colo
                 borders.append(lines);
                 for (auto line : lines)
                     hasLines |= bool(line);
-                Obj fmt = fonts.value(attrs.value("fontId").toInt());
+                const int fontId = attrs.value("fontId").toInt();
+                Obj fmt = fonts.value(fontId);
+                if (fontId > 0 && coloredFonts.contains(fontId))
+                    explicitInk.insert(styles.size());
                 auto fill = fills.value(attrs.value("fillId").toInt());
                 if (!fill.isEmpty())
                     fmt["fill"] = fill;
@@ -175,7 +183,8 @@ void Sheet::read(Engine &engine, const QString &sheet) {
     }
     const WorkbookColors palette(theme);
     styleDigest = QString::fromLatin1(QCryptographicHash::hash(styles, QCryptographicHash::Sha256).toHex());
-    formats = cellStyles(styles, palette, borders);
+    formats = cellStyles(styles, palette, borders, explicitInk);
+    tables.read(layout["tables"].toArray(), styles, palette, layout["rows"].toArray());
     ids.clear();
     rowStyles.clear();
     columnStyles.clear();
@@ -319,7 +328,7 @@ QVariant Cells::headerData(int section, Qt::Orientation orientation, int role) c
 QVariant Cells::data(const QModelIndex &idx, int role) const {
     if (!idx.isValid())
         return {};
-    auto fmt = sheet.format(idx.row(), idx.column());
+    auto fmt = sheet.displayedFormat(idx.row(), idx.column());
     if (!sheet.conditions.empty() &&
         (role == Qt::FontRole || role == Qt::ForegroundRole || role == Qt::BackgroundRole ||
          role == Qt::DisplayRole)) {
@@ -390,7 +399,7 @@ QFont Cells::displayFont(const Obj &fmt, int zoom) {
     return font;
 }
 QJsonValue Cells::inputValue(const QModelIndex &idx, const QString &text) const {
-    const auto style = sheet.format(idx.row(), idx.column());
+    const auto style = sheet.displayedFormat(idx.row(), idx.column());
     auto parsed = NumberFormat::parseInput(text, style, sheet.layout["date1904"].toBool());
     if (parsed.isUndefined()) {
         if (style["number_format"].toInt() == 49 && !text.isEmpty())
@@ -417,7 +426,7 @@ void Cells::invalidate() {
 
 // One rectangular HTML table. Only direct formatting is mapped. A string
 // beginning with '=' in HTML never becomes an executable formula.
-Obj htmlCells(const QString &html, bool textOnly) {
+Obj htmlCells(const QString &html, bool textOnly, bool omitFormatting) {
     if (!html.contains("<table", Qt::CaseInsensitive))
         return {};
     ClipboardDocument document;
@@ -451,6 +460,8 @@ Obj htmlCells(const QString &html, bool textOnly) {
             if (!plain.isEmpty() && (textOnly || value.isObject() || value.isString()))
                 value = plain;
             row.append(value);
+            if (omitFormatting)
+                continue;
             Obj style{{"bold", font.fontWeight() >= QFont::Bold},
                       {"italic", font.fontItalic()},
                       {"underline", font.fontUnderline()},
@@ -486,5 +497,7 @@ Obj htmlCells(const QString &html, bool textOnly) {
         values.append(row);
         ids.append(formats);
     }
+    if (omitFormatting)
+        return {{"values", values}};
     return {{"values", values}, {"formatting", Obj{{"ids", ids}, {"digest", "html"}, {"palette", palette}}}};
 }

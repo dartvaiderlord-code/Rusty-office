@@ -214,6 +214,14 @@ class ParagraphRuler : public QWidget {
         edit->setFocus();
         update();
     }
+    bool event(QEvent *e) override {
+        if (e->type() == QEvent::ShortcutOverride && drag != None &&
+            static_cast<QKeyEvent *>(e)->key() == Qt::Key_Escape) {
+            e->accept();
+            return true;
+        }
+        return QWidget::event(e);
+    }
     void keyPressEvent(QKeyEvent *e) override {
         if (e->key() == Qt::Key_Escape && drag != None) {
             drag = None;

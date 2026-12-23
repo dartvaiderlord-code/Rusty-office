@@ -25,6 +25,10 @@ pub(crate) const PICTURE: (&str, &str) = (
     "http://purl.oclc.org/ooxml/drawingml/picture",
     "http://schemas.openxmlformats.org/drawingml/2006/picture",
 );
+pub(crate) const MATH: (&str, &str) = (
+    "http://purl.oclc.org/ooxml/officeDocument/math",
+    "http://schemas.openxmlformats.org/officeDocument/2006/math",
+);
 pub(crate) const SHEET: (&str, &str) = (
     "http://purl.oclc.org/ooxml/spreadsheetml/main",
     "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -73,7 +77,7 @@ pub(crate) fn map(
                     } else if declaration
                         && !reverse
                         && strict == WORD.0
-                        && let Some(pair) = [WP, DRAWING, PICTURE]
+                        && let Some(pair) = [WP, DRAWING, PICTURE, MATH]
                             .into_iter()
                             .find(|(uri, _)| *uri == value)
                     {

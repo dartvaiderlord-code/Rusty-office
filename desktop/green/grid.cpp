@@ -517,7 +517,7 @@ bool Grid::showValidationList() {
 
 void Grid::paintBorders(QPainter &p) {
     const auto cells = dynamic_cast<const Cells *>(model());
-    if (!cells || cells->sheet.borders.isEmpty())
+    if (!cells || (cells->sheet.borders.isEmpty() && cells->sheet.tables.empty()))
         return;
     auto visible = [this](QHeaderView *header, int limit) {
         QVector<Borders::Section> result;

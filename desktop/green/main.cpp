@@ -94,7 +94,17 @@ class Green : public OfficeWindow {
             throw QString("Для этой команды выберите один прямоугольный диапазон.");
         return parts.isEmpty() ? QItemSelectionRange(grid->currentIndex()) : parts.first();
     }
-    Obj filterInfo() const { return cells->sheet.layout["auto_filter"].toObject(); }
+    const ExcelTables::Table *filterTable() const {
+        const auto &objects = cells->sheet.tables.objects;
+        return objects.size() == 1 && !cells->sheet.layout["auto_filter"].isObject() &&
+                       objects.first().info["auto_filter"].isObject()
+                   ? &objects.first() : nullptr;
+    }
+    Obj filterInfo() const {
+        if (auto table = filterTable())
+            return table->info["auto_filter"].toObject();
+        return cells->sheet.layout["auto_filter"].toObject();
+    }
     void updateFilters() {
         auto filter = filterInfo();
         grid->filterArea = {};
@@ -109,15 +119,24 @@ class Green : public OfficeWindow {
             grid->filteredColumns.insert(v.toObject()["column"].toInt() - 1);
         const bool available = !cells->locked && (filter.isEmpty() || filter["supported"].toBool());
         const bool active = !grid->filteredColumns.isEmpty();
+        const bool structured = !cells->sheet.tables.empty() || cells->sheet.layout["tables"].isNull();
+        const bool uncertain = cells->sheet.layout["tables"].isNull() ||
+                               (grid->filterArea.isValid() && !filter["supported"].toBool());
+        if (structured && !available)
+            grid->filterArea = {};
         // The core leaves advanced Excel rules opaque. Keep any hidden
         // records in that range out of destructive selection commands too.
-        filterMasksRows = active || (grid->filterArea.isValid() && !filter["supported"].toBool());
-        toggleFilters->setChecked(!filter.isEmpty());
-        toggleFilters->setEnabled(available);
+        filterMasksRows = active || uncertain;
+        for (const auto &table : cells->sheet.tables.objects)
+            filterMasksRows |= table.info["filtered"].toBool();
+        toggleFilters->setChecked(!filter.isEmpty() && (!structured || available));
+        toggleFilters->setEnabled(available && !structured);
         chooseValues->setEnabled(available && grid->filterArea.isValid());
         resetFilters->setEnabled(available && active);
         repeatFilters->setEnabled(available && active);
-        toggleFilters->setToolTip(!filter.isEmpty() && !filter["supported"].toBool()
+        toggleFilters->setToolTip(structured
+            ? "Фильтры объектов Excel хранятся в таблицах. Для доступных фильтров используйте стрелки в заголовках."
+            : !filter.isEmpty() && !filter["supported"].toBool()
             ? "Книга содержит сложный фильтр. Его параметры можно изменить в Excel."
             : "Включить или снять фильтр (Ctrl+Shift+L)");
     }
@@ -134,7 +153,13 @@ class Green : public OfficeWindow {
                 throw QString("Уменьшите диапазон фильтра или число условий. Предел — 100 000 строк и миллион сравнений.");
             range = address(area.top(), area.left()) + ":" + address(area.bottom(), area.right());
         }
-        layoutCommand({{"action", "auto_filter"}, {"range", range}, {"filters", criteria}});
+        if (auto table = filterTable()) {
+            if (area != grid->filterArea || !area.isValid())
+                throw QString("Диапазон фильтра задан таблицей Excel.");
+            layoutCommand({{"action", "table_filter"}, {"name", table->name()},
+                           {"range", table->info["range"]}, {"filters", criteria}});
+        } else
+            layoutCommand({{"action", "auto_filter"}, {"range", range}, {"filters", criteria}});
         if (!area.isValid()) {
             message("Фильтр снят");
             return;
@@ -155,6 +180,10 @@ class Green : public OfficeWindow {
         message(QString("Видно строк — %1 из %2").arg(visible).arg(area.height() - 1));
     }
     void toggleFilter() {
+        if (!cells->sheet.tables.empty() || cells->sheet.layout["tables"].isNull()) {
+            message("Используйте стрелку в заголовке таблицы Excel для доступных фильтров.");
+            return;
+        }
         // Checkable buttons toggle before invoking the command. Restore the
         // persisted state first so cancellation or a failed edit is harmless.
         toggleFilters->setChecked(!filterInfo().isEmpty());
@@ -282,6 +311,13 @@ class Green : public OfficeWindow {
                        : partial     ? "Расчёт неполный — проверьте формулы"
                                      : info["format"].toString("xlsx").toUpper());
     }
+    static QString firstWorksheet(const Obj &details) {
+        const auto charts = details["chart_sheets"].toArray();
+        for (const auto name : details["sheets"].toArray())
+            if (!charts.contains(name))
+                return name.toString();
+        throw QString("Нет доступных листов с ячейками.");
+    }
     void updateTabs() {
         QSignalBlocker guard(sheets);
         while (sheets->count())
@@ -290,6 +326,10 @@ class Green : public OfficeWindow {
             auto name = sheet.toString();
             int idx = sheets->addTab(QString(name).replace("&", "&&"));
             sheets->setTabData(idx, name);
+            if (info["chart_sheets"].toArray().contains(name)) {
+                sheets->setTabIcon(idx, glyph("green-chart"));
+                sheets->setTabToolTip(idx, "Открыть лист диаграммы в отдельном окне");
+            }
             if (name == cells->sheet.name)
                 sheets->setCurrentIndex(idx);
         }
@@ -391,10 +431,7 @@ class Green : public OfficeWindow {
         worker.run([&](Engine &e) {
             Engine next;
             details = next.open(name, "xlsx", asTemplate);
-            auto list = details["sheets"].toArray();
-            if (list.isEmpty())
-                throw QString("Нет доступных листов.");
-            sheet.read(next, list.first().toString());
+            sheet.read(next, firstWorksheet(details));
             e = std::move(next);
         });
         cancelBrush();
@@ -423,6 +460,24 @@ class Green : public OfficeWindow {
             updateTabs();
             return;
         }
+        if (info["chart_sheets"].toArray().contains(name)) {
+            // A chartsheet has no cell grid. Keep the underlying worksheet
+            // and its selection intact, including a pending formula draft.
+            {
+                const QSignalBlocker guard(sheets);
+                for (int i = 0; i < sheets->count(); ++i)
+                    if (sheets->tabData(i).toString() == cells->sheet.name) {
+                        sheets->setCurrentIndex(i);
+                        break;
+                    }
+            }
+            attempt([&] { SheetCharts::show(this, worker, name); });
+            if (formulaPending)
+                formula->setFocus();
+            else
+                grid->setFocus();
+            return;
+        }
         if (!attempt([&] {
                 Sheet sheet;
                 worker.run([&](Engine &e) { sheet.read(e, name); }, !formulaPending);
@@ -447,8 +502,8 @@ class Green : public OfficeWindow {
                             name = names.at(i).toString();
                             break;
                         }
-                if (!names.contains(name))
-                    name = names.first().toString();
+                if (!names.contains(name) || details["chart_sheets"].toArray().contains(name))
+                    name = firstWorksheet(details);
                 sheet.read(e, name);
             } catch (...) {
                 e.request({{"op", command["op"] == "undo" ? "redo" : "undo"}});
@@ -589,7 +644,16 @@ class Green : public OfficeWindow {
             location->setText(address(idx.row(), idx.column()));
         if (!formulaPending)
             formula->setText(idx.data(Qt::EditRole).toString());
-        auto fmt = cells->sheet.format(idx.row(), idx.column());
+        auto fmt = cells->sheet.displayedFormat(idx.row(), idx.column());
+        if (const auto table = cells->sheet.tables.at(idx.row(), idx.column())) {
+            QString hint = QString("Таблица Excel %1   ·   %2\nИзменить оформление — Ctrl+T")
+                               .arg(table->name(), table->info["range"].toString());
+            if (table->info["auto_filter"].isObject() &&
+                !table->info["auto_filter"].toObject()["supported"].toBool())
+                hint += "\nПараметры фильтра сохраняются в книге. Для изменения откройте её в Excel.";
+            location->setToolTip(hint.toHtmlEscaped().replace("\n", "<br>"));
+        } else
+            location->setToolTip("Ячейка, диапазон или имя таблицы Excel на листе (Ctrl+G)");
         bold->setChecked(fmt["bold"].toBool());
         italic->setChecked(fmt["italic"].toBool());
         underline->setChecked(fmt["underline"].toBool());
@@ -708,7 +772,13 @@ class Green : public OfficeWindow {
         }
     }
     void goTo() {
-        const auto parts = location->text().split(':');
+        QString destination = location->text().trimmed();
+        for (const auto &table : cells->sheet.tables.objects)
+            if (destination.compare(table.name(), Qt::CaseInsensitive) == 0) {
+                destination = table.info["range"].toString();
+                break;
+            }
+        const auto parts = destination.split(':');
         auto a = position(parts.first()), b = position(parts.last());
         if (a.x() < 0 || b.x() < 0 || parts.size() > 2) {
             message("Укажите ячейку или диапазон, например A1 или B2:D10");
@@ -981,8 +1051,18 @@ class Green : public OfficeWindow {
         extend(source, target);
     }
     bool hiddenByFilter(int row) const {
-        return filterMasksRows && row > grid->filterArea.top() &&
-               row <= grid->filterArea.bottom() && grid->isRowHidden(row);
+        if (!filterMasksRows || !grid->isRowHidden(row))
+            return false;
+        if (cells->sheet.layout["tables"].isNull() ||
+            (row > grid->filterArea.top() && row <= grid->filterArea.bottom()))
+            return true;
+        if (!grid->filterArea.isValid() && cells->sheet.layout["auto_filter"].isObject())
+            return true;
+        for (const auto &table : cells->sheet.tables.objects)
+            if (table.info["filtered"].toBool() && row > table.area.top() &&
+                row <= table.area.bottom() - int(table.totals()))
+                return true;
+        return false;
     }
     void copyVisible() {
         if (!commitPending())
@@ -1010,7 +1090,7 @@ class Green : public OfficeWindow {
                 auto value = original.at(c - area.left());
                 row.append(value);
                 if (value.isDouble())
-                    line << NumberFormat::display(value.toDouble(), cells->sheet.format(r, c),
+                    line << NumberFormat::display(value.toDouble(), cells->sheet.displayedFormat(r, c),
                                                   cells->sheet.layout["date1904"].toBool());
                 else if (value.isBool())
                     line << (value.toBool() ? "ИСТИНА" : "ЛОЖЬ");
@@ -1146,9 +1226,35 @@ class Green : public OfficeWindow {
         if (mode == "formulas")
             throw QString("Для переноса формул со сдвигом скопируйте ячейки в Green.");
         if (data->hasHtml() && mode != "input" && (mode != "values" || !data->hasText())) {
-            auto content = htmlCells(data->html(), mode == "values");
+            const auto html = data->html();
+            // Word exports paragraph and document defaults as cell styles.
+            // Keep the destination workbook's formats unless the user asks
+            // for source formatting. QRichText covers tables copied in Blue.
+            static const QRegularExpression wordMarkup(
+                R"(<[^<>]*(?:urn:schemas-microsoft-com:office:word|Microsoft\s+Word|Mso(?:Normal|Table)|Word\.Document|qrichtext|LibreOffice[^<>]+Writer))",
+                QRegularExpression::CaseInsensitiveOption);
+            static const QRegularExpression sheetMarkup(
+                R"(<[^<>]*(?:urn:schemas-microsoft-com:office:excel|Microsoft\s+Excel|Excel\.Sheet|LibreOffice[^<>]+Calc))",
+                QRegularExpression::CaseInsensitiveOption);
+            const auto prefix = html.left(65536);
+            const bool fromWord = wordMarkup.match(prefix).hasMatch() && !sheetMarkup.match(prefix).hasMatch();
+            const bool keepTarget = mode.isEmpty() &&
+                                    (fromWord || cells->sheet.tables.at(area.top(), area.left()) ||
+                                     cells->sheet.layout["tables"].isNull());
+            auto content = htmlCells(html, mode == "values", keepTarget || mode == "values");
+            if (keepTarget)
+                mode = "values";
             if (!content.isEmpty()) {
-                requireVisibleRows(area.top(), content["values"].toArray().size());
+                const auto rows = content["values"].toArray();
+                requireVisibleRows(area.top(), rows.size());
+                if (mode.isEmpty()) {
+                    const QRect destination(area.left(), area.top(), rows.first().toArray().size(), rows.size());
+                    for (const auto &table : cells->sheet.tables.objects)
+                        if (table.area.intersects(destination)) {
+                            mode = "values";
+                            break;
+                        }
+                }
                 change({{"op", "paste_range"},
                         {"sheet", cells->sheet.name},
                         {"at", at},
@@ -1246,6 +1352,7 @@ public:
     friend class GreenPictureTest;
     friend class GreenFunctionsTest;
     friend class GreenBordersTest;
+    friend class GreenExcelTableTest;
 };
 
 #include "sheet_actions.h"
@@ -1550,6 +1657,10 @@ void Green::gridSetup() {
                        [this] { attempt([this] { paste("values"); }); });
         pasteOptions(menu.addMenu("Специальная вставка"));
         menu.addSeparator();
+        if (cells->sheet.tables.at(index.row(), index.column()))
+            menu.addAction(glyph("table-2"), "Оформление таблицы Excel…\tCtrl+T", [this] {
+                attempt([this] { formatTable(); });
+            })->setEnabled(!cells->locked);
         menu.addAction(glyph("grid-2x2"), "Формат ячеек — Граница…\tCtrl+1", [this] {
             attempt([this] { editBorders(); });
         })->setEnabled(!cells->locked);
@@ -1661,7 +1772,7 @@ void Green::gridSetup() {
     connect(sheets, &QTabBar::currentChanged, this, [this](int i) { switchSheet(i); });
     connect(sheets, &QTabBar::tabBarDoubleClicked, this, [this](int i) {
         auto name = sheets->tabData(i).toString();
-        if (i >= 0)
+        if (i >= 0 && !info["chart_sheets"].toArray().contains(name))
             attempt([&] { promptRename(name); });
     });
     sheets->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -1671,8 +1782,11 @@ void Green::gridSetup() {
             return;
         const auto name = sheets->tabData(i).toString();
         QMenu menu(this);
-        menu.addAction(glyph("sheet"), "Переименовать…",
-                       [this, name] { attempt([&] { promptRename(name); }); });
+        if (info["chart_sheets"].toArray().contains(name))
+            menu.addAction(glyph("green-chart"), "Открыть диаграмму…", [this, i] { switchSheet(i); });
+        else
+            menu.addAction(glyph("sheet"), "Переименовать…",
+                           [this, name] { attempt([&] { promptRename(name); }); });
         menu.addAction(glyph("plus"), "Добавить лист…", [this] {
             attempt([this] {
                 if (commitPending())
@@ -1782,7 +1896,7 @@ void Green::tools() {
             if (id >= 0)
                 return style("number_format", id);
             auto idx = grid->currentIndex();
-            auto fmt = cells->sheet.format(idx.row(), idx.column());
+            auto fmt = cells->sheet.displayedFormat(idx.row(), idx.column());
             bool ok = false;
             auto code = QInputDialog::getText(this, "Числовой формат", "Код формата Excel",
                                               QLineEdit::Normal, fmt["number_format_code"].toString("#,##0.00"),
@@ -1950,7 +2064,7 @@ void Green::tools() {
     button(alignment, "align-right", "По правому краю", [this] { style("horizontal", "right"); });
     button(alignment, "strikethrough", "Зачёркнутый", [this] {
         auto area = selection();
-        style("strike", !cells->sheet.format(area.top(), area.left())["strike"].toBool());
+        style("strike", !cells->sheet.displayedFormat(area.top(), area.left())["strike"].toBool());
     });
     auto view = tab("Вид");
     viewGroup(view);

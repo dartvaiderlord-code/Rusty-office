@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the desktop RPM from this checkout and its tested Linux core archive.
 set -eu
-archive=Rusty-office-1.0.0-beta.2-linux-x86_64.tar.gz
+archive=Rusty-office-1.0.0-beta.3-linux-x86_64.tar.gz
 dir="$PWD/target/desktop-rpm"
 mkdir -p "$dir"/BUILD "$dir"/RPMS "$dir"/SOURCES "$dir"/SPECS "$dir"/SRPMS "$dir"/rpmdb
 stage=$(mktemp -d "$dir/tmp.XXXXXXXX")
