@@ -28,7 +28,7 @@ import base64, json, struct, sys
 png = Path(sys.argv[1]).read_bytes()
 width, height = struct.unpack(">II", png[16:24])
 print(json.dumps({"op":"edit_sheet_picture", "sheet":"Заказы", "picture":{
-    "action":"insert", "at":"F2", "width_px":480, "height_px":round(height*480/width),
+    "action":"insert", "at":"A7", "width_px":560, "height_px":round(height*560/width),
     "alt":"Оформление диапазона в Green по Ctrl+T", "png":base64.b64encode(png).decode("ascii")}}))
 PYTHON
 cd "$out"
