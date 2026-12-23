@@ -2,4 +2,7 @@
   <file alias="app.svg">rusty-office-blue.svg</file>
   <file alias="icons/blue-picture.svg">picture.svg</file>
   <file alias="icons/blue-link.svg">link.svg</file>
+  <file alias="icons/blue-painter.svg">painter.svg</file>
+  <file alias="icons/blue-indent.svg">indent.svg</file>
+  <file alias="icons/blue-outdent.svg">outdent.svg</file>
 </qresource></RCC>

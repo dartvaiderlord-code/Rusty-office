@@ -176,6 +176,10 @@ fn append(node: Node<'_, '_>, item: &str, count: Option<usize>) -> Result<String
     } else {
         source(node).to_owned()
     };
+    if tag.ends_with("/>") {
+        let name = tag[1..].split([' ', '\t', '\n', '\r', '/']).next().unwrap();
+        return Ok(format!("{}>{item}</{name}>", &tag[..tag.len() - 2]));
+    }
     let pos = tag
         .rfind("</")
         .ok_or_else(|| invalid("cannot append to compact empty container"))?;
@@ -315,49 +319,137 @@ fn freeze(xml: &str, root: Node<'_, '_>, rows: u32, columns: u32) -> Result<Stri
     splice(xml, vec![(view.range(), replacement)])
 }
 
-fn column_width(xml: &str, root: Node<'_, '_>, column: u32, width: f64) -> Result<String> {
-    if !(1..=super::COLS).contains(&column) || !(0.1..=255.).contains(&width) {
-        return Err(invalid("invalid column or width"));
+// A row may carry its own height without any cells. Do not materialize A1,
+// change the used range or renumber later rows in a sparse worksheet.
+fn row_height(xml: &str, root: Node<'_, '_>, row: u32, points: f64) -> Result<String> {
+    if !(1..=super::ROWS).contains(&row) || !(1.0..=409.).contains(&points) {
+        return Err(invalid("invalid row or height"));
     }
-    let tag =
-        format!("<col min=\"{column}\" max=\"{column}\" width=\"{width}\" customWidth=\"1\"/>");
-    if let Some(group) = child(root, "cols") {
-        for col in group.children().filter(|n| n.has_tag_name("col")) {
+    let data = require(root, "sheetData")?;
+    let mut previous = 0;
+    let mut target = None;
+    let mut insert = None;
+    for node in data.children().filter(Node::is_element) {
+        if !node.has_tag_name("row") || node.tag_name().namespace() != data.tag_name().namespace() {
+            return Err(invalid("unexpected element in sheetData"));
+        }
+        let index = autofilter::row_id(node)?;
+        if index <= previous {
+            return Err(invalid("expected distinct ascending rows"));
+        }
+        previous = index;
+        if index == row {
+            target = Some(node);
+        } else if index > row {
+            insert.get_or_insert(node.range().start);
+        }
+    }
+    if let Some(node) = target {
+        let tag = attributes(
+            node,
+            &[("ht", points.to_string()), ("customHeight", "1".into())],
+        )?;
+        return splice(xml, vec![(node.range(), tag)]);
+    }
+    if data.default_namespace() != data.tag_name().namespace() {
+        return Err(invalid("expected default worksheet namespace"));
+    }
+    let tag = format!(r#"<row r="{row}" ht="{points}" customHeight="1"/>"#);
+    if let Some(at) = insert {
+        return splice(xml, vec![(at..at, tag)]);
+    }
+    splice(xml, vec![(data.range(), append(data, &tag, None)?)])
+}
+
+// AutoFit can update a whole rectangle. Split each existing column span
+// once, carrying its style, visibility, outline and producer attributes.
+fn column_widths(xml: &str, root: Node<'_, '_>, changes: &[Change]) -> Result<String> {
+    let mut widths = std::collections::BTreeMap::new();
+    for change in changes {
+        let Change::ColumnWidth { column, width } = *change else {
+            return Err(invalid("expected column width"));
+        };
+        if !(1..=super::COLS).contains(&column) || !(0.1..=255.).contains(&width) {
+            return Err(invalid("invalid column or width"));
+        }
+        widths.insert(column, width);
+    }
+    let new_column =
+        |i, width| format!(r#"<col min="{i}" max="{i}" width="{width}" customWidth="1"/>"#);
+    let mut edits = Vec::new();
+    let mut last = 0;
+    let group = child(root, "cols");
+    if let Some(cols) = group {
+        if cols.default_namespace() != cols.tag_name().namespace() {
+            return Err(invalid("expected default worksheet namespace"));
+        }
+        for col in cols.children().filter(Node::is_element) {
+            if !col.has_tag_name("col") || col.tag_name().namespace() != cols.tag_name().namespace()
+            {
+                return Err(invalid("unexpected element in cols"));
+            }
             let index = |k: &str| {
                 col.attribute(k)
-                    .unwrap_or("")
-                    .parse::<u32>()
-                    .map_err(|_| invalid("invalid column span"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .ok_or_else(|| invalid("invalid column span"))
             };
             let (lo, hi) = (index("min")?, index("max")?);
-            if column < lo {
-                let pos = col.range().start;
-                return splice(xml, vec![(pos..pos, tag)]);
+            if lo <= last || hi < lo || hi > super::COLS {
+                return Err(invalid("expected distinct ascending column ranges"));
             }
-            if column <= hi {
-                let mut new = String::new();
-                if lo < column {
-                    new += &attributes(col, &[("max", (column - 1).to_string())])?;
+            last = hi;
+            while let Some((&i, &width)) = widths.first_key_value()
+                && i < lo
+            {
+                let at = col.range().start;
+                edits.push((at..at, new_column(i, width)));
+                widths.pop_first();
+            }
+            let mut start = lo;
+            let mut replacement = String::new();
+            let span =
+                |a: u32, b: u32| attributes(col, &[("min", a.to_string()), ("max", b.to_string())]);
+            while let Some((&i, &width)) = widths.first_key_value()
+                && i <= hi
+            {
+                if start < i {
+                    replacement += &span(start, i - 1)?;
                 }
-                new += &attributes(
+                replacement += &attributes(
                     col,
                     &[
-                        ("min", column.to_string()),
-                        ("max", column.to_string()),
+                        ("min", i.to_string()),
+                        ("max", i.to_string()),
                         ("width", width.to_string()),
                         ("customWidth", "1".into()),
                     ],
                 )?;
-                if column < hi {
-                    new += &attributes(col, &[("min", (column + 1).to_string())])?;
+                widths.pop_first();
+                start = i + 1;
+            }
+            if start != lo {
+                if start <= hi {
+                    replacement += &span(start, hi)?;
                 }
-                return splice(xml, vec![(col.range(), new)]);
+                edits.push((col.range(), replacement));
             }
         }
-        return splice(xml, vec![(group.range(), append(group, &tag, None)?)]);
     }
-    let at = require(root, "sheetData")?.range().start;
-    splice(xml, vec![(at..at, format!("<cols>{tag}</cols>"))])
+    if !widths.is_empty() {
+        let tail: String = widths.into_iter().map(|(i, w)| new_column(i, w)).collect();
+        if let Some(cols) = group {
+            if let Some(pos) = source(cols).rfind("</") {
+                let at = cols.range().start + pos;
+                edits.push((at..at, tail));
+            } else {
+                edits.push((cols.range(), append(cols, &tail, None)?));
+            }
+        } else {
+            let at = require(root, "sheetData")?.range().start;
+            edits.push((at..at, format!("<cols>{tail}</cols>")));
+        }
+    }
+    splice(xml, edits)
 }
 
 fn rgb(s: &str) -> Result<String> {
@@ -377,7 +469,10 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
         .ok_or_else(|| invalid("worksheet not found"))?;
     let mut xml = package::xml(&mut zip, &path, 32 << 20)?;
     let mut updates = HashMap::new();
-    for change in changes {
+    let mut pending = changes;
+    while let Some((change, rest)) = pending.split_first() {
+        let batch = pending;
+        pending = rest;
         let doc = Document::parse(&xml)?;
         let root = root(&doc)?;
         if child(root, "sheetProtection").is_some() {
@@ -398,22 +493,15 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
             Change::Freeze { rows, columns } => freeze(&xml, root, *rows, *columns)?,
             Change::Merge { range } => merge(&xml, root, Rect::parse(range)?, false)?,
             Change::Unmerge { range } => merge(&xml, root, Rect::parse(range)?, true)?,
-            Change::ColumnWidth { column, width } => column_width(&xml, root, *column, *width)?,
-            Change::RowHeight { row, points } => {
-                if !(1.0..=409.).contains(points) {
-                    return Err(invalid("invalid height"));
-                }
-                let r = row.to_string();
-                let node = require(root, "sheetData")?
-                    .children()
-                    .find(|c| c.has_tag_name("row") && c.attribute("r") == Some(&r))
-                    .ok_or_else(|| invalid("row not materialized"))?;
-                let tag = attributes(
-                    node,
-                    &[("ht", points.to_string()), ("customHeight", "1".into())],
-                )?;
-                splice(&xml, vec![(node.range(), tag)])?
+            Change::ColumnWidth { .. } => {
+                let count = batch
+                    .iter()
+                    .take_while(|c| matches!(c, Change::ColumnWidth { .. }))
+                    .count();
+                pending = &batch[count..];
+                column_widths(&xml, root, &batch[..count])?
             }
+            Change::RowHeight { row, points } => row_height(&xml, root, *row, *points)?,
             Change::Style { range, format } => {
                 let name = "xl/styles.xml";
                 let styles = match updates.remove(name) {

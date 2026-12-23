@@ -41,10 +41,18 @@ class Green : public OfficeWindow {
     QToolButton *toggleFilters, *chooseValues, *resetFilters, *repeatFilters;
     QLabel *recalcNotice = new QLabel("Пересчитайте книгу в Excel. Результаты формул, включая массивы и промежуточные итоги, могут отсутствовать или устареть.");
     QTimer stats;
+    QVector<QPair<QString, QString>> selectionStats;
+    QMenu *statisticsMenu();
     Obj info;
     QSet<int> customRows, customColumns;
     bool partial = false, filterMasksRows = false;
-    bool formulaPending = false;
+    bool formulaPending = false, filling = false;
+    QItemSelection formulaSelection;
+    void submitSelection();
+    void autoFit(int column = -1);
+    void saveSectionSize(bool row, int section, int before, int pixels);
+    void expandSelection(bool rows);
+    void requireFillArea(QRect area, QRect source = {}) const;
     QModelIndex formulaIndex;
     QString formulaSheet;
     struct ViewState {
@@ -601,6 +609,8 @@ class Green : public OfficeWindow {
         return ok;
     }
     void summarize() {
+        selectionStats.clear();
+        detail->setToolTip({});
         if (worker.busy()) {
             stats.start(200);
             return;
@@ -618,11 +628,13 @@ class Green : public OfficeWindow {
                             "Esc — отменить");
             return;
         }
+        selectionStats.append(qMakePair(QString("Ячеек"), QString::number(count)));
+        detail->setToolTip("Правая кнопка мыши — скопировать показатель выделения");
         if (count > 4096) {
             detail->setText(QString("Выделено ячеек   %1").arg(count));
             return;
         }
-        double sum = 0;
+        double sum = 0, smallest = 0, largest = 0;
         int n = 0;
         for (const auto &range : ranges)
             for (int r = range.top(); r <= range.bottom(); r++) {
@@ -631,9 +643,12 @@ class Green : public OfficeWindow {
                     continue;
                 }
                 for (int c = range.left(); c <= range.right(); c++) {
-                    auto v = cells->cell(r, c)["value"];
+                    const auto v = cells->cell(r, c).value("value");
                     if (v.isDouble()) {
-                        sum += v.toDouble();
+                        const double value = v.toDouble();
+                        smallest = n ? qMin(smallest, value) : value;
+                        largest = n ? qMax(largest, value) : value;
+                        sum += value;
                         ++n;
                     }
                 }
@@ -644,6 +659,19 @@ class Green : public OfficeWindow {
             text += QString("    •    Среднее   %1    •    Сумма   %2")
                         .arg(ru.toString(sum / n, 'g', 12), ru.toString(sum, 'g', 12));
         detail->setText(text);
+        // Keep the clipboard value usable as a numeric input, without thousands separators.
+        ru.setNumberOptions(QLocale::OmitGroupSeparator);
+        selectionStats[0].second = QString::number(count);
+        selectionStats.append(qMakePair(QString("Чисел"), QString::number(n)));
+        if (n) {
+            auto add = [&](QString name, double value) {
+                selectionStats.append(qMakePair(name, ru.toString(value, 'g', 15)));
+            };
+            add("Среднее", sum / n);
+            add("Сумма", sum);
+            add("Минимум", smallest);
+            add("Максимум", largest);
+        }
     }
     void goTo() {
         const auto parts = location->text().split(':');
@@ -804,6 +832,7 @@ class Green : public OfficeWindow {
         formula->setText("=" + fn + "(" + range + ")");
         formulaPending = true;
         formulaIndex = idx;
+        formulaSelection = grid->selectionModel()->selection();
         grid->updateFormula(true);
         formula->setFocus();
         formula->setSelection(fn.size() + 2, range.size());
@@ -873,17 +902,8 @@ class Green : public OfficeWindow {
     void extend(QRect source, QRect target) {
         if (cells->locked || formulaPending || !source.isValid() || !target.isValid())
             return;
-        if (qint64(target.width()) * target.height() > 100000 ||
-            qint64(source.width()) * source.height() > 100000)
-            throw QString("За один раз можно заполнить до 100 000 ячеек.");
-        requireVisibleRows(source.top(), source.height());
-        requireVisibleRows(target.top(), target.height());
         const auto all = source.united(target);
-        for (auto ref : cells->sheet.layout["merges"].toArray()) {
-            const auto parts = ref.toString().split(':');
-            if (parts.size() == 2 && all.intersects(QRect(position(parts.first()), position(parts.last()))))
-                throw QString("Перед заполнением разделите объединённые ячейки.");
-        }
+        requireFillArea(target, source);
         auto content = readBlock(source);
         content["fill"] = Obj{{"rows", target.height()}, {"columns", target.width()}};
         change({{"op", "paste_range"},
@@ -1167,9 +1187,11 @@ public:
     friend class GreenTest;
     friend class GreenSortTest;
     friend class GreenStructureTest;
+    friend class GreenQuickEditTest;
 };
 
 #include "sheet_actions.h"
+#include "quick_edit.h"
 
 // Do not retain consent past a single modal preview or export. Page requests
 // within the dialog share the PDF cached by the Rust rendering session.
@@ -1218,65 +1240,15 @@ void Green::savePdf(const QString &name) {
 void Green::previewWorkbook() {
     int total = 0;
     worker.run([&](Engine &e) { total = e.request({{"op", "pages"}}).toInt(); });
-    if (total < 1)
-        throw QString("В книге нет страниц для печати.");
-    QDialog dialog(this);
-    dialog.setWindowTitle("Предварительный просмотр книги");
-    dialog.resize(QSize(900, 800).boundedTo(screen()->availableGeometry().size()));
-    auto box = new QVBoxLayout(&dialog);
-    auto area = new QScrollArea;
-    auto page = new QLabel;
-    area->setWidget(page);
-    area->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
-    box->addWidget(area);
-    auto controls = row(nullptr, 8);
-    box->addLayout(controls);
-    auto prev = new QPushButton("Назад"), next = new QPushButton("Далее");
-    auto save = new QPushButton(glyph("file-down", accent), "Сохранить PDF…");
-    auto done = new QPushButton("Закрыть");
-    auto number = new QSpinBox;
-    number->setRange(1, total);
-    number->setKeyboardTracking(false);
-    controls->addWidget(prev);
-    controls->addWidget(number);
-    controls->addWidget(new QLabel(QString("из %1").arg(total)));
-    controls->addWidget(next);
-    controls->addStretch();
-    controls->addWidget(save);
-    controls->addWidget(done);
-    int current = 1;
-    auto loadPage = [&](int n) {
+    previewPages(total, [this](int n) {
         QByteArray png;
-        worker.run([&](Engine &e) { png = e.output("png", n - 1); });
-        QPixmap image;
-        if (!image.loadFromData(png, "PNG"))
-            throw QString("Не удалось прочитать изображение страницы.");
-        page->setPixmap(image.scaledToWidth(qMin(image.width(), qMax(1, dialog.width() - 52)),
-                                            Qt::SmoothTransformation));
-        page->adjustSize();
-        area->verticalScrollBar()->setValue(0);
-        prev->setEnabled(n > 1);
-        next->setEnabled(n < total);
-        current = n;
-    };
-    connect(number, QOverload<int>::of(&QSpinBox::valueChanged), &dialog, [&](int n) {
-        if (!attempt([&] { loadPage(n); })) {
-            QSignalBlocker guard(number);
-            number->setValue(current);
-        }
+        worker.run([&](Engine &e) { png = e.output("png", n); });
+        return png;
+    }, [this] {
+        QByteArray pdf;
+        worker.run([&](Engine &e) { pdf = e.output("pdf"); });
+        return pdf;
     });
-    connect(prev, &QPushButton::clicked, number, &QSpinBox::stepDown);
-    connect(next, &QPushButton::clicked, number, &QSpinBox::stepUp);
-    connect(done, &QPushButton::clicked, &dialog, &QDialog::accept);
-    connect(save, &QPushButton::clicked, &dialog, [this] {
-        attempt([this] {
-            auto name = destination("pdf");
-            if (!name.isEmpty())
-                savePdf(name);
-        });
-    });
-    loadPage(1);
-    dialog.exec();
 }
 
 void Green::searchBar() {
@@ -1354,11 +1326,20 @@ void Green::formulaBar() {
     fx->setStyleSheet("font: italic bold 18px 'Liberation Serif'; color:#107354; padding:0 7px;");
     line->addWidget(fx);
     formula->setPlaceholderText("Введите значение или формулу, например =СУММ(A1:A10)");
+    formula->setToolTip("Enter — ввести в ячейку, Ctrl+Enter — заполнить выделение, F4 — закрепить ссылку");
     line->addWidget(formula, 1);
+    for (int key : {Qt::Key_Return, Qt::Key_Enter}) {
+        for (QWidget *target : {static_cast<QWidget *>(grid), static_cast<QWidget *>(formula)}) {
+            auto fill = new QShortcut(QKeySequence(Qt::CTRL | key), target);
+            fill->setContext(Qt::WidgetWithChildrenShortcut);
+            connect(fill, &QShortcut::activated, this, [this] { submitSelection(); });
+        }
+    }
     connect(location, &QLineEdit::returnPressed, this, [this] { goTo(); });
     grid->bind(formula);
     grid->startFormula = [this](const QString &text) {
         formulaIndex = grid->currentIndex();
+        formulaSelection = grid->selectionModel()->selection();
         formulaPending = true;
         formula->setText(text);
         formula->setCursorPosition(text.size());
@@ -1367,8 +1348,10 @@ void Green::formulaBar() {
         stats.start(0);
     };
     connect(formula, &QLineEdit::textEdited, this, [this] {
-        if (!formulaPending)
+        if (!formulaPending) {
             formulaIndex = grid->currentIndex();
+            formulaSelection = grid->selectionModel()->selection();
+        }
         formulaPending = true;
         grid->updateFormula(true);
         stats.start(80);
@@ -1378,13 +1361,13 @@ void Green::formulaBar() {
             grid->setFocus();
     });
     connect(formula, &QLineEdit::editingFinished, this, [this] {
-        if (!formulaPending)
+        if (!formulaPending || filling)
             return;
         // A platform can move focus to the viewport just before the mouse
         // press. Give the picker a chance to restore focus before committing.
         if (formula->text().startsWith('=')) {
             QTimer::singleShot(0, this, [this] {
-                if (formulaPending && !worker.busy() && !formula->hasFocus() &&
+                if (formulaPending && !filling && !worker.busy() && !formula->hasFocus() &&
                     !QApplication::activeModalWidget())
                     submit();
             });
@@ -1423,10 +1406,17 @@ void Green::gridSetup() {
     grid->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed |
                           QAbstractItemView::AnyKeyPressed);
     grid->setModel(cells);
+    grid->resizeFinished = [this](bool row, int index, int before, int pixels) {
+        saveSectionSize(row, index, before, pixels);
+    };
     grid->horizontalHeader()->setResizeContentsPrecision(60);
     grid->verticalHeader()->setResizeContentsPrecision(16);
     headerMenu(grid->verticalHeader(), true);
     headerMenu(grid->horizontalHeader(), false);
+    connect(grid->horizontalHeader(), &QHeaderView::sectionHandleDoubleClicked, this, [this](int column) {
+        if (!formulaPending)
+            attempt([&] { autoFit(column); });
+    });
     grid->setContextMenuPolicy(Qt::CustomContextMenu);
     grid->filterRequested = [this](int column) {
         attempt([&] { columnFilter(column); });
@@ -1471,6 +1461,18 @@ void Green::gridSetup() {
         s->setContext(Qt::WidgetShortcut);
         connect(s, &QShortcut::activated, this, [this, fn] { attempt(fn); });
     };
+    key(QKeySequence("Ctrl+Space"), [this] { expandSelection(false); });
+    key(QKeySequence("Shift+Space"), [this] { expandSelection(true); });
+    key(QKeySequence(Qt::CTRL | Qt::Key_Semicolon), [this] {
+        if (grid->currentIndex().flags().testFlag(Qt::ItemIsEditable))
+            grid->startFormula(QDate::currentDate().toString("dd.MM.yyyy"));
+    });
+    auto timeDraft = [this] {
+        if (grid->currentIndex().flags().testFlag(Qt::ItemIsEditable))
+            grid->startFormula(QTime::currentTime().toString("HH:mm:ss"));
+    };
+    key(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Semicolon), timeDraft);
+    key(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Colon), timeDraft);
     key(QKeySequence("Ctrl++"), [this] { shiftShortcut(false); });
     key(QKeySequence("Ctrl+="), [this] { shiftShortcut(false); });
     key(QKeySequence("Ctrl+-"), [this] { shiftShortcut(true); });
@@ -1507,6 +1509,11 @@ void Green::gridSetup() {
     shortcut(QKeySequence("Shift+F11"), [this] {
         if (commitPending())
             addSheet();
+    });
+    detail->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(detail, &QWidget::customContextMenuRequested, this, [this](QPoint p) {
+        if (auto menu = statisticsMenu())
+            menu->popup(detail->mapToGlobal(p));
     });
     stats.setSingleShot(true);
     connect(&stats, &QTimer::timeout, this, [this] { summarize(); });
@@ -1556,7 +1563,7 @@ void Green::gridSetup() {
 }
 
 void Green::tools() {
-    fileAction("printer", "Предварительный просмотр…", QKeySequence::Print, [this] { printWorkbook(true); });
+    fileAction("printer", "Предварительный просмотр и печать…", QKeySequence::Print, [this] { printWorkbook(true); });
     fileAction("file-down", "Экспорт в PDF…", {}, [this] { printWorkbook(false); });
     auto home = tab("Главная");
     pasteOptions(clipboardGroup(home, [this] { paste(); }, [this] { copy(true); }, [this] { copy(); }));
@@ -1740,6 +1747,8 @@ void Green::tools() {
     auto dimensions = group(sheet, "Размеры в файле");
     line = row();
     dimensions->addLayout(line);
+    button(line, "columns-3", "Автоподбор", [this] { autoFit(); }, true)
+        ->setToolTip("Подобрать ширину выделенных столбцов по содержимому и сохранить в книге");
     button(
         line, "columns-3", "Ширина столбца",
         [this] {
@@ -1747,7 +1756,8 @@ void Green::tools() {
             bool ok = false;
             double width =
                 QInputDialog::getDouble(this, "Ширина столбца", "Символы",
-                                        grid->columnWidth(c) * 100. / percent() / 8., 1., 255., 1, &ok);
+                                        qBound(1., (grid->columnWidth(c) - 9.) * 100. / percent() / 8., 255.),
+                                        1., 255., 1, &ok);
             if (ok)
                 layoutCommand({{"action", "column_width"}, {"column", c + 1}, {"width", width}});
         },

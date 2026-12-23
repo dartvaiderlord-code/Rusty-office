@@ -53,3 +53,4 @@ QPushButton:default { background:@accent; color:white; }
 QToolButton#big::menu-button { background:#f3f6fa; border-left:1px solid #dce5ef; border-radius:3px; width:15px; }
 QToolButton#big::menu-button:hover {background:@tint;}
 QToolButton#big::menu-arrow { image:url(:/icons/chevron-down.svg); width:13px; height:13px; }
+QScrollArea#printCanvas, QScrollArea#printCanvas > QWidget > QWidget { background: #dce3ed; }

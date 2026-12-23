@@ -1,7 +1,52 @@
 #include "grid.h"
 #include <cmath>
 
+namespace {
+// Qt also emits sectionResized while applying zoom or loading a workbook.
+// Only sample signals raised by Qt's own left-button drag handling.
+class SheetHeader : public QHeaderView {
+    Grid *grid;
+    bool tracking = false;
+    int section = -1, before = 0, after = 0;
+
+    void mousePressEvent(QMouseEvent *event) override {
+        section = -1;
+        QHeaderView::mousePressEvent(event);
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        QScopedValueRollback<bool> drag(tracking, event->buttons().testFlag(Qt::LeftButton));
+        QHeaderView::mouseMoveEvent(event);
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        QHeaderView::mouseReleaseEvent(event);
+        const int index = section;
+        section = -1;
+        if (event->button() == Qt::LeftButton && index >= 0 && before != after && after > 0 &&
+            sectionSize(index) == after && grid->resizeFinished)
+            grid->resizeFinished(orientation() == Qt::Vertical, index, before, after);
+    }
+
+public:
+    SheetHeader(Qt::Orientation orientation, Grid *view) : QHeaderView(orientation, view), grid(view) {
+        setSectionsClickable(true);
+        setHighlightSections(true);
+        connect(this, &QHeaderView::sectionResized, this, [this](int index, int oldSize, int newSize) {
+            if (!tracking)
+                return;
+            if (section < 0) {
+                section = index;
+                before = oldSize;
+            }
+            if (section == index)
+                after = newSize;
+        });
+    }
+};
+}
+
 Grid::Grid() {
+    setHorizontalHeader(new SheetHeader(Qt::Horizontal, this));
+    setVerticalHeader(new SheetHeader(Qt::Vertical, this));
     setMouseTracking(true);
     listButton = new QToolButton(viewport());
     listButton->setObjectName("validationListButton");
