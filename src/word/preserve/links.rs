@@ -211,7 +211,7 @@ pub(super) fn splice(xml: &str, edits: Vec<Patch>, limit: usize) -> Result<Strin
     let mut pos = 0;
     for (range, replacement) in edits {
         if pos > range.start {
-            return Err(invalid("overlapping hyperlink changes"));
+            return Err(invalid("overlapping Word XML changes"));
         }
         result.push_str(&xml[pos..range.start]);
         result.push_str(&replacement);
@@ -219,7 +219,7 @@ pub(super) fn splice(xml: &str, edits: Vec<Patch>, limit: usize) -> Result<Strin
     }
     result.push_str(&xml[pos..]);
     if result.len() > limit {
-        return Err(invalid("Word hyperlink output too large"));
+        return Err(invalid("Word XML output too large"));
     }
     Document::parse(&result)?;
     Ok(result)

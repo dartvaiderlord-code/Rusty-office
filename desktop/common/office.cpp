@@ -47,7 +47,7 @@ void writeBytes(const QString &path, const QByteArray &data) {
 void configureApp(QApplication &app, const QString &edition) {
     app.setOrganizationName("Rusty Office");
     app.setApplicationName("Rusty Office " + edition);
-    app.setApplicationVersion("0.9.0-beta.1");
+    app.setApplicationVersion("0.9.0-beta.2");
     app.setDesktopFileName("rusty-office-" + edition.toLower());
     app.setWindowIcon(QIcon(":/app.svg"));
     app.setStyle("Fusion");
@@ -231,12 +231,22 @@ void OfficeWindow::start(QString file) {
         show("slicers", "Срезы и шкалы", "Сверьте состояние фильтров в Excel.");
         show("pivots", "Сводные таблицы", "Green обновляет только поддерживаемые отчёты, созданные здесь.");
         show("tables", "Таблицы Excel", "Структурные изменения листов могут быть недоступны.");
+        show("hidden_sheets", "Скрытые листы", "Проверьте содержимое скрытых листов перед отправкой книги.");
+        show("very_hidden_sheets", "Листы VeryHidden", "Такие листы не видны в обычном списке скрытых листов Excel.");
+        show("manual_calculation", "Ручной пересчёт", "Перед сравнением итогов пересчитайте книгу в Excel.");
+        show("iteration", "Итерационные вычисления", "Сверьте результат и точность расчёта циклических ссылок.");
+        show("incomplete_calculation", "Неполный пересчёт", "Некоторые результаты могут отсутствовать. Пересчитайте книгу в Excel.");
+        show("error_cells", "Ошибки в ячейках", "В файле сохранены значения ошибок. Проверьте формулы и ссылки.");
+        show("threaded_comment_parts", "Части с обсуждениями", "Проверьте ответы на комментарии в Excel.");
         show("special_formulas", "Особые формулы", "Сверьте пересчёт групповых формул, массивов и таблиц подстановки.");
         show("protected_sheets", "Защищённые листы", "Запись на защищённые листы ограничена.");
         show("conditional", "Условные форматы", "Некоторые правила и значки могут не отображаться.");
         show("validations", "Проверки данных", "Сверьте ограничения ввода и выпадающие списки.");
         show("charts", "Диаграммы", "Сверьте подписи, значения рядов и расположение объектов.");
         show("revisions", "Исправления", "Вложенные правки, перемещения и изменения стилей требуют проверки в Word.");
+        show("comments", "Ссылки на примечания", "Проверьте метки примечаний и ответы в Word.");
+        show("note_references", "Ссылки на сноски", "Сверьте нумерацию и размещение сносок после правок.");
+        show("story_references", "Ссылки на колонтитулы", "Один колонтитул может использоваться в нескольких разделах.");
         show("fields", "Поля Word", "Проверьте обновляемые значения и ссылки.");
         show("controls", "Поля формы", "Проверьте привязки и содержимое полей.");
         show("equations", "Уравнения", "Сверьте математические символы и положение формул.");
@@ -264,7 +274,7 @@ void OfficeWindow::start(QString file) {
         QMessageBox::about(this, qApp->applicationName(),
                            qApp->applicationName() + "\n" + qApp->applicationVersion() +
                                "\n\nЛокальный редактор " + extension.toUpper() +
-                               " для Альт.\nЯдро Rusty-office 0.9.0 beta 1 • Qt 5 • Значки Lucide\n\nСохраняйте "
+                               " для Альт.\nЯдро Rusty-office 0.9.0 beta 2 • Qt 5 • Значки Lucide\n\nСохраняйте "
                                "копии важных документов. Поддержка формата неполная.");
     });
     fileAction("x", "Закрыть", QKeySequence::Close, [this] { close(); });

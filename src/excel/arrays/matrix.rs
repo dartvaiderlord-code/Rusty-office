@@ -17,16 +17,73 @@ pub(super) enum Cached {
     Padding,
 }
 
+// Keep the dependency check and the evaluator on the same grammar. In
+// particular, the sign in an exponent must not be taken for subtraction.
+#[derive(Clone, Copy)]
+enum Operand {
+    Range(Rect),
+    Number(f64),
+}
+
+impl Operand {
+    fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if let Ok(range) = Rect::parse(s) {
+            return Some(Self::Range(range));
+        }
+        let number = s.parse::<f64>().ok()?;
+        (number.is_normal() || number == 0.0).then_some(Self::Number(number))
+    }
+
+    fn read(self, numbers: &Numbers, budget: &mut usize) -> Option<Matrix> {
+        match self {
+            Self::Number(value) => Some(vec![vec![value]]),
+            Self::Range(area) => read(area, numbers, budget),
+        }
+    }
+
+    fn independent(self, edits: &[Rect]) -> bool {
+        match self {
+            Self::Number(_) => true,
+            Self::Range(range) => edits.iter().all(|edit| !range.intersects(*edit)),
+        }
+    }
+}
+
+fn binary(text: &str) -> Option<(Operand, char, Operand)> {
+    // At most two signed numeric tokens, two exponent signs and an operator.
+    // Avoid repeatedly parsing prefixes of a long unsupported expression.
+    text.match_indices(['+', '-', '*', '/'])
+        .take(5)
+        .find_map(|(at, op)| {
+            let lhs = Operand::parse(&text[..at])?;
+            let rhs = Operand::parse(&text[at + 1..])?;
+            Some((lhs, op.chars().next()?, rhs))
+        })
+}
+
+pub(super) fn independent_binary(text: &str, edits: &[Rect]) -> bool {
+    binary(text).is_some_and(|(a, _, b)| a.independent(edits) && b.independent(edits))
+}
+
+fn broadcast(a: usize, b: usize) -> Option<usize> {
+    (a == b || a == 1 || b == 1).then_some(a.max(b))
+}
+
+fn entry(values: &Matrix, row: usize, column: usize) -> f64 {
+    values[if values.len() == 1 { 0 } else { row }][if values[0].len() == 1 { 0 } else { column }]
+}
+
 enum Operator {
     Transpose,
     Inverse,
     Determinant,
     Multiply(Rect),
-    Binary(char, Rect),
+    Binary(char, Operand),
 }
 pub(super) struct Job {
     area: Rect,
-    input: Rect,
+    input: Operand,
     operation: Operator,
 }
 
@@ -98,7 +155,7 @@ fn eliminate(mut a: Matrix, determinant: bool) -> Option<Matrix> {
 
 impl Job {
     pub(super) fn parse(text: &str, area: Rect, array: bool) -> Option<Self> {
-        let parse = |v: &str| Rect::parse(v.trim()).ok();
+        let parse = |v: &str| Rect::parse(v.trim()).ok().map(Operand::Range);
         let text = text.trim();
         let (input, operation) = if let Some((name, args)) = text.split_once('(') {
             let args = args.strip_suffix(')')?;
@@ -108,16 +165,13 @@ impl Job {
                 "TRANSPOSE" if array => (parse(args)?, Operator::Transpose),
                 "MMULT" if array => {
                     let (a, b) = args.split_once(',')?;
-                    (parse(a)?, Operator::Multiply(parse(b)?))
+                    (parse(a)?, Operator::Multiply(Rect::parse(b.trim()).ok()?))
                 }
                 _ => return None,
             }
         } else if array {
-            let (at, op) = text.match_indices(['+', '-', '*', '/']).next()?;
-            (
-                parse(&text[..at])?,
-                Operator::Binary(op.chars().next()?, parse(&text[at + 1..])?),
-            )
+            let (lhs, op, rhs) = binary(text)?;
+            (lhs, Operator::Binary(op, rhs))
         } else {
             return None;
         };
@@ -129,7 +183,7 @@ impl Job {
     }
 
     fn evaluate(&self, numbers: &Numbers, budget: &mut usize) -> Option<Matrix> {
-        let a = read(self.input, numbers, budget)?;
+        let a = self.input.read(numbers, budget)?;
         match self.operation {
             Operator::Determinant => eliminate(a, true),
             Operator::Inverse => eliminate(a, false),
@@ -159,27 +213,28 @@ impl Job {
                 )
             }
             Operator::Binary(op, right) => {
-                let b = read(right, numbers, budget)?;
-                if a.len() != b.len() || a[0].len() != b[0].len() {
-                    return None;
+                let b = right.read(numbers, budget)?;
+                let rows = broadcast(a.len(), b.len())?;
+                let cols = broadcast(a[0].len(), b[0].len())?;
+                *budget = budget.checked_sub(rows * cols)?;
+                let mut out = vec![vec![0.0; cols]; rows];
+                for (r, row) in out.iter_mut().enumerate() {
+                    for (c, slot) in row.iter_mut().enumerate() {
+                        let x = entry(&a, r, c);
+                        let y = entry(&b, r, c);
+                        *slot = match op {
+                            '+' => x + y,
+                            '-' => x - y,
+                            '*' => x * y,
+                            '/' if y != 0.0 => x / y,
+                            _ => return None,
+                        };
+                        if *slot != 0.0 && !slot.is_normal() {
+                            return None;
+                        }
+                    }
                 }
-                Some(
-                    a.into_iter()
-                        .zip(b)
-                        .map(|(r, s)| {
-                            r.into_iter()
-                                .zip(s)
-                                .map(|(x, y)| match op {
-                                    '+' => x + y,
-                                    '-' => x - y,
-                                    '*' => x * y,
-                                    '/' => x / y,
-                                    _ => unreachable!(),
-                                })
-                                .collect()
-                        })
-                        .collect(),
-                )
+                Some(out)
             }
         }
     }

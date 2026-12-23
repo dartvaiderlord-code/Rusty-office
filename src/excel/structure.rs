@@ -14,7 +14,7 @@ pub enum Axis {
     Column,
 }
 
-struct Shift {
+pub(super) struct Shift {
     sheet: String,
     axis: Axis,
     index: u32,
@@ -216,7 +216,7 @@ impl Shift {
     }
 }
 
-fn sheet_name(s: &str) -> String {
+pub(super) fn sheet_name(s: &str) -> String {
     s.trim_matches('\'').replace("''", "'").to_lowercase()
 }
 
@@ -395,6 +395,78 @@ fn groups(root: Node<'_, '_>) -> Result<HashMap<u32, Shared>> {
     Ok(groups)
 }
 
+fn shared_member<'a>(
+    shared: &'a HashMap<u32, Shared>,
+    node: Node<'_, '_>,
+) -> Result<(&'a Shared, Address)> {
+    let base = shared
+        .get(&number(node, "si")?)
+        .ok_or_else(|| invalid("missing shared formula master"))?;
+    let cell = formula_address(node)?;
+    if !(base.origin.row..=base.last.row).contains(&cell.row)
+        || !(base.origin.column..=base.last.column).contains(&cell.column)
+    {
+        return Err(invalid("shared formula outside its master range"));
+    }
+    Ok((base, cell))
+}
+
+// Moving even a single follower can split a shared group. Expand only groups
+// that intersect the operation, including their members outside the selection.
+pub(super) fn expand_groups(
+    root: Node<'_, '_>,
+    overlaps: impl Fn(Address, Address) -> bool,
+) -> Result<Option<String>> {
+    let shared = groups(root)?;
+    let mut changes = vec![];
+    let mut cells = HashSet::new();
+    let mut bytes = 0usize;
+    for node in root.descendants().filter(|n| n.has_tag_name("f")) {
+        if !element(node, "f") {
+            return Err(invalid("unsupported formula namespace"));
+        }
+        if node.attribute("t") != Some("shared") {
+            continue;
+        }
+        let (base, at) = shared_member(&shared, node)?;
+        if !overlaps(base.origin, base.last) {
+            continue;
+        }
+        if !cells.insert((at.row, at.column)) || base.formula.contains(['[', ']']) {
+            return Err(invalid("ambiguous or unsupported shared formula"));
+        }
+        let formula = layout::clipboard::references::translate(&base.formula, base.origin, at)?;
+        if formula.contains("#REF!") || formula.encode_utf16().count() > 8192 {
+            return Err(invalid("invalid expanded shared formula"));
+        }
+        let text = format!("<f>{}</f>", quick_xml::escape::partial_escape(&formula));
+        bytes += text.len();
+        if bytes > 32 << 20 {
+            return Err(invalid("expanded shared formulas exceed 32 MiB"));
+        }
+        changes.push((node.range(), text));
+    }
+    let expected: u64 = shared
+        .values()
+        .filter(|base| overlaps(base.origin, base.last))
+        .map(|base| {
+            u64::from(base.last.column - base.origin.column + 1)
+                * u64::from(base.last.row - base.origin.row + 1)
+        })
+        .sum();
+    if cells.len() as u64 != expected {
+        return Err(invalid("incomplete or overlapping shared formula groups"));
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let xml = splice(root.document().input_text(), changes)?;
+    if xml.len() > 32 << 20 {
+        return Err(invalid("expanded worksheet exceeds 32 MiB"));
+    }
+    Ok(Some(xml))
+}
+
 impl Shift {
     // The calculation chain gives the sheet ID only when it changes. Moving
     // coordinates preserves the order and dependency levels of surviving
@@ -529,9 +601,9 @@ impl Shift {
                 return Ok(true);
             }
             "sheetProtection" => return Err(invalid("protected worksheet")),
-            "tableParts" | "legacyDrawing" | "drawing" | "oleObjects" | "controls"
-            | "scenarios" | "sortState" | "customSheetViews" | "protectedRanges" | "rowBreaks"
-            | "colBreaks" | "dataConsolidate" | "extLst" | "cellWatches" => {
+            "tableParts" | "legacyDrawing" | "oleObjects" | "controls" | "scenarios"
+            | "sortState" | "customSheetViews" | "protectedRanges" | "rowBreaks" | "colBreaks"
+            | "dataConsolidate" | "extLst" | "cellWatches" => {
                 return Err(invalid(
                     "cannot safely shift anchored objects or worksheet extensions",
                 ));
@@ -604,6 +676,45 @@ impl Shift {
         Ok(false)
     }
 
+    // Relative validation and conditional-format formulas describe the
+    // top-left cell of the first sqref range. If that cell disappears, first
+    // reconstruct the formula of the surviving anchor in *old* coordinates.
+    // Only then close the gap, respecting any absolute components.
+    fn rule_formula(&self, node: Node<'_, '_>, text: &str) -> Result<String> {
+        let Some(ranges) = node
+            .ancestors()
+            .find(|&n| element(n, "dataValidation") || element(n, "conditionalFormatting"))
+            .and_then(|n| n.attribute("sqref"))
+        else {
+            return self.formula(text, Some(true));
+        };
+        let mut origin = None;
+        for range in ranges.split_ascii_whitespace() {
+            let (start, end) = range.split_once(':').unwrap_or((range, range));
+            let (mut anchor, last) = (Address::parse(start)?, Address::parse(end)?);
+            if anchor.row > last.row || anchor.column > last.column {
+                return Err(invalid("reversed rule range"));
+            }
+            let previous = *origin.get_or_insert(anchor);
+            if self.area(range)?.is_none() {
+                continue;
+            }
+            let position = match self.axis {
+                Axis::Row => &mut anchor.row,
+                Axis::Column => &mut anchor.column,
+            };
+            if self.single(*position)?.is_none() {
+                *position = self.index + self.count;
+                if *position > self.limit() {
+                    return Err(invalid("no surviving rule anchor"));
+                }
+            }
+            let adjusted = layout::clipboard::references::translate(text, previous, anchor)?;
+            return self.formula(&adjusted, Some(true));
+        }
+        Err(invalid("deletion removes entire rule range"))
+    }
+
     fn rewrite(&self, xml: &str, target: bool, workbook: bool) -> Result<String> {
         let doc = Document::parse(xml)?;
         let root = doc.root_element();
@@ -659,15 +770,7 @@ impl Shift {
                 continue;
             }
             if tag == "f" && node.attribute("t") == Some("shared") {
-                let base = shared
-                    .get(&number(node, "si")?)
-                    .ok_or_else(|| invalid("missing shared formula master"))?;
-                let cell = formula_address(node)?;
-                if !(base.origin.row..=base.last.row).contains(&cell.row)
-                    || !(base.origin.column..=base.last.column).contains(&cell.column)
-                {
-                    return Err(invalid("shared formula outside its master range"));
-                }
+                let (base, cell) = shared_member(&shared, node)?;
                 if target || base.formula.contains('!') {
                     let old =
                         layout::clipboard::references::translate(&base.formula, base.origin, cell)?;
@@ -696,7 +799,12 @@ impl Shift {
                 Some(target)
             };
             let old = text.text().unwrap_or("");
-            let new = self.formula(old, local)?;
+            let new = if target && self.delete && matches!(tag, "formula" | "formula1" | "formula2")
+            {
+                self.rule_formula(node, old)?
+            } else {
+                self.formula(old, local)?
+            };
             if old != new {
                 edits.push((
                     text.range(),
@@ -708,6 +816,90 @@ impl Shift {
             return Err(invalid("protected workbook or dependent sheet"));
         }
         splice(xml, edits)
+    }
+}
+
+/// DrawingML stores zero-based coordinates, unlike worksheet addresses.
+/// Keep the original frame, offsets, chart ID and all visual properties.
+impl Shift {
+    fn drawing(&self, xml: &str) -> Result<String> {
+        let doc = Document::parse(xml)?;
+        let root = doc.root_element();
+        if !root.has_tag_name("wsDr")
+            || !matches!(
+                root.tag_name().namespace(),
+                Some(
+                    "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+                        | "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing"
+                )
+            )
+        {
+            return Err(invalid("unexpected spreadsheet drawing"));
+        }
+        let axis = if self.axis == Axis::Row { "row" } else { "col" };
+        let mut edits = Vec::new();
+        for anchor in root.children().filter(Node::is_element) {
+            let mode = anchor.tag_name().name();
+            if !matches!(mode, "oneCellAnchor" | "twoCellAnchor" | "absoluteAnchor")
+                || !anchor.children().any(|n| element(n, "graphicFrame"))
+                || anchor
+                    .descendants()
+                    .filter(|n| n.has_tag_name("chart"))
+                    .count()
+                    != 1
+                || anchor.descendants().any(|n| {
+                    matches!(
+                        n.tag_name().name(),
+                        "AlternateContent" | "pic" | "grpSp" | "sp" | "cxnSp" | "contentPart"
+                    )
+                })
+            {
+                return Err(invalid("structural edits require ordinary chart anchors"));
+            }
+            if mode == "absoluteAnchor" || anchor.attribute("editAs") == Some("absolute") {
+                continue;
+            }
+            let mut delta = None;
+            for marker in ["from", "to"] {
+                if marker == "to" && mode == "oneCellAnchor" {
+                    break;
+                }
+                let text = anchor
+                    .children()
+                    .find(|&n| element(n, marker))
+                    .and_then(|n| n.children().find(|&n| element(n, axis)))
+                    .and_then(|n| n.first_child().filter(Node::is_text))
+                    .ok_or_else(|| invalid("missing chart position"))?;
+                let old = text
+                    .text()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|&v| v < self.limit())
+                    .ok_or_else(|| invalid("invalid chart position"))?;
+                let new = self
+                    .single(old + 1)?
+                    .ok_or_else(|| invalid("cannot delete chart anchor"))?
+                    - 1;
+                let diff = i64::from(new) - i64::from(old);
+                if anchor.attribute("editAs") == Some("oneCell") && delta.is_some_and(|d| d != diff)
+                {
+                    return Err(invalid("edit crosses a fixed-size chart"));
+                }
+                delta = Some(diff);
+                if old != new {
+                    edits.push((text.range(), new.to_string()));
+                }
+            }
+        }
+        splice(xml, edits)
+    }
+
+    pub(super) fn chart_reference(&self, key: &str, area: &str) -> Result<String> {
+        if key == self.sheet {
+            self.area(area)?
+                .ok_or_else(|| invalid("deletion removes chart data"))
+        } else {
+            Ok(area.to_owned())
+        }
     }
 }
 
@@ -752,6 +944,7 @@ impl crate::Session {
         }
         let mut updates = HashMap::new();
         let mut seen = HashSet::new();
+        let mut charts = Vec::new();
         for i in 0..zip.len() {
             let path = zip.by_index_raw(i)?.name()?.into_owned();
             let lower = path.to_ascii_lowercase();
@@ -774,7 +967,7 @@ impl crate::Session {
                     "xl/pivotcache/",
                     "xl/macrosheets/",
                     "xl/tables/",
-                    "xl/charts/",
+                    "xl/chartsheets/",
                     "xl/externallinks/",
                     "xl/threadedcomments/",
                     "xl/querytables/",
@@ -786,6 +979,10 @@ impl crate::Session {
                     "unsupported workbook dependencies for structural edit",
                 ));
             }
+            if lower.starts_with("xl/charts/") && lower.ends_with(".xml") {
+                charts.push(path);
+                continue;
+            }
             let workbook = path == "xl/workbook.xml";
             if !workbook && !parts.contains(path.as_str()) {
                 continue;
@@ -794,6 +991,17 @@ impl crate::Session {
                 return Err(invalid("duplicate worksheet part"));
             }
             let xml = package::xml(&mut zip, &path, 32 << 20)?;
+            if &path == target {
+                let doc = Document::parse(&xml)?;
+                if let Some((part, data)) =
+                    charts::shift_drawing(&mut zip, &path, doc.root_element(), self.strict)?
+                {
+                    let edited = shift.drawing(&data)?;
+                    if edited != data {
+                        updates.insert(part, edited);
+                    }
+                }
+            }
             let edited = shift.rewrite(&xml, &path == target, workbook)?;
             if edited != xml {
                 updates.insert(path, edited);
@@ -821,6 +1029,27 @@ impl crate::Session {
             return Err(invalid(
                 "structural edits require complete calculation coverage",
             ));
+        }
+        if !charts.is_empty() {
+            let names: HashMap<_, _> = paths
+                .keys()
+                .map(|name| (name.to_lowercase(), name.clone()))
+                .collect();
+            let mut zip = ZipArchive::new(Cursor::new(bytes.as_slice()))?;
+            let mut updates = HashMap::new();
+            for path in charts {
+                let xml = package::xml(&mut zip, &path, 4 << 20)?;
+                let edited = charts::rewrite_chart(&xml, &names, &model.workbook, Some(&shift))?;
+                if edited != xml {
+                    updates.insert(path, edited);
+                }
+            }
+            if !updates.is_empty() {
+                let bytes: Arc<[u8]> = package::patch(&bytes, updates)?.into();
+                let model = crate::Model::load(self.format, self.strict, bytes.clone())?;
+                self.commit(model, bytes)?;
+                return Ok(report);
+            }
         }
         if candidate.as_ref() == self.bytes() {
             self.model = Some(crate::Model::Excel(book));

@@ -24,6 +24,43 @@ fn scan(xml: &str, word: bool, counts: &mut Counts) -> Result<()> {
                     (true, b"oMath") => "equations",
                     (true, b"anchor" | b"pict") => "floating",
                     (true, b"altChunk") => "imported",
+                    (true, b"footnoteReference" | b"endnoteReference") => "note_references",
+                    (true, b"commentReference") => "comments",
+                    (true, b"headerReference" | b"footerReference") => "story_references",
+                    (false, b"sheet") => {
+                        let Some(state) = node
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref() == b"state")
+                        else {
+                            continue;
+                        };
+                        match state.value.as_ref() {
+                            b"hidden" => "hidden_sheets",
+                            b"veryHidden" => "very_hidden_sheets",
+                            _ => continue,
+                        }
+                    }
+                    (false, b"calcPr") => {
+                        for attr in node.attributes().flatten() {
+                            let key = match (attr.key.as_ref(), attr.value.as_ref()) {
+                                (b"calcMode", b"manual") => "manual_calculation",
+                                (b"iterate", b"1" | b"true") => "iteration",
+                                (b"calcCompleted", b"0" | b"false") => "incomplete_calculation",
+                                _ => continue,
+                            };
+                            *counts.entry(key).or_default() += 1;
+                        }
+                        continue;
+                    }
+                    (false, b"c")
+                        if node
+                            .attributes()
+                            .flatten()
+                            .any(|a| a.key.as_ref() == b"t" && a.value.as_ref() == b"e") =>
+                    {
+                        "error_cells"
+                    }
                     (false, b"conditionalFormatting") => "conditional",
                     (false, b"dataValidation") => "validations",
                     (false, b"sheetProtection") => "protected_sheets",
@@ -66,6 +103,8 @@ impl Session {
                 "vba"
             } else if path.contains("/embeddings/") {
                 "embedded"
+            } else if path.starts_with("xl/threadedcomments/") && path.ends_with(".xml") {
+                "threaded_comment_parts"
             } else if path.starts_with("xl/externallinks/") {
                 "external_links"
             } else if path.starts_with("xl/pivottables/") {
@@ -89,6 +128,7 @@ impl Session {
                     || path.starts_with("word/footer")
                     || path == "word/footnotes.xml"
                     || path == "word/endnotes.xml")
+                || path == "xl/workbook.xml"
                 || path.starts_with("xl/worksheets/") && path.ends_with(".xml")
             {
                 if size > 32 << 20 || size > budget {
@@ -132,6 +172,44 @@ mod tests {
             assert_eq!(doc.bytes(), before.as_ref());
             assert_eq!(doc.revision(), rev);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn flags_workbook_settings_and_counts_references_without_disclosing_text() -> Result<()> {
+        let mut counts = Counts::new();
+        scan(
+            r#"<workbook><sheets><sheet name="private" state="veryHidden"/>
+        <sheet state="visible"/><sheet state="hidden"/></sheets>
+        <calcPr iterate="true" calcCompleted="0" calcMode="manual"/></workbook>"#,
+            false,
+            &mut counts,
+        )?;
+        scan(
+            r#"<worksheet><c t="e"><v>#REF!</v></c><c t="str"><v>#REF!</v></c></worksheet>"#,
+            false,
+            &mut counts,
+        )?;
+        scan(
+            r#"<p><w:headerReference/><w:footerReference/><w:commentReference/>
+        <w:footnoteReference/><w:endnoteReference/></p>"#,
+            true,
+            &mut counts,
+        )?;
+        assert_eq!(
+            counts,
+            Counts::from([
+                ("very_hidden_sheets", 1),
+                ("hidden_sheets", 1),
+                ("iteration", 1),
+                ("incomplete_calculation", 1),
+                ("manual_calculation", 1),
+                ("error_cells", 1),
+                ("story_references", 2),
+                ("comments", 1),
+                ("note_references", 2)
+            ])
+        );
         Ok(())
     }
 

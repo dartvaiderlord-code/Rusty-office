@@ -89,4 +89,14 @@ JSON
 {"op":"refresh_pivot","sheet":"Отчёт"}
 JSON
 
+"$office" edit "$work/word.docx" "$work/footer.docx" - >/dev/null <<'JSON'
+{"op":"word","edits":[{"op":"patch_story","part":"word/footer1.xml","index":0,"from":"Отдел снабжения","text":"Снабжение & логистика"}]}
+JSON
+"$office" edit "$work/orders.xlsx" "$work/multi.xlsx" - >/dev/null <<'JSON'
+{"op":"sort_range","sheet":"Заказы","range":"A1:D3","column":1,"header":true,"descending":true,"then_by":[{"column":2,"descending":false}]}
+JSON
+"$office" edit "$work/columns.xlsx" "$work/extended-chart.xlsx" - >/dev/null <<'JSON'
+{"op":"shift_cells","sheet":"Заказы","axis":"row","index":3,"count":2,"delete":false}
+JSON
+
 dotnet run --project scripts/validate-ooxml -c Release -- "$work"/*.docx "$work"/*.xlsx "$work"/*.dotx "$work"/*.xltx "$@"

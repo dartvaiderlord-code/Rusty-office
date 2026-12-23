@@ -2,6 +2,7 @@
 #include "document.h"
 #include "equation.h"
 #include "review.h"
+#include "stories.h"
 #include "ruler.h"
 
 #include "clipboard.h"
@@ -1046,6 +1047,39 @@ class Blue : public OfficeWindow {
             paper->focusEditor();
         }
     }
+    void saveStories(const QByteArray &snapshot, const Array &edits, const QString &name) {
+        if (edit->isReadOnly() || edits.isEmpty())
+            throw QString("Нет доступных изменений.");
+        if (!path.isEmpty() && QFileInfo(path) == QFileInfo(name))
+            throw QString("Выберите другое имя для копии документа.");
+        worker.run([&](Engine &) {
+            Engine next;
+            next.openBytes(snapshot);
+            next.request({{"op", "word"}, {"edits", edits}});
+            next.save(name);
+        });
+    }
+    void editStories() {
+        Array parts;
+        QByteArray snapshot;
+        templateSnapshot([&](Engine &doc) {
+            parts = doc.request({{"op", "word_stories"}}).toArray();
+            snapshot = doc.output("original");
+        });
+        StoryDialog dialog(this, parts, !edit->isReadOnly(), [&] {
+            attempt([&] {
+                auto base = path.isEmpty() ? QString("Документ") : QFileInfo(path).completeBaseName();
+                auto name = destination(metadata["format"].toString("docx"), base + " — копия");
+                if (!name.isEmpty()) {
+                    saveStories(snapshot, dialog.edits(), name);
+                    dialog.accept();
+                    message("Сохранена копия — " + name);
+                }
+            });
+        });
+        dialog.exec();
+        paper->focusEditor();
+    }
     void pageText() {
         if (edit->isReadOnly())
             return;
@@ -1058,6 +1092,24 @@ class Blue : public OfficeWindow {
         header->setMinimumWidth(310);
         auto numbers = new QCheckBox("Нумеровать страницы");
         numbers->setChecked(settings["page_numbers"].toBool());
+        if (source) {
+            auto existing = new QPushButton(glyph("file-text"), "Изменить исходные фрагменты…");
+            existing->setAutoDefault(false);
+            existing->setToolTip("Сохранить поля и оформление Word в отдельной копии");
+            form->addRow(existing);
+            auto check = [=] {
+                existing->setEnabled(header->text() == settings["header"].toString()
+                    && footer->text() == settings["footer"].toString()
+                    && numbers->isChecked() == settings["page_numbers"].toBool());
+            };
+            connect(header, &QLineEdit::textChanged, &dlg, check);
+            connect(footer, &QLineEdit::textChanged, &dlg, check);
+            connect(numbers, &QCheckBox::toggled, &dlg, check);
+            connect(existing, &QPushButton::clicked, &dlg, [&] {
+                if (attempt([&] { editStories(); }))
+                    dlg.reject();
+            });
+        }
         form->addRow("Верхний", header);
         form->addRow("Нижний", footer);
         form->addRow(numbers);
@@ -1982,6 +2034,7 @@ class Blue : public OfficeWindow {
             showComments();
             paper->focusEditor();
         }, true, true);
+        button(group(review, "Текст"), "file-text", "Сноски и колонтитулы", [this] { editStories(); }, true);
         button(group(review, "Подсчёт"), "hash", "Статистика", [this] { showStatistics(); }, true);
         shortcut(QKeySequence("Ctrl+Shift+G"), [this] { showStatistics(); });
         auto view = tab("Вид");

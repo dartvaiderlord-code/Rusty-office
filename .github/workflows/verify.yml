@@ -1,12 +1,125 @@
-name: Check the release archive with independent editors
+name: Rusty Office 0.9.0 beta 2 for ALT
 on:
   push:
     branches: [integration/office-alpha10]
 permissions:
   contents: read
-  actions: read
+env:
+  SOURCE: 90cbc52d9a8fcb6262fcaafc004185a2a3adcdc6
+  CARGO_TERM_COLOR: never
+  ALT: alt@sha256:5edc92edf6bc866824427f05834ffff3f815974fc1cd9840e0dda2492d11ce30
 jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 90cbc52d9a8fcb6262fcaafc004185a2a3adcdc6
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+          cargo fmt --check
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/debug
+          key: office-debug-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: office-debug-
+      - run: cargo test --locked --all-targets --no-fail-fast
+      - if: always()
+        run: cargo clippy --locked --all-targets --no-deps -- -D warnings
+      - if: always()
+        run: |
+          cargo build --locked
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qtbase5-dev libqt5svg5-dev libzip-dev fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
+          export CORE_DIR=$PWD/target/debug QMAKE=qmake
+          for attempt in 1 2 3; do python3 scripts/fetch_poi.py target/legacy-poi --legacy && break; done
+          python3 scripts/fetch_poi.py target/legacy-poi --legacy
+          cargo test --locked --test legacy -- --ignored --nocapture
+      - if: always()
+        run: pwsh -NoLogo -NoProfile -File scripts/check_desktop_office.ps1 -Binary target/debug/rusty-office -CheckCommands
+      - if: always()
+        run: sh scripts/validate_ooxml.sh target/debug/rusty-office
+      - if: always()
+        run: cargo test --locked --test rendering -- --ignored
+      - if: always()
+        run: CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh blue
+      - if: always()
+        run: |
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
+          RUSTY_TEST_CHARTS=$PWD/target/chart-fixture.xlsx RUSTY_TEST_OFFICE=1 CORE_DIR=$PWD/target/debug QMAKE=qmake sh desktop/test.sh green
+      - if: always()
+        run: |
+          python3 -m venv target/interop
+          target/interop/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
+          target/interop/bin/python scripts/chart_fixture.py target/chart-fixture.xlsx
+          target/interop/bin/python scripts/interop.py target/debug/rusty-office
+          target/interop/bin/python scripts/check_edits.py target/debug/rusty-office
+          target/interop/bin/python scripts/check_formulas.py target/debug/rusty-office
+          for attempt in 1 2 3; do python3 scripts/fetch_poi.py target/poi && break; done
+          python3 scripts/fetch_poi.py target/poi
+          target/interop/bin/python scripts/check_office_features.py target/debug/rusty-office target/poi
+          target/interop/bin/python scripts/check_templates.py target/debug/rusty-office target/poi
+          target/interop/bin/python scripts/interop.py target/debug/rusty-office target/poi --compare
+          cc -std=c11 -Wall -Werror -Iinclude tests/c_api.c -Ltarget/debug -lrusty_office -o target/c_api
+          LD_LIBRARY_PATH=target/debug target/c_api
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 90cbc52d9a8fcb6262fcaafc004185a2a3adcdc6
+      - run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/optimized
+          key: office-alt-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: office-alt-
+      - run: |
+          sh packaging/alt104.sh
+          python3 packaging/bundle.py target/core
+      - uses: actions/cache/restore@v4
+        id: p10
+        with:
+          path: target/qt-p10.tar.zst
+          key: p10-image-${{ hashFiles('packaging/p10.Dockerfile', 'packaging/fetch_rpms.py') }}
+      - run: |
+          if [ -f target/qt-p10.tar.zst ]; then
+              zstd -dc target/qt-p10.tar.zst | docker load
+          else
+              docker build -t office-build -f packaging/p10.Dockerfile packaging
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
+          bash packaging/desktop-ci.sh
+          python3 -m venv target/fixtures
+          target/fixtures/bin/python -m pip install openpyxl==3.1.5
+          PYTHON=target/fixtures/bin/python bash packaging/artifacts.sh
+          target/optimized/release/rusty-office info target/artifacts/example-charts.xlsx
+          target/optimized/release/rusty-office info target/artifacts/example-review.docx
+          dotnet run --project scripts/validate-ooxml -c Release -- target/artifacts/*.docx target/artifacts/*.xlsx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: office-beta2
+          path: target/artifacts/*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
   archive:
+    needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -15,25 +128,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-liberation libreoffice-writer libreoffice-calc poppler-utils
           python3 -m venv checker
           checker/bin/python -m pip install python-docx==1.2.0 openpyxl==3.1.5
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN: 50764750803
-          COMMIT: 5a9e7740068a27fb8f784f03e35444515c7b83ad
-        run: |
+      - uses: actions/download-artifact@v4
+        with:
+          name: office-beta2
+          path: archive
+      - run: |
           set -euo pipefail
-          test "$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .head_sha)" = 50431c2a6f2a42ba4597df04cc4d81710d9f44fb
-          for n in {1..70}; do
-            result=$(gh api "repos/$GH_REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.name=="package") | .conclusion')
-            if test "$result" = "success"; then break; fi
-            if test "$result" = "failure" || test "$result" = "cancelled"; then exit 1; fi
-            sleep 12
-          done
-          gh run download "$RUN" --name office-beta1 --dir archive
+          COMMIT=$SOURCE
           cd archive
           sha256sum --check SHA256SUMS.txt
-          test "$(unzip -z Rusty-office-0.9.0-beta.1.zip | tail -1)" = "$COMMIT"
-          tar xf Rusty-office-0.9.0-beta.1-linux-x86_64.tar.gz
+          test "$(unzip -z Rusty-office-0.9.0-beta.2.zip | tail -1)" = "$COMMIT"
+          tar xf Rusty-office-0.9.0-beta.2-linux-x86_64.tar.gz
           ../checker/bin/python - <<'PY'
           from pathlib import Path
           import tempfile, subprocess, json, glob
@@ -134,5 +239,60 @@ jobs:
           pivot = load_workbook('refreshed.xlsx')['Отчёт']
           assert len(pivot._pivots)==1 and pivot['B4'].value==34, list(pivot.values)
           assert '34' in pdf('refreshed.xlsx')
+          run('edit','example-column.xlsx','more.xlsx',body={'op':'shift_cells','sheet':'Заказы','axis':'row','index':3,'count':2,'delete':False})
+          run('edit','more.xlsx','updated.xlsx',body={'op':'excel','edits':[{'sheet':'Заказы','at':'B3','values':[[{'formula':'=B2+5'}]]}]})
+          ser = load_workbook('updated.xlsx')['Заказы']._charts[0].series[0].val.numRef
+          assert ser.f.endswith('!$B$2:$B$5') and [(p.idx,p.v) for p in ser.numCache.pt]==[(0,30),(1,35),(3,24)]
+          parts = json.loads(run('query','review.docx',body={'op':'word_stories'}))['result']
+          header, = [p for p in parts if p['kind']=='header']
+          run('edit','review.docx','changed.docx',body={'op':'word','edits':[{'op':'patch_story','part':header['part'],'index':0,'from':'Original header','text':'New header'}]})
+          assert len(Document('changed.docx').comments)==1 and 'New header' in pdf('changed.docx')
           print('Updated release samples: revision decisions, chart series and live pivot cache refresh passed')
           PY
+
+  publish:
+    needs: [checks, archive]
+    if: github.repository == 'dartvaiderlord-code/Rusty-office' && github.ref == 'refs/heads/integration/office-alpha10'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: office-beta2
+          path: archive
+      - name: Publish tested ALT packages and verify the release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd archive
+          sha256sum --check SHA256SUMS.txt
+          test "$(unzip -z Rusty-office-0.9.0-beta.2.zip | tail -1)" = "$SOURCE"
+          test -s rusty-office-0.9.0-alt0.2.beta.x86_64.rpm
+          test "$(find . -type f | wc -l)" = 13
+          cat > ../notes.md <<'END'
+          **Для Альт Рабочая станция 10.4 x86-64** скачайте `rusty-office-0.9.0-alt0.2.beta.x86_64.rpm`. В нём оба редактора, библиотека и консольная программа. Отдельный tar.gz содержит ядро без графического интерфейса.
+
+          ### Blue
+          - Отслеживание текстовых правок с указанием автора, принятие и отклонение изменений.
+          - Поиск и редактирование фрагментов в колонтитулах и сносках с сохранением полей и стилей в копии.
+          - Линейка с отступами и навигация по заголовкам.
+
+          ### Green
+          - Вставка и удаление строк и столбцов с переносом поддерживаемых формул, ссылок и диаграмм.
+          - Сортировка по нескольким ключам. Перенос ссылок отдельных ячеек и разворачивание общих формул.
+          - Создание и изменение диаграмм, создание и обновление простых сводных таблиц.
+          - Расчёт числовых массивов со скалярами, строками и столбцами.
+
+          В обоих приложениях выберите **Файл → Проверить совместимость**. Проверка охватывает отдельные элементы DOCX и XLSX. Это бета-версия. Для важных документов используйте копии. Возможны отличия при вёрстке, пересчёте и работе со сложными объектами. Макросы не выполняются.
+
+          [Установка и примеры](https://github.com/dartvaiderlord-code/Rusty-office/blob/v0.9.0-beta.2/README.md) · [Что проверено и где есть ограничения](https://github.com/dartvaiderlord-code/Rusty-office/blob/v0.9.0-beta.2/docs/compatibility.md)
+          END
+          gh release create v0.9.0-beta.2 --target "$SOURCE" --prerelease --title "Rusty Office 0.9.0 beta 2 — Blue и Green для Альт" --notes-file ../notes.md ./*
+          gh release view v0.9.0-beta.2 --json url,assets,isDraft,isPrerelease --jq '{url,isDraft,isPrerelease,files:[.assets[].name]}'
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/v0.9.0-beta.2" --jq .object.sha)" = "$SOURCE"
+          gh release download v0.9.0-beta.2 --dir ../published
+          cd ../published
+          sha256sum --check SHA256SUMS.txt
