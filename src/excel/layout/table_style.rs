@@ -75,29 +75,43 @@ fn property(node: Node<'_, '_>, name: &str, default: usize) -> Result<usize> {
 fn table_font(font: Node<'_, '_>, header: bool) -> Result<String> {
     let xml = source(font);
     let at = opening_end(xml)?;
-    let props = if header {
-        r#"<b/><color rgb="FFFFFFFF"/>"#
-    } else {
-        r#"<color rgb="FF233348"/>"#
-    };
+    let bold = if header { "<b/>" } else { "" };
+    let rgb = if header { "FFFFFFFF" } else { "FF233348" };
+    let color = format!(r#"<color rgb="{rgb}"/>"#);
     if xml[..at].ends_with('/') {
         let name = xml[1..at - 1]
             .split_whitespace()
             .next()
             .ok_or_else(|| invalid("missing font name"))?;
-        return Ok(format!("{}>{props}</{name}>", &xml[..at - 1]));
+        return Ok(format!("{}>{bold}{color}</{name}>", &xml[..at - 1]));
     }
-    let mut edits = vec![(at + 1..at + 1, props.to_string())];
-    for n in font.children().filter(Node::is_element) {
-        if matches!(n.tag_name().name(), "b" | "color")
-            && n.tag_name().namespace() == font.tag_name().namespace()
-        {
-            let r = n.range();
-            let start = font.range().start;
-            edits.push((r.start - start..r.end - start, String::new()));
+    // Excel expects the text effects and size before color, then the
+    // font name, family, charset and scheme. Keep producer extensions.
+    let mut effects = String::new();
+    let mut properties = String::new();
+    for n in font.children() {
+        let tag = source(n);
+        if n.is_element() && n.tag_name().namespace() == font.tag_name().namespace() {
+            match n.tag_name().name() {
+                "b" | "color" => continue,
+                "i" | "strike" | "outline" | "shadow" | "condense" | "extend" | "u"
+                | "vertAlign" | "sz" => {
+                    effects.push_str(tag);
+                    continue;
+                }
+                _ => {}
+            }
         }
+        properties.push_str(tag);
     }
-    splice(xml, edits)
+    let end = xml
+        .rfind("</")
+        .ok_or_else(|| invalid("missing font closing tag"))?;
+    Ok(format!(
+        "{}{bold}{effects}{color}{properties}{}",
+        &xml[..=at],
+        &xml[end..]
+    ))
 }
 
 fn fill(fills: &mut Definitions<'_>, color: &str) -> Result<usize> {

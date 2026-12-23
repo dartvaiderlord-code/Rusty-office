@@ -174,8 +174,8 @@ fn imported_styles_keep_unrelated_xml_and_strict_dialect() -> Result<()> {
             r#"<x:tl2br x:val="dotted"/>"#,
             r#"x:firstColumn="1" u:info="keep""#,
             r#"<x:fldSimple x:instr="PAGE"><x:r><x:t>5</x:t></x:r></x:fldSimple>"#,
-            r#"<x:tblHeader x:val="0"/>"#,
-            r#"<x:tblHeader x:val="1"/>"#,
+            r#"<x:tblHeader x:val="off"/>"#,
+            r#"<x:tblHeader x:val="on"/>"#,
         ] {
             assert!(xml.contains(literal), "missing {literal}: {xml}");
         }
