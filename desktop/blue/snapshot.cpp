@@ -1,4 +1,5 @@
 #include "document.h"
+#include "tables.h"
 
 // A table has one source index, while each of its simple cells can be edited
 // independently. Keep the original table/row/column address and Qt formats.
@@ -26,11 +27,12 @@ WordSnapshot::WordSnapshot(QTextDocument *doc) : setup(documentPage(doc)) {
     };
     for (auto it = doc->rootFrame()->begin(); !it.atEnd(); ++it) {
         if (auto table = qobject_cast<QTextTable *>(it.currentFrame())) {
+            tables.append(table->format());
             for (int i = 0; i < table->rows(); ++i)
                 for (int j = 0; j < table->columns(); ++j) {
                     auto cell = table->cellAt(i, j);
                     Block b;
-                    b.table = table->formatIndex();
+                    b.table = tables.size() - 1;
                     b.index = table->format().property(paragraph::Source).toInt() - 1;
                     b.cell = cell.format();
                     b.row = i;
@@ -142,9 +144,53 @@ bool spansFor(const Block &a, const Block &b, bool textChanged, Array &spans) {
     return true;
 }
 
-bool compare(const Block &a, const Block &b, Array &edits) {
+// A resize changes the DrawingML extent, independently of any text
+// patches. Locate it by its original text offset, even when text earlier
+// in the paragraph has changed. Replacements still require a new package.
+bool pictureSizes(const Block &before, Block &now, Array &edits) {
+    int pos = 0, next = 0;
+    for (int i = 0; i < before.formats.size(); ++i) {
+        const auto &old = before.formats.at(i);
+        if (!old.isImageFormat()) {
+            pos += QString(before.pieces.at(i)).remove(QChar::ObjectReplacementCharacter).toUcs4().size();
+            continue;
+        }
+        while (next < now.formats.size() && !now.formats.at(next).isImageFormat())
+            ++next;
+        if (next == now.formats.size() || before.pieces.at(i) != now.pieces.at(next))
+            return false;
+        auto changed = now.formats.at(next).toImageFormat();
+        if (old != changed) {
+            if (before.index < 0 || before.row >= 0 || before.pieces.at(i).size() != 1)
+                return false;
+            auto original = old.toImageFormat();
+            auto resized = original;
+            resized.setWidth(changed.width());
+            resized.setHeight(changed.height());
+            if (resized != changed)
+                return false;
+            edits.append(Obj{{"op", "patch_picture_size"}, {"paragraph", before.index},
+                             {"offset", pos}, {"from_width_px", original.width()},
+                             {"from_height_px", original.height()}, {"width_px", changed.width()},
+                             {"height_px", changed.height()}});
+            now.formats[next] = original;
+        }
+        ++next;
+    }
+    for (; next < now.formats.size(); ++next)
+        if (now.formats.at(next).isImageFormat())
+            return false;
+    return true;
+}
+
+bool compare(const Block &a, const Block &b, Array &edits, const Obj &style) {
     if (a.index != b.index || a.row != b.row || a.column != b.column || a.table != b.table ||
-        a.cell != b.cell || a.list != b.list || a.multiple != b.multiple)
+        a.list != b.list || a.multiple != b.multiple)
+        return false;
+    auto expected = a.cell;
+    if (!style.isEmpty())
+        expected.setBackground(blueTable::rowColor(style, a.row));
+    if (expected != b.cell)
         return false;
     if (a.paragraph == b.paragraph && a.formats == b.formats && a.pieces == b.pieces &&
         a.comments == b.comments)
@@ -231,12 +277,34 @@ bool compare(const Block &a, const Block &b, Array &edits) {
 } // namespace
 
 std::optional<Array> WordSnapshot::changes(const WordSnapshot &next) const {
-    if (setup != next.setup || blocks.size() != next.blocks.size())
+    if (setup != next.setup || blocks.size() != next.blocks.size() || tables.size() != next.tables.size())
         return {};
     Array edits;
-    for (int i = 0; i < blocks.size(); ++i)
-        if (!compare(blocks.at(i), next.blocks.at(i), edits))
+    QMap<int, Obj> styles;
+    for (int i = 0; i < tables.size(); ++i) {
+        const auto &before = tables.at(i), &after = next.tables.at(i);
+        if (before == after)
+            continue;
+        auto style = blueTable::style(after);
+        int index = before.intProperty(paragraph::Source) - 1;
+        // Only permit changes fully explained by a supported table style.
+        // Changes to the grid, row count or other properties still fall back.
+        if (index < 0 || style.isEmpty() || blueTable::formatted(before, style) != after)
             return {};
+        styles.insert(i, style);
+        edits.append(blueTable::patch(index, style));
+    }
+    for (int i = 0; i < blocks.size(); ++i) {
+        const auto &a = blocks.at(i), &b = next.blocks.at(i);
+        const auto style = styles.value(a.table);
+        if (a.formats != b.formats && a.pieces.contains(QString(QChar::ObjectReplacementCharacter))) {
+            auto adjusted = b;
+            if (!pictureSizes(a, adjusted, edits) || !compare(a, adjusted, edits, style))
+                return {};
+        } else if (!compare(a, b, edits, style)) {
+            return {};
+        }
+    }
     return edits;
 }
 

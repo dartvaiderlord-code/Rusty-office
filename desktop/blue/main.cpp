@@ -5,6 +5,8 @@
 #include "stories.h"
 #include "ruler.h"
 #include "editing.h"
+#include "pictures.h"
+#include "tables.h"
 
 #include "clipboard.h"
 
@@ -39,12 +41,76 @@ public:
 class TextEditor : public QTextEdit {
     QMimeData *createMimeDataFromSelection() const override {
         auto cursor = textCursor();
+        if (auto picture = pictures::copy(cursor))
+            return picture;
         if (!cursor.hasComplexSelection() &&
             cursor.selectedText().contains(QChar::ObjectReplacementCharacter))
             return new MathClipboard(cursor);
         return QTextEdit::createMimeDataFromSelection();
     }
+    struct PictureDrag {
+        QTextCursor cursor;
+        QPoint press;
+        QRect original, preview;
+    };
+    std::optional<PictureDrag> pictureDrag;
+    QRect previousOutline;
+    static QRect grip(QRect frame) {
+        return frame.isEmpty() ? QRect() : QRect(frame.bottomRight() - QPoint(5, 5), QSize(11, 11));
+    }
+    bool overGrip(QPoint pos) const {
+        if (painting || isReadOnly())
+            return false;
+        auto frame = pictureRect(textCursor());
+        return !frame.isEmpty() && grip(frame).adjusted(-3, -3, 3, 3).contains(pos);
+    }
+    void drawPictureFrame(QPainter &p) const {
+        if (painting || isReadOnly())
+            return;
+        auto frame = pictureDrag ? pictureDrag->preview : pictureRect(textCursor());
+        if (frame.isEmpty())
+            return;
+        p.save();
+        const QColor blue("#175bc4");
+        p.setPen(QPen(Qt::white, 3));
+        p.drawRect(frame);
+        p.setPen(QPen(blue, 1, pictureDrag ? Qt::DashLine : Qt::SolidLine));
+        p.drawRect(frame);
+        p.setPen(QPen(Qt::white, 2));
+        p.setBrush(blue);
+        p.drawRect(grip(frame));
+        if (pictureDrag) {
+            const QString label = QString("%1 × %2 пкс").arg(frame.width()).arg(frame.height());
+            auto size = p.fontMetrics().size(Qt::TextSingleLine, label) + QSize(16, 8);
+            QRect badge(frame.bottomRight() - QPoint(size.width(), size.height() + 10), size);
+            badge.moveLeft(qBound(0, badge.left(), qMax(0, viewport()->width() - badge.width())));
+            badge.moveTop(qMax(0, badge.top()));
+            p.fillRect(badge, blue);
+            p.drawText(badge, Qt::AlignCenter, label);
+        }
+        p.restore();
+    }
+    void trackSize(QPoint pos) {
+        auto &drag = *pictureDrag;
+        auto delta = pos - drag.press;
+        auto size = drag.original.size();
+        // Project both components onto the original diagonal. Qt delivers
+        // viewport coordinates after the graphics view has undone its zoom.
+        QPointF axis(size.width(), size.height());
+        auto scale = 1. + QPointF::dotProduct(delta, axis) / QPointF::dotProduct(axis, axis);
+        auto requested = QSize(qMax(1, qRound(size.width() * scale)), qMax(1, qRound(size.height() * scale)));
+        drag.preview.setSize(pictures::fit(requested, pictureArea()));
+        viewport()->update();
+    }
     void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && overGrip(event->pos())) {
+            auto frame = pictureRect(textCursor());
+            pictureDrag = PictureDrag{textCursor(), event->pos(), frame, frame};
+            viewport()->setCursor(Qt::SizeFDiagCursor);
+            viewport()->update();
+            event->accept();
+            return;
+        }
         if (painting && event->button() == Qt::LeftButton &&
             !event->modifiers().testFlag(Qt::ShiftModifier)) {
             // Avoid beginning a drag of the source text.
@@ -54,14 +120,53 @@ class TextEditor : public QTextEdit {
         }
         QTextEdit::mousePressEvent(event);
     }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (pictureDrag) {
+            trackSize(event->pos());
+            event->accept();
+            return;
+        }
+        if (!event->buttons() && overGrip(event->pos())) {
+            viewport()->setCursor(Qt::SizeFDiagCursor);
+            return;
+        }
+        if (viewport()->cursor().shape() == Qt::SizeFDiagCursor)
+            viewport()->setCursor(Qt::IBeamCursor);
+        QTextEdit::mouseMoveEvent(event);
+    }
+    void focusOutEvent(QFocusEvent *event) override {
+        cancelPictureDrag();
+        QTextEdit::focusOutEvent(event);
+    }
     void mouseReleaseEvent(QMouseEvent *event) override {
+        if (pictureDrag && event->button() == Qt::LeftButton) {
+            trackSize(event->pos());
+            auto drag = *pictureDrag;
+            cancelPictureDrag();
+            // The preview never mutates the document. Commit just once.
+            if (!isReadOnly() && drag.cursor == textCursor() && drag.cursor.charFormat().isImageFormat() &&
+                drag.preview.size() != drag.original.size() && drag.press != event->pos()) {
+                auto fmt = drag.cursor.charFormat().toImageFormat();
+                fmt.setWidth(drag.preview.width());
+                fmt.setHeight(drag.preview.height());
+                drag.cursor.setCharFormat(fmt);
+                setTextCursor(drag.cursor);
+            }
+            event->accept();
+            return;
+        }
         QTextEdit::mouseReleaseEvent(event);
-        if (painting && event->button() == Qt::LeftButton && applyPaint)
+        if (painting && event->button() == Qt::LeftButton && applyPaint) {
             applyPaint();
+        } else if (event->button() == Qt::LeftButton && !textCursor().hasSelection()) {
+            auto picture = pictureAt(cursorForPosition(event->pos()));
+            if (pictureRect(picture).contains(event->pos()))
+                setTextCursor(picture);
+        }
     }
     void mouseDoubleClickEvent(QMouseEvent *event) override {
         auto picture = pictureAt(cursorForPosition(event->pos()));
-        if (!isReadOnly() && !picture.isNull()) {
+        if (resizePicture && !isReadOnly() && !picture.isNull()) {
             resizePicture(picture);
             return;
         }
@@ -73,6 +178,9 @@ class TextEditor : public QTextEdit {
         QTextEdit::mouseDoubleClickEvent(event);
     }
 
+    bool canInsertFromMimeData(const QMimeData *data) const override {
+        return !isReadOnly() && data && (pictures::available(data) || QTextEdit::canInsertFromMimeData(data));
+    }
     void insertFromMimeData(const QMimeData *data) override {
         if (isReadOnly() || !data)
             return;
@@ -84,8 +192,17 @@ class TextEditor : public QTextEdit {
                 textCursor().insertFragment(local->fragment);
             return;
         }
+        // A spreadsheet or browser selection can expose both rich text
+        // and a bitmap. Preserve real rich text, but an HTML img plus an
+        // alternate URL must not mask a screenshot on the clipboard.
         ClipboardDocument source;
-        if (!data->hasHtml() || !source.load(data->html())) {
+        const bool richText = data->hasHtml() && source.load(data->html());
+        if (pastePicture && pictures::available(data) &&
+            (!richText || source.toPlainText().remove(QChar::ObjectReplacementCharacter).trimmed().isEmpty())) {
+            pastePicture(data);
+            return;
+        }
+        if (!richText) {
             if (data->hasText() && !data->text().isEmpty())
                 insertPlainText(data->text());
             return;
@@ -132,6 +249,23 @@ class TextEditor : public QTextEdit {
     }
 
     void keyPressEvent(QKeyEvent *event) override {
+        if (event->key() == Qt::Key_Tab && event->modifiers() == Qt::NoModifier &&
+            !isReadOnly() && !textCursor().hasSelection()) {
+            auto cursor = textCursor();
+            if (auto table = cursor.currentTable()) {
+                auto cell = table->cellAt(cursor);
+                if (cell.isValid() && cell.row() == table->rows() - 1 && cell.column() == table->columns() - 1) {
+                    if ((table->rows() + 1) * table->columns() <= 100000) {
+                        cursor.beginEditBlock();
+                        table->appendRows(1);
+                        blueTable::apply(table, blueTable::style(table->format()));
+                        cursor.endEditBlock();
+                        setTextCursor(table->cellAt(table->rows() - 1, 0).firstCursorPosition());
+                    }
+                    return;
+                }
+            }
+        }
         if (event->modifiers() == Qt::ControlModifier && event->key() == Qt::Key_K && editLink) {
             editLink();
             return;
@@ -174,6 +308,7 @@ class TextEditor : public QTextEdit {
     void paintEvent(QPaintEvent *event) override {
         QTextEdit::paintEvent(event);
         QPainter p(viewport());
+        drawPictureFrame(p);
         if (paginated) {
             auto setup = documentPage(document());
             int count = document()->pageCount();
@@ -224,8 +359,54 @@ class TextEditor : public QTextEdit {
     }
 
 public:
+    TextEditor() {
+        viewport()->setMouseTracking(true);
+        // A grip extends beyond the selected character's normal repaint area.
+        auto outline = [this] {
+            auto current = pictureRect(textCursor());
+            if (!previousOutline.isEmpty())
+                viewport()->update(previousOutline.adjusted(-9, -9, 9, 9));
+            if (!current.isEmpty())
+                viewport()->update(current.adjusted(-9, -9, 9, 9));
+            previousOutline = current;
+        };
+        connect(this, &QTextEdit::selectionChanged, this, outline);
+        connect(this, &QTextEdit::textChanged, this, outline);
+    }
+    bool cancelPictureDrag() {
+        if (!pictureDrag)
+            return false;
+        pictureDrag.reset();
+        viewport()->setCursor(Qt::IBeamCursor);
+        viewport()->update();
+        return true;
+    }
+    QRect pictureRect(QTextCursor cursor) const {
+        if (cursor.isNull() || cursor.selectionEnd() - cursor.selectionStart() != 1 ||
+            !cursor.charFormat().isImageFormat())
+            return {};
+        auto image = cursor.charFormat().toImageFormat();
+        QSize size(qRound(image.width()), qRound(image.height()));
+        if (size.isEmpty())
+            return {};
+        cursor.setPosition(cursor.selectionStart());
+        auto caret = cursorRect(cursor);
+        auto block = cursor.block();
+        auto line = block.layout()->lineForTextPosition(cursor.position() - block.position());
+        if (!line.isValid())
+            return {};
+        int x = caret.left();
+        if (block.textDirection() == Qt::RightToLeft)
+            x -= size.width();
+        // Inline pictures occupy the space above the text baseline.
+        return QRect(QPoint(x, caret.top() + qRound(line.ascent()) - size.height()), size);
+    }
     std::function<void(QTextCursor)> editEquation;
     std::function<void()> editLink;
+    std::function<void(const QMimeData *)> pastePicture;
+    std::function<void(QTextCursor)> resizePicture;
+    std::function<void(QMenu *, QTextCursor)> pictureActions;
+    std::function<void(QTextCursor)> styleTable;
     bool painting = false;
     std::function<void()> applyPaint;
     bool paginated = QSettings().value("view/pages", true).toBool();
@@ -248,6 +429,11 @@ public:
     static QTextCursor pictureAt(QTextCursor cursor) {
         auto doc = cursor.document();
         int at = cursor.position();
+        if (cursor.hasSelection()) {
+            if (cursor.selectionEnd() - cursor.selectionStart() != 1 || !cursor.charFormat().isImageFormat())
+                return {};
+            at = cursor.selectionStart();
+        }
         for (int pos : {at, at - 1}) {
             if (pos < 0 || pos >= doc->characterCount() - 1 ||
                 doc->characterAt(pos) != QChar::ObjectReplacementCharacter)
@@ -259,29 +445,6 @@ public:
         }
         return {};
     }
-    void resizePicture(QTextCursor cursor) {
-        if (isReadOnly() || cursor.isNull())
-            return;
-        auto image = cursor.charFormat().toImageFormat();
-        if (image.width() <= 0 || image.height() <= 0)
-            return;
-        const double ratio = image.height() / image.width();
-        auto area = pictureArea();
-        int max = qMax(1, qMin(area.width(), qFloor(area.height() / ratio)));
-        bool ok = false;
-        // The text editor lives inside a zoomed QGraphicsProxyWidget. Keep
-        // the modal dialog on the desktop, independent of document zoom.
-        int width = QInputDialog::getInt(QApplication::activeWindow(), "Размер рисунка",
-                                         "Ширина в пикселях с сохранением пропорций",
-                                         qMin(max, qRound(image.width())), 1, max, 1, &ok);
-        if (!ok)
-            return;
-        image.setWidth(width);
-        image.setHeight(qMax(1, qRound(width * ratio)));
-        cursor.setCharFormat(image);
-        setTextCursor(cursor);
-        setFocus();
-    }
     void tableActions(QMenu *menu, QTextCursor cursor) {
         auto table = cursor.currentTable();
         if (!table || isReadOnly())
@@ -290,12 +453,15 @@ public:
         if (!at.isValid())
             return;
         menu->addSeparator();
-        auto add = [&](QString label, bool row, int offset, bool remove) {
+        if (styleTable)
+            menu->addAction(glyph("palette"), "Оформление таблицы…", this,
+                            [this, cursor] { styleTable(cursor); });
+        auto add = [&](QString label, bool row, int offset, bool remove, bool duplicate = false) {
             int length = row ? table->rows() : table->columns();
             bool allowed = remove ? length > 1
                                   : ((row || length < 63) &&
                                      (length + 1) * (row ? table->columns() : table->rows()) <= 100000);
-            auto task = [this, cursor, row, offset, remove]() mutable {
+            auto task = [this, cursor, row, offset, remove, duplicate]() mutable {
                 auto grid = cursor.currentTable();
                 if (isReadOnly() || !grid)
                     return;
@@ -317,6 +483,18 @@ public:
                     else
                         grid->insertColumns(c, 1);
                 }
+                if (duplicate) {
+                    for (int j = 0; j < grid->columns(); ++j) {
+                        auto from = grid->cellAt(r - 1, j);
+                        auto range = from.firstCursorPosition();
+                        range.setPosition(from.lastPosition(), QTextCursor::KeepAnchor);
+                        auto target = grid->cellAt(r, j).firstCursorPosition();
+                        target.setBlockFormat(from.firstCursorPosition().blockFormat());
+                        if (range.hasSelection())
+                            target.insertFragment(range.selection());
+                    }
+                }
+                blueTable::apply(grid, blueTable::style(grid->format()));
                 cursor.endEditBlock();
                 setTextCursor(grid->cellAt(qMin(r, grid->rows() - 1), qMin(c, grid->columns() - 1))
                                   .firstCursorPosition());
@@ -326,18 +504,28 @@ public:
         };
         add("Вставить строку выше", true, 0, false);
         add("Вставить строку ниже", true, 1, false);
+        add("Дублировать строку", true, 1, false, true);
         add("Вставить столбец слева", false, 0, false);
         add("Вставить столбец справа", false, 1, false);
         add("Удалить строку", true, 0, true);
         add("Удалить столбец", false, 0, true);
+        menu->addAction("Удалить таблицу", this, [this, cursor]() mutable {
+            if (isReadOnly() || !cursor.currentTable())
+                return;
+            auto table = cursor.currentTable();
+            cursor.beginEditBlock();
+            table->removeRows(0, table->rows());
+            cursor.endEditBlock();
+            setTextCursor(cursor);
+            setFocus();
+        });
     }
     QMenu *buildMenu(QPoint pos) {
         auto menu = createStandardContextMenu(pos);
         tableActions(menu, cursorForPosition(pos));
         auto picture = pictureAt(cursorForPosition(pos));
-        if (!isReadOnly() && !picture.isNull())
-            menu->addAction(glyph("scaling"), "Размер рисунка…", this,
-                            [this, picture] { resizePicture(picture); });
+        if (!picture.isNull() && pictureActions)
+            pictureActions(menu, picture);
         auto found = equations::nearby(cursorForPosition(pos));
         if (!isReadOnly() && !found.isNull() && editEquation)
             menu->addAction("Изменить уравнение…", this, [this, found] { editEquation(found); });
@@ -346,6 +534,9 @@ public:
             menu->addAction(glyph("clipboard-paste"), "Вставить с оформлением     Ctrl+V", this,
                             &QTextEdit::paste)
                 ->setEnabled(canPaste());
+            if (pastePicture && pictures::available(QApplication::clipboard()->mimeData()))
+                menu->addAction(glyph("blue-picture"), "Вставить как рисунок", this,
+                                [this] { pastePicture(QApplication::clipboard()->mimeData()); });
             menu->addAction(glyph("letter-text"), "Вставить без оформления     Ctrl+Shift+V", this,
                             &TextEditor::plainPaste)
                 ->setEnabled(canPaste());
@@ -499,6 +690,7 @@ class Blue : public OfficeWindow {
             data = readWord(next, name, asTemplate);
             current = std::move(next);
         });
+        edit->cancelPictureDrag();
         stopPainter();
         sample.reset();
         findBar->hide();
@@ -1640,12 +1832,11 @@ class Blue : public OfficeWindow {
         }
         paper->focusEditor();
     }
-    void picture(QString filename = {}) {
+    void placePicture(QTextCursor cursor, pictures::Source input, bool replace = false) {
         if (edit->isReadOnly())
             return;
-        auto cursor = edit->textCursor();
         if (metadata["format"] != "docx")
-            throw QString("Вставка рисунков доступна в DOCX.");
+            throw QString("Вставка и изменение рисунков доступны в DOCX.");
         if (cursor.currentTable() || cursor.currentList() || cursor.hasComplexSelection() ||
             cursor.document()->findBlock(cursor.selectionStart()) !=
                 cursor.document()->findBlock(cursor.selectionEnd()))
@@ -1654,33 +1845,38 @@ class Blue : public OfficeWindow {
         for (auto f = block.begin(); !f.atEnd(); ++f)
             if (equations::isEquation(f.fragment().charFormat()))
                 throw QString("Разместите рисунок и уравнение в разных абзацах.");
-        if (filename.isEmpty())
-            filename = QFileDialog::getOpenFileName(this, "Вставить рисунок", {},
-                                                    "Рисунки (*.png *.jpg *.jpeg *.PNG *.JPG *.JPEG)");
-        if (filename.isEmpty())
-            return;
-
         auto draft = wordEdits(edit->document(), metadata);
-        QImage image;
+        // Replacing a picture, including pasting over a selection, mustn't
+        // count the old image against the exported document's limits.
+        auto &pending = draft.pictures;
+        for (int i = pending.size() - 1; i >= 0; --i)
+            if (pending.at(i).position >= cursor.selectionStart() && pending.at(i).position < cursor.selectionEnd())
+                pending.removeAt(i);
+        auto &image = input.pixels;
         worker.run([&](Engine &) {
-            image = loadPictureFile(filename);
-            // Deleting an object doesn't release its resource until the undo
-            // history is discarded. Also bound this retained memory.
-            if (picturePixels + qint64(image.width()) * image.height() > 40'000'000)
+            if (!input.file.isEmpty())
+                image = loadPictureFile(input.file);
+            else if (!input.encoded.isEmpty())
+                image = loadPictureBytes(std::move(input.encoded));
+            qint64 pixels = qint64(image.width()) * image.height();
+            if (image.isNull() || image.width() > 4096 || image.height() > 4096 || pixels > 8'000'000)
+                throw QString("Выберите рисунок до 8 мегапикселей и не более 4096 пикселей по каждой стороне.");
+            // Deleted objects still need their resources for Undo.
+            if (picturePixels + pixels > 40'000'000)
                 throw QString("В памяти редактора слишком много рисунков. Сохраните документ и откройте его снова.");
-            auto pending = draft;
-            pending.pictures.append(WordDraft::Picture{0, 0, image.size(), image});
-            pending.encodedPictures();
+            image = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            image.setDevicePixelRatio(1);
+            pending.append(WordDraft::Picture{0, 0, image.size(), image});
+            draft.encodedPictures();
         });
-        auto size = image.size();
-        auto area = edit->pictureArea();
-        if (size.width() > area.width() || size.height() > area.height())
-            size.scale(area, Qt::KeepAspectRatio);
-
+        auto size = input.extent.isEmpty() ? image.size() : input.extent;
+        if (replace && input.extent.isEmpty())
+            size.scale(pictures::fromSelection(cursor).extent, Qt::KeepAspectRatio);
+        size = pictures::fit(size, edit->pictureArea());
         QTextImageFormat format;
         format.setName("blue-picture:/" + QUuid::createUuid().toString(QUuid::WithoutBraces));
-        format.setWidth(qMax(1, size.width()));
-        format.setHeight(qMax(1, size.height()));
+        format.setWidth(size.width());
+        format.setHeight(size.height());
         edit->document()->addResource(QTextDocument::ImageResource, QUrl(format.name()), image);
         picturePixels += qint64(image.width()) * image.height();
         auto previous = cursor.charFormat();
@@ -1688,30 +1884,114 @@ class Blue : public OfficeWindow {
         cursor.removeSelectedText();
         cursor.insertImage(format);
         cursor.endEditBlock();
-        cursor.setCharFormat(previous.isImageFormat() ? QTextCharFormat() : previous);
+        if (replace)
+            cursor.setPosition(cursor.position() - 1, QTextCursor::KeepAnchor);
+        else
+            cursor.setCharFormat(previous.isImageFormat() ? QTextCharFormat() : previous);
         edit->setTextCursor(cursor);
         paper->focusEditor();
         paper->reveal();
     }
-    void table() {
-        if (edit->isReadOnly() || edit->textCursor().currentTable())
+    void picture(QString filename = {}, QTextCursor replace = {}) {
+        if (edit->isReadOnly())
             return;
-        QDialog dlg(this);
-        dlg.setWindowTitle("Вставка таблицы");
-        auto form = new QFormLayout(&dlg);
-        auto rows = new QSpinBox, cols = new QSpinBox;
-        rows->setRange(1, 500);
-        rows->setValue(4);
-        cols->setRange(1, 20);
-        cols->setValue(3);
-        form->addRow("Строки", rows);
-        form->addRow("Столбцы", cols);
-        auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
-        form->addRow(buttons);
-        connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-        connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-        if (dlg.exec() == QDialog::Accepted)
-            edit->textCursor().insertTable(rows->value(), cols->value(), tableStyle());
+        if (filename.isEmpty())
+            filename = QFileDialog::getOpenFileName(this, replace.isNull() ? "Вставить рисунок" : "Заменить рисунок",
+                                                    {}, "Рисунки (*.png *.jpg *.jpeg *.PNG *.JPG *.JPEG)");
+        if (filename.isEmpty())
+            return;
+        pictures::Source input;
+        input.file = filename;
+        placePicture(replace.isNull() ? edit->textCursor() : replace, input, !replace.isNull());
+    }
+    void pictureTools(QTextCursor cursor) {
+        if (edit->isReadOnly())
+            return;
+        auto before = pictures::fromSelection(cursor);
+        auto result = pictures::edit(this, before, edit->pictureArea());
+        if (!result)
+            return;
+        if (result->pixels.cacheKey() != before.pixels.cacheKey()) {
+            placePicture(cursor, *result, true);
+            return;
+        }
+        if (before.extent != result->extent) {
+            auto format = cursor.charFormat().toImageFormat();
+            format.setWidth(result->extent.width());
+            format.setHeight(result->extent.height());
+            cursor.setCharFormat(format);
+        }
+        edit->setTextCursor(cursor);
+        paper->focusEditor();
+    }
+    void exportPicture(QTextCursor cursor, QString name = {}) {
+        auto image = pictures::fromSelection(cursor).pixels;
+        if (image.isNull())
+            throw QString("Выберите рисунок для сохранения.");
+        if (name.isEmpty())
+            name = destination("png", "Рисунок");
+        if (name.isEmpty())
+            return;
+        worker.run([&](Engine &) {
+            // Export the stored pixels, independently of page size and zoom.
+            QImage view(image.constBits(), image.width(), image.height(), image.bytesPerLine(), image.format());
+            QByteArray png;
+            QBuffer output(&png);
+            if (!output.open(QIODevice::WriteOnly) || !view.save(&output, "PNG"))
+                throw QString("Не удалось преобразовать рисунок в PNG.");
+            writeBytes(name, png);
+        });
+        message("Рисунок сохранён в PNG");
+    }
+    void pictureMenu(QMenu *menu, QTextCursor pictureCursor) {
+        if (pictureCursor.isNull())
+            return;
+        menu->addSeparator();
+        menu->addAction(glyph("copy"), "Копировать рисунок", this, [pictureCursor] {
+            if (auto data = pictures::copy(pictureCursor))
+                QApplication::clipboard()->setMimeData(data);
+        });
+        menu->addAction(glyph("file-down"), "Сохранить как PNG…", this,
+                        [this, pictureCursor] { attempt([&] { exportPicture(pictureCursor); }); });
+        if (edit->isReadOnly())
+            return;
+        menu->addAction(glyph("scaling"), "Формат рисунка…", this,
+                        [this, pictureCursor] { edit->resizePicture(pictureCursor); });
+        menu->addAction(glyph("blue-picture"), "Заменить рисунок из файла…", this,
+                        [this, pictureCursor] { attempt([&] { picture({}, pictureCursor); }); });
+        menu->addAction(glyph("clipboard-paste"), "Заменить рисунок из буфера", this, [this, pictureCursor] {
+            attempt([&] {
+                auto source = pictures::fromClipboard(QApplication::clipboard()->mimeData());
+                source.extent = {};
+                placePicture(pictureCursor, source, true);
+            });
+        })->setEnabled(pictures::available(QApplication::clipboard()->mimeData()));
+        menu->addAction(glyph("eraser"), "Удалить рисунок", this, [this, pictureCursor]() mutable {
+            if (!edit->isReadOnly()) {
+                pictureCursor.removeSelectedText();
+                edit->setTextCursor(pictureCursor);
+                paper->focusEditor();
+            }
+        });
+    }
+    void table(QTextCursor target = {}) {
+        if (edit->isReadOnly())
+            return;
+        auto cursor = target.isNull() ? edit->textCursor() : target;
+        auto grid = cursor.currentTable();
+        if (!grid && cursor.hasComplexSelection())
+            return;
+        auto choice = blueTable::dialog(this, grid);
+        if (!choice)
+            return;
+        cursor.beginEditBlock();
+        if (!grid)
+            grid = cursor.insertTable(choice->rows, choice->columns, tableStyle());
+        blueTable::apply(grid, choice->style);
+        cursor.endEditBlock();
+        edit->setTextCursor(cursor);
+        paper->focusEditor();
+        paper->reveal();
     }
     void insertSymbol(QString symbol, bool pair = false) {
         auto cursor = edit->textCursor();
@@ -1933,6 +2213,8 @@ class Blue : public OfficeWindow {
             replacement->selectAll();
         });
         shortcut(Qt::Key_Escape, [this, close] {
+            if (edit->cancelPictureDrag())
+                return;
             if (edit->painting)
                 stopPainter();
             else
@@ -1947,6 +2229,13 @@ class Blue : public OfficeWindow {
             home, [this] { edit->paste(); }, [this] { edit->cut(); }, [this] { edit->copy(); });
         paste->addAction("С исходным оформлением     Ctrl+V", edit, &QTextEdit::paste);
         paste->addAction("Только текст     Ctrl+Shift+V", edit, &TextEditor::plainPaste);
+        edit->pastePicture = [this](const QMimeData *data) {
+            attempt([&] { placePicture(edit->textCursor(), pictures::fromClipboard(data)); });
+        };
+        edit->resizePicture = [this](QTextCursor cursor) { attempt([&] { pictureTools(cursor); }); };
+        edit->pictureActions = [this](QMenu *menu, QTextCursor cursor) { pictureMenu(menu, cursor); };
+        auto pasteImage = [this] { edit->pastePicture(QApplication::clipboard()->mimeData()); };
+        paste->addAction(glyph("blue-picture"), "Как рисунок", this, pasteImage);
         shortcut(QKeySequence("Ctrl+Shift+V"), [this] { edit->plainPaste(); });
         auto font = group(home, "Шрифт");
         auto line = row();
@@ -2159,8 +2448,70 @@ class Blue : public OfficeWindow {
         auto newEquation = [this] { equation(edit->textCursor()); };
         button(group(insert, "Математика"), "sigma", "Уравнение", newEquation, true);
         shortcut(QKeySequence("Alt+="), newEquation);
-        button(group(insert, "Иллюстрации"), "blue-picture", "Рисунок", [this] { picture(); }, true);
-        button(group(insert, "Таблицы"), "table-2", "Таблица", [this] { table(); }, true);
+        auto splitButton = [](QToolButton *button, QMenu *menu) {
+            button->setMenu(menu);
+            button->setPopupMode(QToolButton::MenuButtonPopup);
+            button->setMinimumWidth(button->fontMetrics().horizontalAdvance(button->text()) + 40);
+        };
+        auto imageButton = button(group(insert, "Иллюстрации"), "blue-picture", "Рисунок",
+                                  [this] { picture(); }, true);
+        auto images = new QMenu(imageButton);
+        splitButton(imageButton, images);
+        imageButton->setToolTip("Вставить рисунок. В меню доступны команды для выбранного рисунка.");
+        connect(images, &QMenu::aboutToShow, this, [this, images, pasteImage] {
+            images->clear();
+            images->addAction("Рисунок из файла…", this, [this] { attempt([this] { picture(); }); })
+                ->setEnabled(!edit->isReadOnly());
+            images->addAction("Рисунок из буфера", this, pasteImage)
+                ->setEnabled(!edit->isReadOnly() && pictures::available(QApplication::clipboard()->mimeData()));
+            pictureMenu(images, TextEditor::pictureAt(edit->textCursor()));
+        });
+        edit->styleTable = [this](QTextCursor cursor) { attempt([&] { table(cursor); }); };
+        auto tableButton = button(group(insert, "Таблицы"), "table-2", "Таблица", [this] { table(); }, true);
+        tableButton->setToolTip("Вставить таблицу или изменить оформление текущей таблицы");
+        auto tables = new QMenu(tableButton);
+        splitButton(tableButton, tables);
+        connect(tables, &QMenu::aboutToShow, this, [this, tables] {
+            tables->clear();
+            if (edit->textCursor().currentTable() && !edit->isReadOnly())
+                edit->tableActions(tables, edit->textCursor());
+            else
+                tables->addAction("Вставить таблицу…", this, [this] { attempt([this] { table(); }); })
+                    ->setEnabled(!edit->isReadOnly());
+        });
+        // Show only the tools for the current selection on the Home tab.
+        // Keep all insert commands available independently on Insert.
+        auto formatImage = button(home, "scaling", "Формат рисунка", [this] {
+            auto cursor = TextEditor::pictureAt(edit->textCursor());
+            if (!cursor.isNull())
+                pictureTools(cursor);
+        }, true);
+        auto imageCommands = new QMenu(formatImage);
+        splitButton(formatImage, imageCommands);
+        connect(imageCommands, &QMenu::aboutToShow, this, [this, imageCommands] {
+            imageCommands->clear();
+            pictureMenu(imageCommands, TextEditor::pictureAt(edit->textCursor()));
+        });
+        auto formatTable = button(home, "palette", "Стиль таблицы", [this] {
+            if (edit->textCursor().currentTable())
+                table();
+        }, true);
+        splitButton(formatTable, tables);
+        home->setAlignment(formatImage, Qt::AlignTop);
+        home->setAlignment(formatTable, Qt::AlignTop);
+        auto context = [this, formatImage, formatTable] {
+            auto cursor = edit->textCursor();
+            const bool image = !edit->isReadOnly() && !TextEditor::pictureAt(cursor).isNull();
+            const bool grid = !edit->isReadOnly() && cursor.currentTable();
+            formatImage->setVisible(image);
+            formatTable->setVisible(grid);
+            formatImage->setEnabled(image);
+            formatTable->setEnabled(grid);
+        };
+        connect(edit, &QTextEdit::cursorPositionChanged, this, context);
+        connect(edit, &QTextEdit::selectionChanged, this, context);
+        connect(edit, &QTextEdit::textChanged, this, context);
+        context();
         auto textGroup = row();
         group(insert, "Текст")->addLayout(textGroup);
         button(

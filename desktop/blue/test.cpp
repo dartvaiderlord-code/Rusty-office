@@ -231,6 +231,266 @@ class BlueTest {
         REQUIRE(win.openFile({}));
     }
 
+    static void trigger(QMenu *menu, const QString &label) {
+        for (auto action : menu->actions()) {
+            if (action->text() == label) {
+                REQUIRE(action->isEnabled());
+                action->trigger();
+                return;
+            }
+        }
+        qFatal("Missing action: %s", qPrintable(label));
+    }
+
+    static void checkPictures(Blue &win, const QTemporaryDir &tmp) {
+        REQUIRE(win.openFile({}));
+        auto doc = win.edit->document();
+        auto clipboard = QApplication::clipboard();
+        QImage tile(180, 120, QImage::Format_ARGB32_Premultiplied);
+        tile.fill(QColor("#186fac"));
+        QPainter painter(&tile);
+        painter.fillRect(0, 0, 90, 60, QColor("#e6bc34"));
+        painter.fillRect(85, 50, 50, 50, QColor("#339a79"));
+        painter.end();
+        clipboard->setImage(tile);
+        win.edit->insertPlainText("📘 Фото ");
+        QTest::keyClick(win.paper, Qt::Key_V, Qt::ControlModifier);
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 1);
+        auto selectImage = [&] {
+            auto pos = win.edit->toPlainText().indexOf(QChar::ObjectReplacementCharacter);
+            REQUIRE(pos >= 0);
+            QTextCursor cursor(win.edit->document());
+            cursor.setPosition(pos);
+            auto at = TextEditor::pictureAt(cursor);
+            REQUIRE(!at.isNull());
+            win.edit->setTextCursor(at);
+            return at;
+        };
+        auto value = [&] { return pictures::fromSelection(selectImage()); };
+        REQUIRE(value().pixels == tile);
+        REQUIRE(value().extent == tile.size());
+        QTest::qWait(290);
+        REQUIRE(win.grab().save("blue-context.png"));
+        auto viewport = win.edit->viewport();
+        auto frame = win.edit->pictureRect(win.edit->textCursor());
+        REQUIRE(frame.size() == tile.size());
+        win.edit->moveCursor(QTextCursor::Start);
+        QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, frame.center());
+        REQUIRE(win.edit->textCursor().hasSelection() && win.edit->textCursor().charFormat().isImageFormat());
+        auto drag = [&](QPoint delta, bool cancel) {
+            auto start = win.edit->pictureRect(win.edit->textCursor()).bottomRight();
+            QTest::mousePress(viewport, Qt::LeftButton, Qt::NoModifier, start);
+            QMouseEvent move(QEvent::MouseMove, start + delta, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(viewport, &move);
+            REQUIRE(pictures::fromSelection(win.edit->textCursor()).extent == tile.size());
+            if (cancel)
+                QTest::keyClick(win.paper, Qt::Key_Escape);
+            QTest::mouseRelease(viewport, Qt::LeftButton, Qt::NoModifier, start + delta);
+        };
+        drag({60, 40}, true);
+        REQUIRE(value().extent == tile.size());
+        drag({90, 60}, false);
+        REQUIRE(value().extent == QSize(270, 180));
+        REQUIRE(value().pixels == tile);
+        auto exported = tmp.filePath("Выбранный рисунок.png");
+        win.exportPicture(selectImage(), exported);
+        REQUIRE(QImage(exported).convertToFormat(tile.format()) == tile);
+        win.history(false);
+        REQUIRE(value().extent == tile.size());
+        // Real mouse input arrives through the zoomed graphics proxy.
+        win.statusBar()->clearMessage();
+        win.setZoom(150);
+        QTest::qWait(50);
+        auto surface = win.paper->viewport();
+        auto corner = viewport->mapTo(win.edit, frame.bottomRight());
+        auto start = win.paper->mapFromScene(corner);
+        auto end = win.paper->mapFromScene(corner + QPoint(60, 40));
+        QTest::mousePress(surface, Qt::LeftButton, Qt::NoModifier, start);
+        QMouseEvent move(QEvent::MouseMove, end, surface->mapToGlobal(end),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(surface, &move);
+        REQUIRE(win.grab().save("blue-drag.png"));
+        QTest::mouseRelease(surface, Qt::LeftButton, Qt::NoModifier, end);
+        REQUIRE(value().extent == QSize(240, 160));
+        win.history(false);
+        REQUIRE(value().extent == tile.size());
+        win.setZoom(100);
+        QTest::keyClick(win.paper, Qt::Key_C, Qt::ControlModifier);
+        REQUIRE(clipboard->mimeData()->hasImage());
+        REQUIRE(clipboard->image().size() == tile.size());
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QPushButton *>("rotateRight"));
+            dlg->findChild<QPushButton *>("rotateRight")->click();
+            dlg->findChild<QSpinBox *>("cropLeft")->setValue(20);
+            dlg->findChild<QCheckBox *>("pictureLock")->setChecked(false);
+            dlg->findChild<QSpinBox *>("pictureWidth")->setValue(110);
+            dlg->findChild<QSpinBox *>("pictureHeight")->setValue(160);
+            REQUIRE(dlg->grab().save("blue-picture.png"));
+            dlg->accept();
+        });
+        win.edit->resizePicture(selectImage());
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        REQUIRE(value().extent == QSize(110, 160));
+        REQUIRE(value().pixels.pixelColor(99, 0) == QColor("#e6bc34"));
+        win.history(false);
+        REQUIRE(value().pixels == tile);
+        win.history(true);
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        auto command = [&](QString title) {
+            QMenu menu;
+            win.pictureMenu(&menu, selectImage());
+            trigger(&menu, title);
+        };
+        command("Копировать рисунок");
+        win.edit->moveCursor(QTextCursor::End);
+        win.edit->paste();
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 2);
+        REQUIRE(pictures::fromSelection(TextEditor::pictureAt(win.edit->textCursor())).extent == QSize(110, 160));
+        command("Удалить рисунок");
+        REQUIRE(win.edit->toPlainText().count(QChar::ObjectReplacementCharacter) == 1);
+        clipboard->setImage(tile);
+        command("Заменить рисунок из буфера");
+        REQUIRE(value().pixels == tile);
+        win.history(false);
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        QByteArray png;
+        QBuffer buffer(&png);
+        REQUIRE(buffer.open(QIODevice::WriteOnly) && tile.save(&buffer, "PNG"));
+        auto data = new QMimeData;
+        data->setData("image/png", png);
+        data->setHtml("<img src='https://example.invalid/photo.png'>");
+        data->setText("https://example.invalid/photo.png");
+        clipboard->setMimeData(data);
+        REQUIRE(win.edit->canPaste());
+        win.edit->paste();
+        REQUIRE(value().pixels.size() == tile.size());
+        win.history(false);
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        auto where = win.edit->cursorRect().center();
+        std::unique_ptr<QMenu> context(win.edit->buildMenu(where));
+        trigger(context.get(), "Вставить как рисунок");
+        REQUIRE(value().pixels.size() == tile.size());
+        win.history(false);
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        auto saved = tmp.filePath("Обрезка.docx");
+        REQUIRE(win.saveFile(saved) && win.openFile(saved));
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        REQUIRE(value().extent == QSize(110, 160));
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QSpinBox *>("pictureWidth"));
+            dlg->findChild<QSpinBox *>("pictureWidth")->setValue(55);
+            REQUIRE(dlg->findChild<QSpinBox *>("pictureHeight")->value() == 80);
+            dlg->accept();
+        });
+        win.edit->resizePicture(selectImage());
+        auto changes = win.source->changes(WordSnapshot(doc));
+        REQUIRE(changes && changes->size() == 1);
+        REQUIRE(changes->first().toObject()["op"] == "patch_picture_size");
+        REQUIRE(changes->first().toObject()["offset"] == 7);
+        auto resized = tmp.filePath("Масштаб.docx");
+        REQUIRE(win.saveFile(resized) && win.source && win.openFile(resized));
+        REQUIRE(value().pixels.size() == QSize(100, 180));
+        REQUIRE(value().extent == QSize(55, 80));
+        REQUIRE(win.openFile({}));
+    }
+
+    static void checkTables(Blue &win, const QTemporaryDir &tmp) {
+        REQUIRE(win.openFile({}));
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QToolButton *>("tablePreset2"));
+            dlg->findChild<QSpinBox *>("tableColumns")->setValue(2);
+            dlg->findChild<QToolButton *>("tablePreset2")->click();
+            auto color = dlg->findChild<QPushButton *>("tableColor_fill");
+            REQUIRE(color && color->menu());
+            auto palette = color->menu();
+            palette->popup(dlg->mapToGlobal(QPoint(15, 15)));
+            REQUIRE(palette->findChildren<QToolButton *>().size() == 60);
+            REQUIRE(palette->grab().save("blue-colors.png"));
+            for (auto chip : palette->findChildren<QToolButton *>())
+                if (chip->toolTip() == "#FFFFFF")
+                    chip->click();
+            REQUIRE(!palette->isVisible());
+            REQUIRE(dlg->grab().save("blue-table.png"));
+            dlg->accept();
+        });
+        win.table();
+        auto table = win.edit->textCursor().currentTable();
+        REQUIRE(table && table->rows() == 4 && table->columns() == 2);
+        REQUIRE(table->format().headerRowCount() == 1);
+        auto checkColors = [](QTextTable *grid, Obj style) {
+            REQUIRE(blueTable::style(grid->format()) == style);
+            for (int r = 0; r < grid->rows(); ++r)
+                for (int c = 0; c < grid->columns(); ++c)
+                    REQUIRE(grid->cellAt(r, c).format().background().color() == blueTable::rowColor(style, r));
+        };
+        checkColors(table, blueTable::preset(2));
+        table->cellAt(0, 0).firstCursorPosition().insertText("Заголовок");
+        QTextCharFormat bold;
+        bold.setFontWeight(QFont::Bold);
+        table->cellAt(1, 0).firstCursorPosition().insertText("Строка", bold);
+        auto row = table->cellAt(1, 0).firstCursorPosition();
+        QMenu menu;
+        win.edit->tableActions(&menu, row);
+        trigger(&menu, "Дублировать строку");
+        REQUIRE(table->rows() == 5);
+        REQUIRE(table->cellAt(2, 0).firstCursorPosition().block().text() == "Строка");
+        REQUIRE(table->cellAt(2, 0).lastCursorPosition().charFormat().font().bold());
+        checkColors(table, blueTable::preset(2));
+        win.history(false);
+        REQUIRE(table->rows() == 4);
+        win.edit->setTextCursor(table->cellAt(3, 1).firstCursorPosition());
+        QTest::keyClick(win.edit, Qt::Key_Tab);
+        REQUIRE(table->rows() == 5);
+        checkColors(table, blueTable::preset(2));
+        win.history(false);
+        REQUIRE(table->rows() == 4);
+        auto saved = tmp.filePath("Стили таблиц.docx");
+        REQUIRE(win.saveFile(saved) && win.openFile(saved));
+        auto found = win.edit->document()->find("Строка");
+        table = found.currentTable();
+        REQUIRE(table && found.charFormat().font().bold());
+        checkColors(table, blueTable::preset(2));
+        win.edit->setTextCursor(found);
+        QTest::qWait(290);
+        REQUIRE(win.grab().save("blue-table-context.png"));
+        QTimer::singleShot(40, &win, [] {
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QToolButton *>("tablePreset4"));
+            dlg->findChild<QToolButton *>("tablePreset4")->click();
+            dlg->findChild<QCheckBox *>("tableBorders")->setChecked(false);
+            dlg->accept();
+        });
+        win.table();
+        auto updated = blueTable::preset(4);
+        updated["border"] = "none";
+        checkColors(table, updated);
+        REQUIRE(table->format().border() == 0);
+        auto changes = win.source->changes(WordSnapshot(win.edit->document()));
+        REQUIRE(changes && changes->size() == 1);
+        REQUIRE(changes->first().toObject()["op"] == "patch_table_style");
+        win.history(false);
+        checkColors(table, blueTable::preset(2));
+        win.history(true);
+        checkColors(table, updated);
+        found.insertText("Новая строка", found.charFormat());
+        auto patched = tmp.filePath("Заливка.docx");
+        REQUIRE(win.saveFile(patched) && win.source && win.openFile(patched));
+        auto replacement = win.edit->document()->find("Новая строка");
+        table = replacement.currentTable();
+        REQUIRE(table && replacement.charFormat().font().bold());
+        checkColors(table, updated);
+        QMenu remove;
+        win.edit->tableActions(&remove, replacement);
+        trigger(&remove, "Удалить таблицу");
+        REQUIRE(win.edit->document()->find("Новая строка").isNull());
+        win.history(false);
+        REQUIRE(win.edit->document()->find("Новая строка").currentTable());
+        REQUIRE(win.openFile({}));
+    }
+
     static void checkStories(Blue &win, const QTemporaryDir &tmp) {
         Array parts;
         QByteArray snapshot;
@@ -448,6 +708,8 @@ public:
         checkRibbonGeometry(win);
         checkTemplate(win);
         checkEditing(win, tmp);
+        checkPictures(win, tmp);
+        checkTables(win, tmp);
         QTest::qWait(100);
         QTest::keyClicks(win.paper, "Alpha");
         REQUIRE(win.edit->toPlainText() == "Alpha");
@@ -852,9 +1114,9 @@ public:
         auto selected = TextEditor::pictureAt(at);
         REQUIRE(!selected.isNull());
         QTimer::singleShot(40, &win, [] {
-            auto dlg = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
-            REQUIRE(dlg);
-            dlg->setIntValue(48);
+            auto dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            REQUIRE(dlg && dlg->findChild<QSpinBox *>("pictureWidth"));
+            dlg->findChild<QSpinBox *>("pictureWidth")->setValue(48);
             dlg->accept();
         });
         win.edit->resizePicture(selected);
