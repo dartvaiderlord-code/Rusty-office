@@ -1,58 +1,10 @@
 #pragma once
-#include <QtCore>
+#include "formula_catalog.h"
 
 // Excel stores invariant function names and separators in XLSX. Normalize only
 // text entered by a user, never formulas read from an existing package.
 inline QString invariantFormula(const QString &input) {
-    static const QHash<QString, QString> names{
-        {"СУММ", "SUM"}, {"СРЗНАЧ", "AVERAGE"}, {"МИН", "MIN"}, {"МАКС", "MAX"},
-        {"СЧЁТ", "COUNT"}, {"СЧЕТ", "COUNT"}, {"СЧЁТЗ", "COUNTA"}, {"СЧЕТЗ", "COUNTA"},
-        {"СЧИТАТЬПУСТОТЫ", "COUNTBLANK"}, {"СЧЁТЕСЛИ", "COUNTIF"}, {"СЧЕТЕСЛИ", "COUNTIF"},
-        {"СЧЁТЕСЛИМН", "COUNTIFS"}, {"СЧЕТЕСЛИМН", "COUNTIFS"}, {"СУММЕСЛИ", "SUMIF"},
-        {"СУММЕСЛИМН", "SUMIFS"}, {"СРЗНАЧЕСЛИ", "AVERAGEIF"}, {"СРЗНАЧЕСЛИМН", "AVERAGEIFS"},
-        {"СУММПРОИЗВ", "SUMPRODUCT"}, {"ПРОИЗВЕД", "PRODUCT"}, {"ПРОМЕЖУТОЧНЫЕ.ИТОГИ", "SUBTOTAL"},
-        {"ЕСЛИ", "IF"}, {"ЕСЛИОШИБКА", "IFERROR"}, {"И", "AND"}, {"ИЛИ", "OR"}, {"НЕ", "NOT"},
-        {"ИСТИНА", "TRUE"}, {"ЛОЖЬ", "FALSE"}, {"ЕПУСТО", "ISBLANK"}, {"ЕЧИСЛО", "ISNUMBER"},
-        {"ЕТЕКСТ", "ISTEXT"}, {"ЕОШИБКА", "ISERROR"}, {"ЕНД", "ISNA"}, {"НД", "NA"},
-        {"ВПР", "VLOOKUP"}, {"ГПР", "HLOOKUP"}, {"ПРОСМОТР", "LOOKUP"}, {"ИНДЕКС", "INDEX"},
-        {"ПОИСКПОЗ", "MATCH"}, {"ВЫБОР", "CHOOSE"}, {"АДРЕС", "ADDRESS"}, {"СМЕЩ", "OFFSET"},
-        {"ДВССЫЛ", "INDIRECT"}, {"СТРОКА", "ROW"}, {"СТОЛБЕЦ", "COLUMN"}, {"ЧСТРОК", "ROWS"},
-        {"ЧИСЛСТОЛБ", "COLUMNS"}, {"ТРАНСП", "TRANSPOSE"}, {"ОКРУГЛ", "ROUND"},
-        {"ОКРУГЛВВЕРХ", "ROUNDUP"}, {"ОКРУГЛВНИЗ", "ROUNDDOWN"}, {"ЦЕЛОЕ", "INT"},
-        {"ОТБР", "TRUNC"}, {"ОСТАТ", "MOD"}, {"КОРЕНЬ", "SQRT"}, {"СТЕПЕНЬ", "POWER"},
-        {"ЗНАК", "SIGN"}, {"ПИ", "PI"}, {"СЛЧИС", "RAND"}, {"СЛУЧМЕЖДУ", "RANDBETWEEN"},
-        {"МЕДИАНА", "MEDIAN"}, {"НАИБОЛЬШИЙ", "LARGE"}, {"НАИМЕНЬШИЙ", "SMALL"},
-        {"РАНГ", "RANK"}, {"СТАНДОТКЛОН", "STDEV"}, {"ДИСП", "VAR"},
-        {"СЕГОДНЯ", "TODAY"}, {"ТДАТА", "NOW"}, {"ДАТА", "DATE"}, {"ВРЕМЯ", "TIME"},
-        {"ГОД", "YEAR"}, {"МЕСЯЦ", "MONTH"}, {"ДЕНЬ", "DAY"}, {"ДЕНЬНЕД", "WEEKDAY"},
-        {"ЧАС", "HOUR"}, {"МИНУТЫ", "MINUTE"}, {"СЕКУНДЫ", "SECOND"}, {"ДАТАЗНАЧ", "DATEVALUE"},
-        {"КОНМЕСЯЦА", "EOMONTH"}, {"ДАТАМЕС", "EDATE"}, {"ЧИСТРАБДНИ", "NETWORKDAYS"},
-        {"РАБДЕНЬ", "WORKDAY"}, {"ТЕКСТ", "TEXT"}, {"ДЛСТР", "LEN"}, {"ЛЕВСИМВ", "LEFT"},
-        {"ПРАВСИМВ", "RIGHT"}, {"ПСТР", "MID"}, {"СЦЕПИТЬ", "CONCATENATE"}, {"ПОИСК", "SEARCH"},
-        {"НАЙТИ", "FIND"}, {"ПРОПИСН", "UPPER"}, {"СТРОЧН", "LOWER"}, {"ПРОПНАЧ", "PROPER"},
-        {"ПОДСТАВИТЬ", "SUBSTITUTE"}, {"ЗАМЕНИТЬ", "REPLACE"}, {"СЖПРОБЕЛЫ", "TRIM"},
-        {"ЗНАЧЕН", "VALUE"}, {"ПОВТОР", "REPT"}, {"СОВПАД", "EXACT"}, {"СИМВОЛ", "CHAR"},
-        {"ПЛТ", "PMT"}, {"БС", "FV"}, {"ПС", "PV"}, {"ЧПС", "NPV"}, {"ВСД", "IRR"},
-        {"КПЕР", "NPER"}, {"СТАВКА", "RATE"}, {"ДНЕЙ360", "DAYS360"},
-        {"НОМНЕДЕЛИ", "WEEKNUM"}, {"ФАКТР", "FACT"}, {"ДВФАКТР", "FACTDOUBLE"},
-        {"МОПРЕД", "MDETERM"}, {"МОБР", "MINVERSE"}, {"МУМНОЖ", "MMULT"},
-        {"СУММКВ", "SUMSQ"}, {"СУММРАЗНКВ", "SUMX2MY2"}, {"СУММСУММКВ", "SUMX2PY2"},
-        {"СУММКВРАЗН", "SUMXMY2"}, {"НОД", "GCD"}, {"НОК", "LCM"}, {"КОРРЕЛ", "CORREL"},
-        {"НАКЛОН", "SLOPE"}, {"ОТРЕЗОК", "INTERCEPT"}, {"КВАРТИЛЬ", "QUARTILE"},
-        {"ПЕРСЕНТИЛЬ", "PERCENTILE"}, {"СРГЕОМ", "GEOMEAN"}, {"ЧАСТНОЕ", "QUOTIENT"},
-        {"ЧЁТН", "EVEN"}, {"ЧЕТН", "EVEN"}, {"НЕЧЁТ", "ODD"}, {"НЕЧЕТ", "ODD"},
-        {"КОДСИМВ", "CODE"}, {"ПЕЧСИМВ", "CLEAN"}, {"ТИП", "TYPE"},
-        {"ПРОСМОТРX", "XLOOKUP"}, {"ПРОСМОТРХ", "XLOOKUP"},
-        {"ПОИСКПОЗX", "XMATCH"}, {"ПОИСКПОЗХ", "XMATCH"},
-        {"ЕСЛИМН", "IFS"}, {"ПЕРЕКЛЮЧ", "SWITCH"}, {"ПЕРЕКЛЮЧАТЕЛЬ", "SWITCH"},
-        {"МАКСЕСЛИМН", "MAXIFS"}, {"МИНЕСЛИМН", "MINIFS"}, {"ОБЪЕДИНИТЬ", "TEXTJOIN"},
-        {"СЦЕП", "CONCAT"}, {"ТЕКСТДО", "TEXTBEFORE"}, {"ТЕКСТПОСЛЕ", "TEXTAFTER"},
-        {"ЕСНД", "IFNA"}, {"ИСНД", "IFNA"}, {"СТАНДОТКЛОН.В", "STDEV.S"}, {"ДИСП.В", "VAR.S"},
-        {"ИСКЛИЛИ", "XOR"}, {"ЕФОРМУЛА", "ISFORMULA"}, {"Ф.ТЕКСТ", "FORMULATEXT"},
-        {"ДНИ", "DAYS"}, {"НОМНЕДЕЛИ.ISO", "ISOWEEKNUM"}, {"ЮНИСИМВ", "UNICHAR"},
-        {"ЮНИКОД", "UNICODE"}, {"АГРЕГАТ", "AGGREGATE"}, {"РАНГ.РВ", "RANK.EQ"},
-        {"ПЕРСЕНТИЛЬ.ВКЛ", "PERCENTILE.INC"}
-    };
+    const auto &names = Functions::translations();
     // These functions require the compatibility prefix in stored formulas.
     // Normalize only call tokens, preserving names, strings and sheet references.
     static const QSet<QString> future{

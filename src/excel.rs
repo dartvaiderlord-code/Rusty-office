@@ -1,6 +1,7 @@
 //! Typed, rectangular writes and viewport reads. Coordinates are one-based A1.
 mod arrays;
 pub mod charts;
+pub use charts::pictures;
 mod compat;
 pub mod pivot;
 pub mod sort;

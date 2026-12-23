@@ -1,0 +1,7 @@
+{
+  "op": "change_layout",
+  "sheet": "Заказы",
+  "changes": [
+    {"action": "table_style", "range": "A1:D4", "header": true, "bands": true, "accent": "116655", "stripe": "DCEEDD"}
+  ]
+}

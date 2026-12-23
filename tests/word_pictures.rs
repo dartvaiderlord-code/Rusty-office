@@ -185,3 +185,164 @@ fn invalid_picture_batch_rolls_back() -> Result<()> {
     );
     Ok(())
 }
+
+fn resize(offset: usize, old: u32, width: f64, height: f64) -> Value {
+    json!({"op":"patch_picture_size","paragraph":0,"offset":offset,
+        "from_width_px":old,"from_height_px":80,"width_px":width,"height_px":height})
+}
+
+fn part(data: &[u8], name: &str) -> Result<Vec<u8>> {
+    let mut pkg = zip::ZipArchive::new(Cursor::new(data))?;
+    let mut bytes = Vec::new();
+    pkg.by_name(name)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[test]
+fn guarded_resize_keeps_image_data_and_original_relationships() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100),picture(0,1,70)]}),
+    )?;
+    let original = doc.snapshot();
+    let revision = doc.revision();
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[resize(1,100,150.5,120.),resize(1,70,90.,81.)]}),
+    )?;
+    assert_eq!(doc.revision(), revision + 1);
+    let saved = doc.snapshot();
+    let main = "word/document.xml";
+    let before = String::from_utf8(part(&original, main)?).unwrap();
+    let after = String::from_utf8(part(&saved, main)?).unwrap();
+    let expected = before
+        .replace(r#"cx="952500" cy="762000""#, r#"cx="1433513" cy="1143000""#)
+        .replace(r#"cx="666750" cy="762000""#, r#"cx="857250" cy="771525""#);
+    assert_eq!(after, expected);
+    assert_eq!(after.matches("1433513").count(), 2);
+    for name in [
+        "word/media/rusty1.png",
+        "word/media/rusty2.png",
+        "word/_rels/document.xml.rels",
+        "[Content_Types].xml",
+    ] {
+        assert_eq!(part(&original, name)?, part(&saved, name)?);
+    }
+    doc.undo()?;
+    assert_eq!(doc.bytes(), &*original);
+    doc.redo()?;
+    assert_eq!(doc.bytes(), &*saved);
+    Ok(())
+}
+
+#[test]
+fn picture_offsets_use_original_unicode_text_before_guarded_edits() -> Result<()> {
+    let mut doc = Session::new_word()?;
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[
+            {"op":"paragraph","text":"А📦"},
+            {"op":"append_run","paragraph":0,"text":"Б"}
+        ]}),
+    )?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100)]}),
+    )?;
+    request(
+        &mut doc,
+        json!({"op":"word","edits":[
+            {"op":"patch_text","paragraph":0,"from":"А📦Б","text":"Склад📦Б","fragments":[["А📦","Склад📦"],["Б","Б"]]},
+            resize(2,100,120.,90.),
+            {"op":"patch_format","paragraph":0,"from":"Склад📦Б","spans":[{"start":6,"end":7,"font":{"italic":true}}]}
+        ]}),
+    )?;
+    let xml = String::from_utf8(part(doc.bytes(), "word/document.xml")?).unwrap();
+    let image = xml.find("<w:drawing>").unwrap();
+    assert!(xml.find("Склад📦").unwrap() < image);
+    assert!(image < xml.find(">Б<").unwrap());
+    assert_eq!(xml.matches(r#"cx="1143000" cy="857250""#).count(), 2);
+    assert_eq!(
+        Session::from_bytes(doc.snapshot())?
+            .word()?
+            .paragraph(0)
+            .unwrap()
+            .text(),
+        "Склад📦Б"
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_ambiguous_and_invalid_resizes_are_atomic() -> Result<()> {
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100),picture(0,1,100),picture(0,0,40)]}),
+    )?;
+    let original = doc.snapshot();
+    let revision = doc.revision();
+    let first = resize(0, 40, 70., 70.);
+    for bad in [
+        resize(1, 100, 130., 90.),
+        resize(2, 100, 130., 90.),
+        resize(0, 41, 20., 10.),
+        resize(1, 100, 0., 20.),
+        resize(1, 100, 50., 4097.),
+        first.clone(),
+    ] {
+        assert!(request(&mut doc, json!({"op":"word","edits":[first,bad]})).is_err());
+        assert_eq!(doc.bytes(), &*original);
+        assert_eq!(doc.revision(), revision);
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_picture_size_patch_never_rewrites_the_package_dialect() -> Result<()> {
+    use std::io::Write;
+    let mut doc = sample()?;
+    request(
+        &mut doc,
+        json!({"op":"insert_pictures","pictures":[picture(0,1,100)]}),
+    )?;
+    let mut input = zip::ZipArchive::new(Cursor::new(doc.bytes()))?;
+    let mut strict = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..input.len() {
+        let mut item = input.by_index(index)?;
+        let name = item.name()?.to_string();
+        if name.ends_with(".rels") || name.ends_with(".xml") {
+            let mut xml = String::new();
+            item.read_to_string(&mut xml)?;
+            let strict_xml = xml
+                .replace(W, "http://purl.oclc.org/ooxml/wordprocessingml/main")
+                .replace(R, "http://purl.oclc.org/ooxml/officeDocument/relationships")
+                .replace(
+                    "http://schemas.openxmlformats.org/drawingml/2006/",
+                    "http://purl.oclc.org/ooxml/drawingml/",
+                );
+            strict.start_file(name, zip::write::SimpleFileOptions::default())?;
+            strict.write_all(strict_xml.as_bytes())?;
+        } else {
+            strict.raw_copy_file(item)?;
+        }
+    }
+    let mut source = Session::from_bytes(strict.finish()?.into_inner())?;
+    assert!(source.is_strict());
+    let original = source.snapshot();
+    request(
+        &mut source,
+        json!({"op":"word","edits":[resize(1,100,200.,160.)]}),
+    )?;
+    let main = "word/document.xml";
+    let before = String::from_utf8(part(&original, main)?).unwrap();
+    let after = String::from_utf8(part(source.bytes(), main)?).unwrap();
+    assert_eq!(
+        after,
+        before.replace(r#"cx="952500" cy="762000""#, r#"cx="1905000" cy="1524000""#)
+    );
+    assert!(after.contains("http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing"));
+    assert!(Session::from_bytes(source.snapshot())?.is_strict());
+    Ok(())
+}

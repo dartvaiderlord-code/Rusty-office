@@ -15,7 +15,7 @@ QToolButton::menu-indicator {image:none;}
 #file {color:@accent; font-weight:bold; padding:3px 13px;}
 QTabBar::tab { background:transparent; padding:6px 15px 5px; border-bottom:3px solid transparent; }
 QTabBar::tab:hover { background:#e6edf3; }
-QTabBar::tab:selected { border-bottom-color:@accent; color:@accent; font-weight:bold; }
+QTabBar::tab:selected { border-bottom-color:@accent; color:@accent; background:@tint; }
 QTabBar::tear {width:0;}
 #tools, #page, #sheetBar, #formulaBar {background:white;}
 #tools {border-bottom:1px solid #d4dce6;}
@@ -23,6 +23,13 @@ QTabBar::tear {width:0;}
 #groupTitle {color:#627183; font-size:12px;}
 #big {font-size:13px; padding:3px 5px;}
 QLineEdit, QComboBox, QSpinBox { background:white; border:1px solid #d5dde6; border-radius:4px; padding:4px 6px; selection-background-color:@accent; }
+QSpinBox { padding-right:19px; }
+QSpinBox::up-button, QSpinBox::down-button { width:17px; border-left:1px solid #d5dde6; background:#f6f8fb; subcontrol-origin:border; }
+QSpinBox::up-button { subcontrol-position:top right; margin:1px 1px 0 0; border-top-right-radius:4px; }
+QSpinBox::down-button { subcontrol-position:bottom right; margin:0 1px 1px 0; border-bottom-right-radius:4px; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background:@tint; }
+QSpinBox::up-arrow { image:url(:/icons/chevron-up.svg); width:12px; height:12px; }
+QSpinBox::down-arrow { image:url(:/icons/chevron-down.svg); width:12px; height:12px; }
 QComboBox {padding-right:17px;}
 QComboBox QLineEdit {border:0; padding:0;}
 QComboBox::drop-down {width:17px; border:0;}

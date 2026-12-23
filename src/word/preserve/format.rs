@@ -311,7 +311,7 @@ fn paragraph_props(ns: &str, change: &Formatting<'_>) -> Result<Props> {
 
 // The producer may use a default namespace, arbitrary prefixes, or local
 // namespace bindings. Never assume that the literal prefix "w" is available.
-fn prefix<'a>(ns: &str, node: Node<'a, 'a>) -> Result<(&'a str, String)> {
+pub(super) fn prefix<'a>(ns: &str, node: Node<'a, 'a>) -> Result<(&'a str, String)> {
     if let Some(name) = node.lookup_prefix(ns) {
         return Ok((name, String::new()));
     }
@@ -336,7 +336,7 @@ fn fresh(ns: &str, parent: Node<'_, '_>, name: &str, attrs: &Attrs) -> Result<St
     Ok(tag)
 }
 
-fn alter(xml: &str, ns: &str, node: Node<'_, '_>, attrs: &Attrs) -> Result<String> {
+pub(super) fn alter(xml: &str, ns: &str, node: Node<'_, '_>, attrs: &Attrs) -> Result<String> {
     let (w, mut addition) = prefix(ns, node)?;
     let mut edits = Vec::new();
     for (key, value) in attrs {
@@ -463,7 +463,7 @@ fn active(props: &Props, key: &str) -> bool {
         == Some("1")
 }
 
-fn expand(xml: &str, node: Node<'_, '_>, inner: &str) -> Result<String> {
+pub(super) fn expand(xml: &str, node: Node<'_, '_>, inner: &str) -> Result<String> {
     let tag = &xml[node.range().start + 1..tag_name_end(xml, node)?];
     let start = &xml[node.range().start..node.range().end - 2];
     Ok(format!("{start}>{inner}</{tag}>"))

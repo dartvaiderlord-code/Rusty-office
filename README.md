@@ -1,13 +1,23 @@
 # Rusty-office
 
-**0.9.1-beta.1 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
+**1.0.0-beta.1 · Rusty Office Blue и Green для Альт Рабочая станция 10.4 x86-64**
 
-[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/rusty-office-0.9.1-alt0.1.beta.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v0.9.1-beta.1)
+[Скачать установочный RPM](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/rusty-office-1.0.0-alt0.1.beta.x86_64.rpm) · [Релиз, контрольные суммы и снимки окон](https://github.com/dartvaiderlord-code/Rusty-office/releases/tag/v1.0.0-beta.1)
 
 - **[Rusty Office Blue](docs/blue.md)** — текстовый редактор DOCX с оформлением текста, списками, таблицами, поиском, предпросмотром и экспортом PDF.
 - **[Rusty Office Green](docs/green.md)** — редактор XLSX с формулами, несколькими листами, стилями и оформлением диапазонов.
 
 Это предварительная версия. Сохраните оригиналы важных файлов. Сложные объекты и оформление могут отображаться иначе. Изменённый импортированный DOCX записывается в отдельный файл. Подробнее о ядре в [матрице совместимости](docs/compatibility.md).
+
+## Что нового в 1.0.0 beta 1
+
+- **Blue** поддерживает вставку и замену рисунков через Ctrl+V, обрезку, поворот, отражение и изменение размеров мышью за угловой маркер. В таблицах появились шесть образцов, палитра заливки и границ, повтор заголовка и дублирование строк. Tab в последней ячейке добавляет строку.
+- **Green** открывает мастер кнопкой **ƒx** или сочетанием **Shift+F3**. В каталоге 160 функций с русскими и английскими именами. Поиск работает по описанию и категориям. При вводе формулы Tab подставляет имя функции, F4 меняет способ закрепления ссылки. Каталог помогает составить формулу. Возможности пересчёта зависят от функции и аргументов.
+- **Ctrl+T в Green** открывает восемь вариантов оформления диапазона. Заголовок и полосы можно переключать отдельно. Формулы, даты и числовые форматы сохраняются. Диапазон остаётся обычным набором ячеек.
+- **Обмен рисунками** работает через буфер. В Green выделите ячейки и выберите «Копировать как рисунок» в контекстном меню. Нажмите Ctrl+V в абзаце Blue или [вставьте рисунок на лист Green](docs/sheet-pictures.md).
+- **Ядро** меняет [стиль простой таблицы и размер встроенного рисунка Word](docs/word-patches.md) без пересборки документа. В XLSX поддерживаются вставка, замена и удаление рисунков на листе с диаграммами.
+
+[Пример DOCX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-table.docx) · [Пример XLSX](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-pictures.xlsx) · [Палитра Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-colors.png) · [Таблица Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-table.png) · [Рисунок Blue](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/blue-picture.png) · [Мастер функций](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-functions.png) · [Автодополнение](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-complete.png) · [Таблица Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-table.png) · [Рисунок Green](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/green-picture.png)
 
 ## Что нового в 0.9.1 beta 1
 
@@ -31,14 +41,14 @@
 - **Green** умеет [вставлять и удалять строки и столбцы](docs/structure.md). Ядро перемещает ячейки вместе с оформлением и обновляет поддерживаемые ссылки, в том числе с других листов.
 - **Диаграммы и сводные таблицы** создаются на вкладке «Вставка». Выделите данные с заголовками, выберите [тип диаграммы](docs/charts.md) или [поля сводной таблицы](docs/pivot.md). В XLSX сохраняются редактируемые объекты. Сводные отчёты Green можно обновить после изменения исходных ячеек.
 - **Проверка совместимости** доступна в меню «Файл» обоих редакторов. В отчёте перечислены обнаруженные элементы, которые стоит проверить перед передачей документа. [Границы поддержки и результаты испытаний](docs/compatibility.md).
-- **Примеры** — [исправления Word](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/example-tracked.docx), [диаграмма по заказам](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/example-column.xlsx) и [сводная таблица](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/example-pivot.xlsx).
+- **Примеры** — [исправления Word](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-tracked.docx), [диаграмма по заказам](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-column.xlsx) и [сводная таблица](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-pivot.xlsx).
 
 ## Что изменилось в альфе 11
 
 - **Blue** позволяет добавлять, редактировать и удалять [примечания](docs/word-comments.md). Выделите текст одного абзаца и нажмите Ctrl+Alt+M. На вкладке «Рецензирование» можно перейти к следующему примечанию. Сложные обсуждения с ответами защищены от удаления.
 - **Green** позволяет [сортировать диапазон по столбцу](docs/sort.md) с заголовками или без них. Строки переносятся со стилями и относительными ссылками. На листе с включённым фильтром редактор защищает скрытые данные при заполнении, вставке и замене.
 - **Диаграммы Excel** доступны через «Вид → Диаграммы». Для столбчатой, линейчатой, круговой диаграммы или графика можно посмотреть значения рядов. Изменять сам объект пока нельзя.
-- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v0.9.1-beta.1/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
+- **Примеры** — [документ с примечанием](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-review.docx) и [книга с диаграммами и реестром](https://github.com/dartvaiderlord-code/Rusty-office/releases/download/v1.0.0-beta.1/example-charts.xlsx). В книге откройте «Продажи» для просмотра диаграмм, «Реестр» для сортировки по сумме и выбора статуса из списка.
 
 ## Что изменилось в альфе 10
 
@@ -82,12 +92,12 @@ sha256sum --check --ignore-missing SHA256SUMS.txt
 
 ```sh
 apt-get update
-apt-get install ./rusty-office-0.9.1-alt0.1.beta.x86_64.rpm
+apt-get install ./rusty-office-1.0.0-alt0.1.beta.x86_64.rpm
 ```
 
 Оба редактора появятся в меню «Офис». Команды запуска — `rusty-office-blue` и `rusty-office-green`. Пакет обновляет прежнюю версию `rusty-office`, сохраняя консольную программу, библиотеку и заголовок C. Для удаления используйте `apt-get remove rusty-office`.
 
-## Ядро Rusty-office 0.9.1-beta.1
+## Ядро Rusty-office 1.0.0-beta.1
 
 Оба редактора используют одну локальную библиотеку Rust. Для редакторов выбран C++17 с Qt 5 Widgets. Интерфейс работает через C ABI, у каждого окна свой рабочий поток. Подключение к сети для редактирования не требуется. [Инструкции по сборке графических приложений и RPM](packaging/README.md).
 

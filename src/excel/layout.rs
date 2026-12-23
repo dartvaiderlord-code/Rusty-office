@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod print;
 pub(crate) mod rename;
 mod styles;
+mod table_style;
 use super::{Address, sheets};
 use crate::{Result, invalid, package};
 use roxmltree::{Document, Node};
@@ -43,6 +44,13 @@ pub enum Change {
     Style {
         range: String,
         format: CellFormat,
+    },
+    TableStyle {
+        range: String,
+        header: bool,
+        bands: bool,
+        accent: String,
+        stripe: String,
     },
     RowHeight {
         row: u32,
@@ -502,6 +510,16 @@ pub(crate) fn apply(bytes: &[u8], sheet: &str, changes: &[Change]) -> Result<Vec
                 column_widths(&xml, root, &batch[..count])?
             }
             Change::RowHeight { row, points } => row_height(&xml, root, *row, *points)?,
+            Change::TableStyle { .. } => {
+                let name = "xl/styles.xml";
+                let styles = match updates.remove(name) {
+                    None => package::xml(&mut zip, name, 16 << 20)?,
+                    Some(s) => s,
+                };
+                let (worksheet, styles) = table_style::apply(&xml, root, &styles, change)?;
+                updates.insert(name.to_owned(), styles);
+                worksheet
+            }
             Change::Style { range, format } => {
                 let name = "xl/styles.xml";
                 let styles = match updates.remove(name) {

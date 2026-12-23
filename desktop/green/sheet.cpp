@@ -157,6 +157,10 @@ void Sheet::read(Engine &engine, const QString &sheet) {
     formats = cellStyles(styles, palette);
     ids.clear();
     auto worksheet = zip.part(worksheetPath(zip, sheet), 128 << 20);
+    pictures.clear();
+    incompletePictures = false;
+    if (worksheet.contains("drawing"))
+        readPictures(engine, zip);
     lists.read(worksheet, zip, name);
     conditions.read(worksheet, styles, palette);
     try {

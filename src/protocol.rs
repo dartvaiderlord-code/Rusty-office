@@ -30,6 +30,14 @@ pub enum Request {
         count: u32,
         delete: bool,
     },
+    SheetPictures {
+        sheet: String,
+    },
+    EditSheetPicture {
+        revision: Option<u64>,
+        sheet: String,
+        picture: excel::pictures::PictureEdit,
+    },
     EditChart {
         revision: Option<u64>,
         sheet: String,
@@ -80,6 +88,7 @@ pub enum Request {
     Table {
         index: usize,
     },
+    TableStyles,
     Comments,
     Pages,
     InsertPictures {
@@ -187,6 +196,15 @@ impl Session {
                 self.check(revision)?;
                 json!(self.shift_cells(&sheet, axis, index, count, delete)?)
             }
+            Request::SheetPictures { sheet } => self.sheet_pictures(&sheet)?,
+            Request::EditSheetPicture {
+                revision,
+                sheet,
+                picture,
+            } => {
+                self.check(revision)?;
+                self.edit_sheet_picture(&sheet, &picture)?
+            }
             Request::EditChart {
                 revision,
                 sheet,
@@ -268,6 +286,12 @@ impl Session {
             Request::EquationPreview { latex } => word::equations::preview(&latex)?,
             Request::Paragraphs { start, count } => word::paragraphs(self.word()?, start, count)?,
             Request::Table { index } => word::table(self.word()?, index)?,
+            Request::TableStyles => {
+                if !self.format().is_word() {
+                    return Err(invalid("expected a Word document"));
+                }
+                word::table_styles(self.bytes(), self.is_strict())?
+            }
             Request::Comments => Value::Array(
                 self.word()?
                     .comments()
