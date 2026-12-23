@@ -35,9 +35,10 @@ inline void checkTemplate(OfficeWindow &win) {
         left->setValue(210);
         if (buttons->button(QDialogButtonBox::Ok)->isEnabled())
             qFatal("Margins outside page accepted");
+        preview->repaint();
         preset->setCurrentIndex(1);
         unit->setCurrentIndex(1);
-        preview->repaint();
+        // Start dragging immediately, before the next paint event.
         const auto scale = qMin((preview->width() - 32) / 210., (preview->height() - 32) / 297.);
         const auto x = (preview->width() - 210 * scale) / 2.;
         QPoint at(qRound(x + left->value() * 10 * scale), preview->height() / 2);

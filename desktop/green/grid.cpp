@@ -110,6 +110,12 @@ void Grid::stopFill() {
     viewport()->update();
 }
 
+void Grid::focusOutEvent(QFocusEvent *event) {
+    if (fillSource.isValid())
+        stopFill();
+    QTableView::focusOutEvent(event);
+}
+
 void Grid::bind(QLineEdit *editor) {
     auto shortcut = new QShortcut(Qt::Key_F4, editor);
     shortcut->setContext(Qt::WidgetShortcut);
@@ -218,6 +224,11 @@ void Grid::mouseDoubleClickEvent(QMouseEvent *event) {
 }
 
 void Grid::mousePressEvent(QMouseEvent *event) {
+    if (fillSource.isValid()) {
+        stopFill();
+        event->accept();
+        return;
+    }
     if (paintingFormat && formatPicked) {
         if (event->button() != Qt::LeftButton)
             formatPicked(false);
@@ -291,21 +302,41 @@ void Grid::movePointer(QPoint pos) {
         autoScroll.stop();
     else if (!autoScroll.isActive())
         autoScroll.start();
-    auto idx = indexAt({qBound(0, pos.x(), bounds.right()), qBound(0, pos.y(), bounds.bottom())});
+    // When scrolling back, follow the first visible moving row/column.
+    // Jumping straight to a frozen header could overwrite a large hidden gap.
+    QPoint point(qBound(0, pos.x(), bounds.right()), qBound(0, pos.y(), bounds.bottom()));
+    if (fillSource.isValid()) {
+        if (pos.x() < 0 && horizontalHeader()->offset())
+            point.setX(pinnedExtent(horizontalHeader()));
+        if (pos.y() < 0 && verticalHeader()->offset())
+            point.setY(pinnedExtent(verticalHeader()));
+    }
+    auto idx = indexAt(point);
     if (fillSource.isValid()) {
         fillTarget = {};
-        if ((pos - fillPress).manhattanLength() < QApplication::startDragDistance()) {
+        if (!idx.isValid() || (pos - fillPress).manhattanLength() < QApplication::startDragDistance()) {
             viewport()->update();
             return;
         }
-        int cols = idx.column() - fillSource.right();
-        int rows = idx.row() - fillSource.bottom();
-        // Pick the longer extension on screen, even for very wide columns.
-        auto delta = pos - viewportBox(fillSource).bottomRight();
-        if (cols > 0 && (rows <= 0 || delta.x() > delta.y()))
-            fillTarget = {fillSource.right() + 1, fillSource.top(), cols, fillSource.height()};
-        else if (rows > 0)
-            fillTarget = {fillSource.left(), fillSource.bottom() + 1, fillSource.width(), rows};
+        // Measure the extension beyond the nearest edge of the source,
+        // not the distance travelled across a multi-row/column selection.
+        const auto box = viewportBox(fillSource);
+        const int col = idx.column(), row = idx.row();
+        // The handle straddles the grid lines. Crossing the source to go
+        // up or left must not fill a neighbour on the opposite axis.
+        const int dx = col < fillSource.left() ? box.left() - pos.x()
+                     : col > fillSource.right() && pos.x() > box.right() + 3 ? pos.x() - box.right() : 0;
+        const int dy = row < fillSource.top() ? box.top() - pos.y()
+                     : row > fillSource.bottom() && pos.y() > box.bottom() + 3 ? pos.y() - box.bottom() : 0;
+        if (dx > dy && dx > 0) {
+            const int first = qMin(col, fillSource.right() + 1);
+            const int last = qMax(col, fillSource.left() - 1);
+            fillTarget = {first, fillSource.top(), last - first + 1, fillSource.height()};
+        } else if (dy > 0) {
+            const int first = qMin(row, fillSource.bottom() + 1);
+            const int last = qMax(row, fillSource.top() - 1);
+            fillTarget = {fillSource.left(), first, fillSource.width(), last - first + 1};
+        }
         viewport()->update();
     } else if (idx.isValid())
         pointAt({idx.column(), idx.row()});
@@ -329,7 +360,7 @@ void Grid::mouseReleaseEvent(QMouseEvent *event) {
         const auto source = fillSource, target = fillTarget;
         stopFill();
         if (target.isValid() && fill)
-            fill(source, target);
+            fill(source, target, event->modifiers().testFlag(Qt::ControlModifier));
         return;
     }
     if (dragging && event->button() == Qt::LeftButton) {
@@ -563,8 +594,14 @@ void Grid::paintEvent(QPaintEvent *event) {
     painter.setClipping(false);
     const auto handle = handleBox();
     if (fillTarget.isValid()) {
+        painter.save();
+        clipToPane(fillTarget);
+        auto shade = accent;
+        shade.setAlpha(25);
+        painter.setBrush(shade);
         painter.setPen(QPen(accent, 2, Qt::DashLine));
         painter.drawRect(viewportBox(fillTarget).adjusted(0, 0, -1, -1));
+        painter.restore();
     } else if (handle.isValid()) {
         painter.fillRect(handle.adjusted(-1, -1, 1, 1), Qt::white);
         painter.fillRect(handle, accent);
@@ -639,6 +676,8 @@ public:
 }
 
 void Grid::setPanes(const Obj &pane, const QList<QRect> &spans) {
+    if (fillSource.isValid())
+        stopFill();
     auto state = pane["state"].toString();
     const bool frozen = state == "frozen" || state == "frozenSplit";
     auto count = [&](QString key, int limit) {
