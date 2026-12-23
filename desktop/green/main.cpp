@@ -1007,13 +1007,22 @@ class Green : public OfficeWindow {
     }
     // Keep source cells outside the write. Repeating the block in Rust makes
     // the whole gesture a single undo step, without touching the clipboard.
-    void extend(QRect source, QRect target) {
+    enum class FillMode { Command, Drag, CopyDrag };
+    void extend(QRect source, QRect target, FillMode mode = FillMode::Command) {
         if (cells->locked || formulaPending || !source.isValid() || !target.isValid())
             return;
         const auto all = source.united(target);
         requireFillArea(target, source);
         auto content = readBlock(source);
-        content["fill"] = Obj{{"rows", target.height()}, {"columns", target.width()}};
+        Obj fill{{"rows", target.height()}, {"columns", target.width()}};
+        if (mode != FillMode::Command) {
+            fill["direction"] = target.bottom() < source.top() ? "up"
+                              : target.top() > source.bottom() ? "down"
+                              : target.right() < source.left() ? "left" : "right";
+            if (mode == FillMode::CopyDrag)
+                fill["copy"] = true;
+        }
+        content["fill"] = fill;
         change({{"op", "paste_range"},
                 {"sheet", cells->sheet.name},
                 {"at", address(target.top(), target.left())},
@@ -1023,7 +1032,7 @@ class Green : public OfficeWindow {
                                                      cells->index(all.bottom(), all.right())),
                                        QItemSelectionModel::ClearAndSelect);
     }
-    void fillSelection(bool down) {
+    void fillSelection(bool vertical, bool reverse = false) {
         if (cells->locked || !commitPending())
             return;
         const auto area = selection();
@@ -1031,23 +1040,31 @@ class Green : public OfficeWindow {
             return;
         QRect target(area.left(), area.top(), area.width(), area.height());
         QRect source = target;
-        if (down) {
+        if (vertical) {
             if (target.height() == 1)
-                source.translate(0, -1);
-            else {
+                source.translate(0, reverse ? 1 : -1);
+            else if (reverse) {
+                source.setTop(target.bottom());
+                target.adjust(0, 0, 0, -1);
+            } else {
                 source.setHeight(1);
                 target.adjust(0, 1, 0, 0);
             }
         } else {
             if (target.width() == 1)
-                source.translate(-1, 0);
-            else {
+                source.translate(reverse ? 1 : -1, 0);
+            else if (reverse) {
+                source.setLeft(target.right());
+                target.adjust(0, 0, -1, 0);
+            } else {
                 source.setWidth(1);
                 target.adjust(1, 0, 0, 0);
             }
         }
         if (source.left() < 0 || source.top() < 0)
             throw QString("Выберите диапазон с исходными данными сверху или слева.");
+        if (source.right() >= Columns || source.bottom() >= Rows)
+            throw QString("Выберите диапазон с исходными данными снизу или справа.");
         extend(source, target);
     }
     bool hiddenByFilter(int row) const {
@@ -1632,8 +1649,8 @@ void Green::gridSetup() {
     grid->filterRequested = [this](int column) {
         attempt([&] { columnFilter(column); });
     };
-    grid->fill = [this](QRect source, QRect target) {
-        attempt([&] { extend(source, target); });
+    grid->fill = [this](QRect source, QRect target, bool copy) {
+        attempt([&] { extend(source, target, copy ? FillMode::CopyDrag : FillMode::Drag); });
     };
     cells->write = [this](int r, int c, Array m) { return write(r, c, m); };
     cells->report = [this](QString error) { message(error); };
@@ -1669,6 +1686,8 @@ void Green::gridSetup() {
         })->setEnabled(!cells->locked);
         menu.addAction("Заполнить вниз\tCtrl+D", [this] { attempt([this] { fillSelection(true); }); });
         menu.addAction("Заполнить вправо\tCtrl+R", [this] { attempt([this] { fillSelection(false); }); });
+        menu.addAction("Заполнить вверх", [this] { attempt([this] { fillSelection(true, true); }); });
+        menu.addAction("Заполнить влево", [this] { attempt([this] { fillSelection(false, true); }); });
         menu.addAction(glyph("eraser"), "Очистить значения", [this] { attempt([this] { clearRange(); }); });
         menu.addSeparator();
         shiftMenu(menu.addMenu(glyph("rows-3"), "Строки"), true);

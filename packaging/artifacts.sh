@@ -34,11 +34,11 @@ print(json.dumps({"op":"edit_sheet_picture", "sheet":"Заказы", "picture":{
 PYTHON
 cp target/desktop/test-blue/{blue-properties,blue-borders,blue-cells,blue-table-result,blue-table-drag,blue-keys,blue-margins,blue-picture-handles,blue-picture-size,blue-picture-move}.png "$out"
 cp target/desktop/test-green/{green-borders,green-borders-sheet,green-split,green-unique,green-keys,green-margins}.png "$out"
-cp target/desktop/test-blue/{blue-ruler,blue-word-tables}.png "$out"
-cp target/desktop/test-green/{green-excel-table,green-excel-sheet}.png "$out"
+cp target/desktop/test-blue/{blue-ruler,blue-word-tables,blue-layout-ribbon,blue-view-ribbon}.png "$out"
+cp target/desktop/test-green/{green-excel-table,green-excel-sheet,green-fill-left}.png "$out"
 python3 scripts/layout_fixture.py "$cli" "$out/example-layout.docx" "$out/blue-word-tables.png"
 cp tests/fixtures/native-table.xlsx "$out/example-excel-table.xlsx"
 cd "$out"
-test "$(find . -maxdepth 1 -type f | wc -l)" = 44
+test "$(find . -maxdepth 1 -type f | wc -l)" = 47
 sha256sum *.zip *.tar.gz *.rpm *.png *.docx *.xlsx > SHA256SUMS.txt
 sha256sum --check SHA256SUMS.txt
